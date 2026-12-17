@@ -1,29 +1,24 @@
-# Repository Guidelines
+# Lithe
 
-## Project Structure & Module Organization
+原生 Swift / SwiftUI / AppKit 图片压缩工具，支持 macOS 14 及以上。源码在仓库根目录，`.build/` 是生成物。遵循相邻代码风格，四空格缩进，界面使用语义颜色和 SF Symbols。
 
-Lithe is a macOS 14+ Swift utility built with AppKit and SwiftUI. Production sources live at the repository root. `LitheApp.swift` defines the app entry and lifecycle; `SessionCoordinator.swift` and `SessionModel.swift` own workflow state; `CompressionEngine.swift`, `ToolRunner.swift`, and `FileLifecycle.swift` handle encoding, subprocesses, snapshots, and atomic publication. UI code is split across `ResultUI.swift`, `InspectorUI.swift`, and `SettingsView.swift`. Tests live in `Tests/CoreTests.swift`. Bundled universal codec binaries and their licenses are under `Vendor/bin/` and `Vendor/licenses/`. Treat `.build/` as generated output.
+## 先保护用户文件
 
-## Build, Test, and Development Commands
+- 原图快照不可变。绝不覆盖原件或未经核实的用户修改。清理废弃会话前核对 Lithe 创建的标记，不按目录名猜测归属。
+- 压缩逻辑放在 `CompressionEngine.swift`，与窗口、Finder 和剪贴板解耦。外部工具统一由 `ToolRunner.swift` 通过可执行文件 URL 和参数数组调用。
+- `SessionCoordinator.swift` 和 `SessionModel.swift` 管理会话，`FileLifecycle.swift` 管理快照、候选结果和原子替换。保留取消和代次校验，旧任务不能发布结果或覆盖当前进度。
+- 启动和设置入口见 `LitheApp.swift`，结果与对比界面见 `ResultUI.swift`、`InspectorUI.swift`。新增源码、着色器或资源时核对 `build.sh` 的编译与拷贝步骤。
 
-- `./run-tests.sh` compiles the custom Swift test executable, runs core regression tests, and smoke-tests all four bundled codecs, architectures, and dynamic dependencies.
-- `./build.sh` builds, signs, and verifies the arm64+x86_64 app at `.build/Lithe.app`. Close any running copy from that path first.
-- `./package-dmg.sh` builds and verifies a versioned DMG; `--release` requires an Apple Development signing identity.
-- `LITHE_SIGN_IDENTITY="Apple Development: …" ./build.sh` creates a locally signed build; the default is ad-hoc signing.
-- `./vendor-<tool>.sh` reproducibly rebuilds one bundled codec from pinned upstream inputs. Do not use these scripts for ordinary app builds.
+## 按影响验证
 
-## Architecture & Safety Boundaries
+- 纯文档只核对内容、命令和链接。局部视觉修改用实际构建查看受影响的面板或检查器，保留截图。涉及进度和动效时对照快速完成、正常完成和取消等相关场景。
+- 压缩、输出文件、会话、并发、剪贴板或工具链改动运行 `./run-tests.sh`。该脚本统一执行核心测试与四个编解码工具的架构、依赖和样例检查，不支持按测试名筛选。
+- 回归用例写在 `Tests/CoreTests.swift`，用描述性的 lowerCamelCase 命名，在 `CoreTests.main` 中调用，覆盖真实生产路径。
+- 验证应用集成、资源、签名或依赖时运行 `./build.sh`。它生成并校验 arm64 / x86_64 通用应用 `.build/Lithe.app`。若正从该路径运行，先确认无在途压缩，保留用户结果后再退出。
+- 发布前跑完整测试和发布打包。不要只凭测试程序通过就认定应用已打包，或凭构建成功认定用户当前运行的是新版。
 
-Keep compression logic independent of windows, Finder, and clipboard code. Route external processes through `ToolRunner` using executable URLs and argument arrays. Original snapshots are immutable; never overwrite source files or unverified user-modified outputs. Preserve generation checks, cancellation, atomic publication, and session cleanup when changing asynchronous flows.
+## Git 与发布
 
-## Coding Style & Naming Conventions
-
-Use four-space indentation. Name types in `UpperCamelCase`, members and enum cases in `lowerCamelCase`, and prefer descriptive domain names over abbreviations. No formatter or linter is configured, so match nearby Swift style and keep patches focused. Use semantic colors and SF Symbols in UI work.
-
-## Testing Guidelines
-
-Tests use a small custom runner rather than XCTest. Add descriptive `lowerCamelCase` regression methods to `Tests/CoreTests.swift`, invoke them from `CoreTests.main`, and exercise the production path. Run `./run-tests.sh` for every change and `./build.sh` for source, resource, signing, or dependency changes. Include manual screenshots for visible panel or inspector changes.
-
-## Commit & Release Guidelines
-
-Lithe normally uses a direct `main` workflow: do not create a worktree, branch, pull request, pull, or rebase unless the maintainer explicitly asks. Use short imperative subjects (for example, `fix: preserve JPEG density`) and keep commits single-purpose. Never push or publish a release without maintainer approval.
+- 默认直接在 main 工作。未经明确要求，不新建工作树、分支或 PR，不执行 pull 或 rebase。提交使用简短祈使句，一次只处理一个主题。提交、推送和发布分别需要授权。
+- 版本来自 `VERSION`。默认构建为临时签名。本地 DMG 用 `./package-dmg.sh`，发布包用 `./package-dmg.sh --release`，后者要求通过 `LITHE_SIGN_IDENTITY` 指定 Apple Development 身份。
+- `Vendor/` 保存通用二进制和许可。仅在明确更新对应编解码工具时使用 `vendor-*.sh`，普通构建不重新编译供应商工具。
