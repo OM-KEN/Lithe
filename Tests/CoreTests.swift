@@ -48,6 +48,9 @@ struct CoreTests {
         selectionAndGenerationAreDeterministic()
         try resultDragPlanAndMarqueeSelectionAreDeterministic()
         resultPercentageUsesSelectedCandidateBytes()
+        compressionAnimationPreservesTimingAndRealProgress()
+        compressionPresentationTracksOnlyCurrentWork()
+        inspectorTargetSelectionAndSettingsActivityWorkAsExpected()
         inspectorBackgroundChoicesAreUnified()
         inspectorViewportClampsOverscroll()
         try inspectorViewportUsesOneCanonicalCenter()
@@ -55,6 +58,7 @@ struct CoreTests {
         try sessionModelRecordRemovalPreservesFiles()
         batchClipboardAndCommitGateAreSafe()
         try fileLifecyclePreservesChangedOutputs()
+        try zipUndoRemovesOnlyUnmodifiedArtifact()
         try abandonedSessionCleanupRequiresLitheManifest()
         try pasteboardContractUsesSharedTypes()
         try imagePipelineProducesValidatedCandidates()
@@ -75,6 +79,194 @@ struct CoreTests {
         toolRunnerTimesOutAndReaps()
         try zipServiceCreatesArchive()
         print("CoreTests: PASS")
+    }
+
+    private static func compressionAnimationPreservesTimingAndRealProgress() {
+        let cycleID = UUID()
+        var progress = CompressionProgress(cycleID: cycleID, total: 8, isProcessing: true)
+        var fast = CompressionAnimationTimeline(startTime: 0)
+        fast.update(progress, at: 0)
+        progress.completed = 8
+        progress.isProcessing = false
+        fast.update(progress, at: 0.2)
+        fast.advance(to: 0.59)
+        expect(fast.finishStart == nil && !fast.hasArrived(at: 0.59), "a quick task preserves the common opening")
+        fast.advance(to: 0.6)
+        expect(abs((fast.arrivalTime ?? 0) - 1.08) < 0.001, "a quick task accelerates through travel without shortening diffusion")
+        expect(fast.diffusionTime(at: 1.0) == 0, "fog cannot expand before the light reaches the right edge")
+        expect(!fast.endingIsComplete(at: 1.80) && fast.endingIsComplete(at: 1.86), "the full ending plays even for an instant task")
+
+        var slow = CompressionAnimationTimeline(startTime: 0)
+        progress.completed = 4
+        progress.isProcessing = true
+        slow.update(progress, at: 0)
+        var lastHead = slow.head
+        for frame in 1...600 {
+            slow.advance(to: Double(frame) / 60)
+            expect(slow.head >= lastHead, "stalled progress never makes the light move backward")
+            lastHead = slow.head
+        }
+        let stalledHead = slow.head
+        slow.advance(to: 12)
+        expect(abs(slow.head - stalledHead) < 0.001 && slow.arrivalTime == nil, "a stalled job holds its position and never invents completion")
+        let entryVelocity = slow.velocity
+        progress.completed = 8
+        progress.isProcessing = false
+        slow.update(progress, at: 12)
+        slow.advance(to: 12.1)
+        expect(slow.velocity >= entryVelocity, "completion accelerates from the current velocity")
+        let arrival = slow.arrivalTime!
+        expect(!slow.endingIsComplete(at: arrival + 0.77) && slow.endingIsComplete(at: arrival + 0.78), "slow and fast tasks share the same diffusion duration")
+
+        var moving = CompressionAnimationTimeline(startTime: 0)
+        progress.isProcessing = true
+        moving.update(progress, at: 0)
+        for frame in 1...48 { moving.advance(to: Double(frame) / 60) }
+        let movingVelocity = moving.velocity
+        expect(movingVelocity > 0.2, "the transition is exercised while the light is already moving quickly")
+        progress.isProcessing = false
+        moving.update(progress, at: 0.8)
+        moving.advance(to: 0.81)
+        expect(moving.velocity >= movingVelocity, "finishing never slows a light that already has momentum")
+        let movingArrival = moving.arrivalTime!
+        moving.advance(to: movingArrival)
+        expect(abs(moving.head - 354.0 / 360) < 0.0001, "an accelerated ending still reaches the right edge exactly")
+    }
+
+    @MainActor
+    private static func compressionPresentationTracksOnlyCurrentWork() {
+        let model = SessionModel()
+        let old = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/missing-old.png"), automaticTrashEnabled: false)
+        old.status = .ready
+        model.append([old])
+        let first = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/missing-first.png"), automaticTrashEnabled: false)
+        model.beginCompressionPresentation(for: [first])
+        model.append([first])
+        model.activities.insert(.processing)
+        let cycleID = model.compressionCycleID
+        expect(model.compressionProgress.total == 1 && model.compressionProgress.completed == 0, "old results are excluded from the current animation")
+        let appended = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/missing-appended.png"), automaticTrashEnabled: false)
+        model.beginCompressionPresentation(for: [appended])
+        model.append([appended])
+        expect(model.compressionCycleID == cycleID && model.compressionProgress.total == 2, "overlapping requests extend the active animation")
+        first.status = .noBenefit
+        appended.status = .failed("test failure")
+        expect(!model.compressionProgress.isFinished, "terminal items still wait for batch bookkeeping")
+        model.activities.remove(.processing)
+        expect(model.compressionProgress.isFinished && model.compressionProgress.failed == 1, "no-benefit and failed items count as processed without hiding failures")
+        model.beginCompressionPresentation(for: [old])
+        expect(model.compressionCycleID != cycleID && model.compressionProgress.total == 1, "a later invocation starts a new presentation cycle")
+        model.activities.insert(.compressionAnimation)
+        expect(model.shouldPauseAutoClose && !model.isBusy, "the visible ending delays auto-close without blocking result actions")
+        model.activities.remove(.compressionAnimation)
+        expect(!model.shouldPauseAutoClose, "finishing or revealing the animation releases auto-close")
+    }
+
+    @MainActor
+    private static func inspectorTargetSelectionAndSettingsActivityWorkAsExpected() {
+        let model = SessionModel()
+        let first = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/missing-1.png"), automaticTrashEnabled: false)
+        let second = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/missing-2.png"), automaticTrashEnabled: false)
+        let third = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/missing-3.png"), automaticTrashEnabled: false)
+        let candidate = CompressionCandidate(
+            format: .jpeg,
+            url: URL(fileURLWithPath: "/missing-candidate.jpg"),
+            byteCount: 12_000,
+            ssim: 0.96,
+            preset: .balanced,
+            backend: .cjpegli
+        )
+        for item in [first, second, third] {
+            item.snapshotURL = item.sourceURL
+            item.jpegCandidate = candidate
+            item.selectedFormat = .jpeg
+            item.status = .ready
+        }
+        second.reviewRecommended = true
+        model.append([first, second, third])
+
+        expect(
+            model.preferredInspectorItem()?.id == second.id,
+            "without selection, inspector prioritizes the first review-recommended item"
+        )
+        model.selectedItemIDs = [first.id]
+        expect(
+            model.preferredInspectorItem()?.id == first.id,
+            "with selection, toolbar inspect opens the selected item"
+        )
+        expect(
+            model.preferredInspectorItem(requestedID: third.id)?.id == third.id,
+            "double-clicking a card opens that exact item even when another card is selected"
+        )
+
+        model.selectAll()
+        expect(model.selectedItemIDs == [first.id, second.id, third.id], "selectAll selects every session item")
+        model.activities.insert(.settings)
+        expect(model.shouldPauseAutoClose && !model.isBusy, "open settings pauses auto-close without blocking session actions")
+        model.activities.remove(.settings)
+        expect(!model.shouldPauseAutoClose, "closing settings resumes auto-close")
+    }
+
+    @MainActor
+    private static func zipUndoRemovesOnlyUnmodifiedArtifact() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheZipUndo-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = try SessionFileStore(baseDirectory: base.appendingPathComponent("sessions", isDirectory: true))
+        defer { store.cleanup() }
+
+        let sessionZip = store.rootURL.appendingPathComponent("archive.zip")
+        try Data("zip-bytes-v1".utf8).write(to: sessionZip)
+
+        let outDir = base.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        let unmodifiedURL = try store.publishArtifact(
+            sourceURL: sessionZip,
+            requestedURL: outDir.appendingPathComponent("Lithe-test.zip")
+        )
+        let unmodifiedFingerprint = try store.fingerprint(of: unmodifiedURL)
+        let removedOutcome = store.removePublishedArtifactIfUnmodified(
+            unmodifiedURL,
+            expectedFingerprint: unmodifiedFingerprint
+        )
+        expect(removedOutcome == .removed, "undoing an unmodified zip removes the published archive")
+        expect(!FileManager.default.fileExists(atPath: unmodifiedURL.path), "unmodified zip is deleted from disk")
+
+        let missingOutcome = store.removePublishedArtifactIfUnmodified(
+            unmodifiedURL,
+            expectedFingerprint: unmodifiedFingerprint
+        )
+        expect(missingOutcome == .alreadyMissing, "undoing an already-missing zip reports alreadyMissing")
+
+        let modifiedURL = try store.publishArtifact(
+            sourceURL: sessionZip,
+            requestedURL: outDir.appendingPathComponent("Lithe-modified.zip")
+        )
+        let originalFingerprint = try store.fingerprint(of: modifiedURL)
+        try Data("user-edited-zip".utf8).write(to: modifiedURL)
+        let preservedOutcome = store.removePublishedArtifactIfUnmodified(
+            modifiedURL,
+            expectedFingerprint: originalFingerprint
+        )
+        expect(preservedOutcome == .preservedChanged, "undoing a user-modified zip refuses to delete it")
+        expect(
+            (try? Data(contentsOf: modifiedURL)) == Data("user-edited-zip".utf8),
+            "user-modified zip contents remain intact"
+        )
+
+        let model = SessionModel()
+        let artifact = ZipArtifact(
+            sessionURL: sessionZip,
+            publishedURL: modifiedURL,
+            includedItemIDs: [],
+            publishedFingerprint: originalFingerprint
+        )
+        model.zipItems.append(SessionZipItem(artifact: artifact))
+        model.bannerUndoAction = .zip(artifact.id)
+        model.removeZipRecord(id: artifact.id)
+        expect(model.bannerUndoAction == nil, "removing a zip record clears its pending banner undo action")
     }
 
     private static func compressionSelectionIsConservative() {

@@ -479,21 +479,31 @@ struct TrashRecord: Identifiable, Sendable {
     }
 }
 
+enum PublishedArtifactRemovalOutcome: Equatable, Sendable {
+    case removed
+    case alreadyMissing
+    case preservedChanged
+    case failed
+}
+
 struct ZipArtifact: Identifiable, Sendable {
     let id: UUID
     let sessionURL: URL
     let publishedURL: URL
     let includedItemIDs: [UUID]
+    let publishedFingerprint: PublishedFingerprint?
 
     init(
         id: UUID = UUID(),
         sessionURL: URL,
         publishedURL: URL,
-        includedItemIDs: [UUID]
+        includedItemIDs: [UUID],
+        publishedFingerprint: PublishedFingerprint? = nil
     ) {
         self.id = id
         self.sessionURL = sessionURL
         self.publishedURL = publishedURL
         self.includedItemIDs = includedItemIDs
+        self.publishedFingerprint = publishedFingerprint
     }
 }

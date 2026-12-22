@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import Observation
 import SwiftUI
 
 enum InspectorBackground: String, CaseIterable {
@@ -68,6 +69,7 @@ final class InspectorWindowController: NSObject, NSWindowDelegate {
         super.init()
         window.delegate = self
         window.title = "检查压缩结果"
+        window.toolbarStyle = .unified
         window.minSize = NSSize(width: min(760, size.width), height: min(520, size.height))
         window.isReleasedWhenClosed = false
         window.isOpaque = false
@@ -75,25 +77,16 @@ final class InspectorWindowController: NSObject, NSWindowDelegate {
         window.titlebarAppearsTransparent = true
         window.collectionBehavior = [.fullScreenPrimary]
         window.appearance = NSAppearance(named: .darkAqua)
-        let effectView = NSVisualEffectView()
-        effectView.material = .hudWindow
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.appearance = NSAppearance(named: .darkAqua)
-        let hostingView = NSHostingView(
+        let hostingController = NSHostingController(
             rootView: InspectorView(model: model, actions: actions)
+                .preferredColorScheme(.dark)
+                .environment(\.colorScheme, .dark)
         )
-        hostingView.wantsLayer = true
-        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        effectView.addSubview(hostingView)
-        window.contentView = effectView
-        NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: effectView.safeAreaLayoutGuide.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
-        ])
+        hostingController.sizingOptions = []
+        hostingController.view.wantsLayer = true
+        hostingController.view.layer?.backgroundColor = NSColor.clear.cgColor
+        window.contentViewController = hostingController
+        window.setContentSize(size)
         let frameSize = window.frame.size
         window.setFrameOrigin(NSPoint(
             x: min(max(visible.midX - frameSize.width / 2, visible.minX), visible.maxX - frameSize.width),
@@ -115,6 +108,29 @@ final class InspectorWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+private struct InspectorCanvasBackdrop: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+#if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = 0
+            glass.tintColor = NSColor.black.withAlphaComponent(0.18)
+            glass.appearance = NSAppearance(named: .darkAqua)
+            return glass
+        }
+#endif
+        let effect = NSVisualEffectView()
+        effect.material = .popover
+        effect.blendingMode = .behindWindow
+        effect.state = .active
+        effect.appearance = NSAppearance(named: .darkAqua)
+        return effect
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) { }
+}
+
 struct InspectorView: View {
     let model: SessionModel
     let actions: InspectorActions
@@ -128,22 +144,39 @@ struct InspectorView: View {
     @State private var pngCandidateDebounceTask: Task<Void, Never>?
     @State private var background: InspectorBackground = .transparent
     @State private var pendingFormat: LitheImageFormat?
-    @StateObject private var viewportGroup = SynchronizedViewportGroup()
+    @State private var viewportGroup = SynchronizedViewportGroup()
 
     var body: some View {
         Group {
             if let item = currentItem {
                 VStack(spacing: 0) {
-                    header(item)
-                        .background(Color.black.opacity(0.16))
-                    Divider()
                     comparison(item)
                         .id(item.id)
-                    Divider()
                     controls(item)
-                        .background(Color.black.opacity(0.16))
+                }
+                .background(alignment: .top) {
+                    GeometryReader { proxy in
+                        Color(nsColor: .windowBackgroundColor)
+                            .frame(height: proxy.safeAreaInsets.top)
+                            .ignoresSafeArea(edges: .top)
+                            .overlay(alignment: .bottom) {
+                                Rectangle()
+                                    .fill(.white.opacity(0.08))
+                                    .frame(height: 1)
+                            }
+                    }
+                    .allowsHitTesting(false)
+                }
+                .navigationTitle(item.sourceURL.lastPathComponent)
+                .navigationSubtitle(positionText(item))
+                .toolbar {
+                    inspectorToolbar(item)
+                }
+                .background {
+                    keyboardShortcuts
                 }
                 .onChange(of: item.id) { _, _ in
+                    isAdvancedExpanded = false
                     synchronizeQuality(from: item)
                     synchronizePNGCandidate(from: item)
                     pendingFormat = nil
@@ -176,8 +209,14 @@ struct InspectorView: View {
                 }
             } else {
                 ContentUnavailableView("没有可检查的图片", systemImage: "photo.badge.exclamationmark")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
+                    .navigationTitle("检查压缩结果")
+                    .navigationSubtitle("")
             }
         }
+        .preferredColorScheme(.dark)
+        .environment(\.colorScheme, .dark)
     }
 
     private var currentItem: SessionItem? {
@@ -185,32 +224,119 @@ struct InspectorView: View {
         return model.item(id: id)
     }
 
-    private func header(_ item: SessionItem) -> some View {
-        HStack(spacing: 12) {
-            Button(action: actions.previous) { Image(systemName: "chevron.left") }
-                .help("上一张")
-                .accessibilityLabel("上一张")
-                .keyboardShortcut(.leftArrow, modifiers: [])
-            Button(action: actions.next) { Image(systemName: "chevron.right") }
-                .help("下一张")
-                .accessibilityLabel("下一张")
-                .keyboardShortcut(.rightArrow, modifiers: [])
-            Text(item.sourceURL.lastPathComponent)
-                .font(.headline)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            Spacer()
-            Text(positionText(item))
-                .foregroundStyle(.secondary)
-                .font(.system(size: 12))
+    private var canNavigateItems: Bool {
+        model.inspectableItems.count > 1
+    }
+
+    @ToolbarContentBuilder
+    private func inspectorToolbar(_ item: SessionItem) -> some ToolbarContent {
+        ToolbarItemGroup(placement: .navigation) {
+            Button(action: actions.previous) {
+                Label("上一张", systemImage: "chevron.left")
+            }
+            .disabled(!canNavigateItems)
+            .help("上一张 (←)")
+
+            Button(action: actions.next) {
+                Label("下一张", systemImage: "chevron.right")
+            }
+            .disabled(!canNavigateItems)
+            .help("下一张 (→)")
         }
-        .padding(.horizontal, 16)
-        .frame(height: 46)
+
+        if item.reviewRecommended {
+            ToolbarItem(placement: .automatic) {
+                HStack(spacing: 4) {
+                    Image(systemName: "viewfinder")
+                    Text("建议检查")
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.yellow)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(.yellow.opacity(0.16), in: Capsule())
+                .fixedSize()
+                .help("存在更小结果，建议放大对比文字、边缘与渐变")
+            }
+        }
+
+        ToolbarItem(placement: .automatic) {
+            Picker("画布背景", selection: $background) {
+                ForEach(InspectorBackground.allCases, id: \.self) { value in
+                    Image(systemName: value.symbol)
+                        .help(value.displayName)
+                        .accessibilityLabel(value.displayName)
+                        .tag(value)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 108)
+            .help("画布背景（透明 / 黑色 / 白色）")
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            Button {
+                viewportGroup.zoomOut()
+            } label: {
+                Label("缩小", systemImage: "minus.magnifyingglass")
+            }
+            .help("缩小 (⌘-)")
+
+            Button {
+                viewportGroup.resetToActualSize()
+            } label: {
+                Text("\(Int((viewportGroup.magnification * 100).rounded()))%")
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .frame(minWidth: 42)
+            }
+            .help("按实际像素显示 100% (⌘0)")
+
+            Button {
+                viewportGroup.zoomIn()
+            } label: {
+                Label("放大", systemImage: "plus.magnifyingglass")
+            }
+            .help("放大 (⌘+)")
+
+            Button {
+                viewportGroup.fit()
+            } label: {
+                Label("适应窗口", systemImage: "arrow.down.right.and.arrow.up.left")
+            }
+            .help("适应窗口 (⌘9)")
+        }
+    }
+
+    private var keyboardShortcuts: some View {
+        ZStack {
+            Button("") { if canNavigateItems { actions.previous() } }
+                .keyboardShortcut(.leftArrow, modifiers: [])
+            Button("") { if canNavigateItems { actions.next() } }
+                .keyboardShortcut(.rightArrow, modifiers: [])
+            Button("") { viewportGroup.resetToActualSize() }
+                .keyboardShortcut("0", modifiers: .command)
+            Button("") { viewportGroup.fit() }
+                .keyboardShortcut("9", modifiers: .command)
+            Button("") { viewportGroup.zoomIn() }
+                .keyboardShortcut("=", modifiers: .command)
+            Button("") { viewportGroup.zoomOut() }
+                .keyboardShortcut("-", modifiers: .command)
+            Button("") { actions.close() }
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .opacity(0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func comparison(_ item: SessionItem) -> some View {
         let loadingFormat = pendingFormat ?? activeFormat(item)
-        return HStack(spacing: 1) {
+        let hasSnapshot = item.snapshotURL != nil
+        let png = displayedPNGCandidate(item)
+        let jpeg = item.jpegCandidate
+        return HStack(spacing: 0) {
             if let snapshot = item.snapshotURL {
                 comparisonColumn(
                     role: .source,
@@ -224,7 +350,10 @@ struct InspectorView: View {
                     background: background
                 )
             }
-            if let png = displayedPNGCandidate(item) {
+            if let png {
+                if hasSnapshot {
+                    columnDivider
+                }
                 comparisonColumn(
                     role: .png,
                     title: "PNG",
@@ -237,7 +366,10 @@ struct InspectorView: View {
                     background: background
                 )
             }
-            if let jpeg = item.jpegCandidate {
+            if let jpeg {
+                if hasSnapshot || png != nil {
+                    columnDivider
+                }
                 comparisonColumn(
                     role: .jpeg,
                     title: "JPEG",
@@ -252,7 +384,18 @@ struct InspectorView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            if background == .transparent {
+                InspectorCanvasBackdrop()
+            }
+        }
         .clipped()
+    }
+
+    private var columnDivider: some View {
+        Rectangle()
+            .fill(.white.opacity(0.12))
+            .frame(width: 1)
     }
 
     private func comparisonColumn(
@@ -266,34 +409,61 @@ struct InspectorView: View {
         qualityWarning: String?,
         background: InspectorBackground
     ) -> some View {
-        VStack(spacing: 0) {
+        let selectIfNeeded = {
+            if let format, !isSelected {
+                pendingFormat = format
+                actions.selectCandidate(format)
+            }
+        }
+        return VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Text(title).fontWeight(.semibold)
-                if isSelected { Image(systemName: "checkmark.circle.fill").foregroundStyle(.tint) }
+                Text(title)
+                    .fontWeight(.semibold)
+                if isSelected {
+                    HStack(spacing: 3) {
+                        Image(systemName: "checkmark.circle.fill")
+                        Text("已选用")
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.82), in: Capsule())
+                }
                 if let qualityWarning {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.yellow)
                         .help(qualityWarning)
                         .accessibilityLabel(qualityWarning)
                 }
-                Text(detail).foregroundStyle(.secondary)
-                Spacer()
+                Spacer(minLength: 6)
+                Text(detail)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
             .font(.system(size: 12))
             .padding(.horizontal, 12)
-            .frame(height: 38)
-            .background(Color.black.opacity(0.14))
+            .frame(height: 34)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(.white.opacity(0.08))
+                    .frame(height: 1)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                selectIfNeeded()
+            }
+            .help(format != nil && !isSelected ? "点击切换为 \(title) 结果" : "")
+
             SynchronizedImageCanvas(
                 url: url,
                 background: background,
                 isSelected: isSelected,
                 group: viewportGroup,
-                onSelect: {
-                    if let format, !isSelected {
-                        pendingFormat = format
-                        actions.selectCandidate(format)
-                    }
-                }
+                onSelect: selectIfNeeded
             )
             .id(role)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -301,81 +471,61 @@ struct InspectorView: View {
             .overlay {
                 if isLoading {
                     ZStack {
-                        Color.black.opacity(0.24)
-                        VStack(spacing: 8) {
+                        Color.black.opacity(0.16)
+                        HStack(spacing: 8) {
                             ProgressView()
-                                .controlSize(.regular)
+                                .controlSize(.small)
                             Text("正在重新压缩…")
                                 .font(.system(size: 12, weight: .medium))
                         }
-                        .foregroundStyle(.white)
-                        .padding(14)
-                        .background(.black.opacity(0.48), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(.primary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .inspectorControlSurface(cornerRadius: 12)
                     }
                     .allowsHitTesting(false)
                 }
-            }
-            .overlay {
-                Rectangle()
-                    .stroke(isSelected ? Color.accentColor : .clear, lineWidth: 2)
-                    .allowsHitTesting(false)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+        .overlay {
+            if isSelected {
+                Rectangle()
+                    .inset(by: 1)
+                    .stroke(Color.accentColor, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private func controls(_ item: SessionItem) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 14) {
-                if activeFormat(item) == .png {
-                    pngControls(item)
-                } else {
-                    jpegControls(item)
-                }
-
-                Picker("背景", selection: $background) {
-                    ForEach(InspectorBackground.allCases, id: \.self) { value in
-                        Image(systemName: value.symbol)
-                            .accessibilityLabel(value.displayName)
-                            .tag(value)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 132)
-                .help("画布背景")
-
-                if !item.isRecompressing, let message = item.generationFailureMessage {
-                    Label("重新压缩失败", systemImage: "exclamationmark.triangle.fill")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
-                        .lineLimit(1)
-                        .help(message)
-                }
-
-                Spacer()
-                Button {
-                    viewportGroup.fit()
-                } label: {
-                    Image(systemName: "arrow.down.right.and.arrow.up.left")
-                }
-                .help("适应窗口")
-                .accessibilityLabel("适应窗口")
-                Button("100%") { viewportGroup.resetToActualSize() }
-                    .help("按实际像素显示")
-                Button(action: actions.close) {
-                    Image(systemName: "xmark")
-                }
-                .help("关闭检查")
-                .accessibilityLabel("关闭检查")
+        HStack(spacing: 12) {
+            Spacer(minLength: 0)
+            if activeFormat(item) == .png {
+                pngControls(item)
+            } else {
+                jpegControls(item)
             }
-            .padding(.horizontal, 16)
-            .frame(height: activeFormat(item) == .png ? 64 : 54)
 
-            if activeFormat(item) == .jpeg, isAdvancedExpanded {
+            if !item.isRecompressing, let message = item.generationFailureMessage {
                 Divider()
-                advancedControls(item)
+                    .frame(height: 16)
+                Label("重新压缩失败", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .help(message)
             }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 48)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(.white.opacity(0.08))
+                .frame(height: 1)
         }
     }
 
@@ -387,7 +537,8 @@ struct InspectorView: View {
             }
         }
         .pickerStyle(.segmented)
-        .frame(width: 260)
+        .labelsHidden()
+        .frame(width: 220)
 
         Button {
             advancedDebounceTask?.cancel()
@@ -396,14 +547,20 @@ struct InspectorView: View {
                 advancedLevel = Double(quality.level.rawValue)
             }
         } label: {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
+                Image(systemName: "slider.horizontal.3")
                 Text(quality.preset == nil ? quality.displayName : "高级")
-                Image(systemName: isAdvancedExpanded ? "chevron.down" : "chevron.right")
             }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.white)
         }
-        .buttonStyle(.bordered)
-        .tint(quality.preset == nil ? .accentColor : .secondary)
-        .help(quality.preset == nil ? quality.displayName : "展开高级质量")
+        .inspectorActionButtonStyle(prominent: quality.preset == nil)
+        .help(quality.preset == nil ? quality.displayName : "展开 1–10 级高级质量")
+        .popover(isPresented: $isAdvancedExpanded, arrowEdge: .top) {
+            advancedControlsPopover(item)
+                .preferredColorScheme(.dark)
+                .environment(\.colorScheme, .dark)
+        }
     }
 
     @ViewBuilder
@@ -413,59 +570,70 @@ struct InspectorView: View {
             if let candidate = displayedPNGCandidate(item) {
                 Text(pngCandidateSummary(candidate))
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.78))
             }
             Button("进一步减小…", action: actions.preparePNGPaletteCandidates)
-                .buttonStyle(.borderedProminent)
+                .inspectorActionButtonStyle(prominent: true)
         case .preparing:
             ProgressView()
                 .controlSize(.small)
             Text("正在准备更小的 PNG 结果…")
                 .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.9))
         case .ready:
             if item.pngCandidates.count > 1 {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text("更小")
-                        Slider(
-                            value: $pngCandidatePosition,
-                            in: 0 ... Double(max(0, item.pngCandidates.count - 1)),
-                            step: 1,
-                            onEditingChanged: { editing in
-                                isEditingPNGCandidate = editing
-                                pngCandidateDebounceTask?.cancel()
-                                if !editing { submitPNGCandidate(item: item) }
-                            }
-                        )
-                        .frame(width: 260)
-                        .onChange(of: pngCandidatePosition) { _, _ in
-                            guard !isEditingPNGCandidate else { return }
-                            schedulePNGCandidateSubmission(itemID: item.id)
+                HStack(spacing: 10) {
+                    Text("更小")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.72))
+                    Slider(
+                        value: $pngCandidatePosition,
+                        in: 0 ... Double(max(0, item.pngCandidates.count - 1)),
+                        step: 1,
+                        onEditingChanged: { editing in
+                            isEditingPNGCandidate = editing
+                            pngCandidateDebounceTask?.cancel()
+                            if !editing { submitPNGCandidate(item: item) }
                         }
-                        Text("更清晰")
+                    )
+                    .frame(width: 220)
+                    .onChange(of: pngCandidatePosition) { _, _ in
+                        guard !isEditingPNGCandidate else { return }
+                        schedulePNGCandidateSubmission(itemID: item.id)
                     }
+                    Text("更清晰")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.72))
                     if let candidate = displayedPNGCandidate(item) {
+                        Divider()
+                            .frame(height: 16)
                         Text(pngCandidateSummary(candidate))
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(1)
                     }
                 }
             } else {
-                VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 10) {
                     if let candidate = displayedPNGCandidate(item) {
                         Text(pngCandidateSummary(candidate))
                             .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.9))
                     }
-                    Text("此图片没有更小且有效的调色板结果。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    Text("无更小且有效的调色板结果")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.68))
                 }
             }
         case let .failed(message):
             if let candidate = displayedPNGCandidate(item) {
                 Text(pngCandidateSummary(candidate))
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.78))
             }
             Label("准备失败：\(message)", systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
@@ -473,14 +641,21 @@ struct InspectorView: View {
                 .lineLimit(1)
                 .help(message)
             Button("重试", action: actions.preparePNGPaletteCandidates)
+                .inspectorActionButtonStyle(prominent: false)
         }
     }
 
-    private func advancedControls(_ item: SessionItem) -> some View {
+    private func advancedControlsPopover(_ item: SessionItem) -> some View {
         let level = QualityLevel(rawValue: Int(advancedLevel.rounded())) ?? .six
-        return HStack(spacing: 12) {
-            Text("高级")
-                .font(.system(size: 12, weight: .semibold))
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("高级质量")
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text("\(level.rawValue) / 10")
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+            }
             Slider(
                 value: $advancedLevel,
                 in: 1 ... 10,
@@ -492,7 +667,6 @@ struct InspectorView: View {
                 }
             )
             .help("调整压缩质量")
-            .frame(width: 300)
             .onChange(of: advancedLevel) { _, _ in
                 guard AdvancedQualityInteractionPolicy.shouldScheduleSettledChange(
                     level: currentAdvancedLevel,
@@ -501,18 +675,13 @@ struct InspectorView: View {
                 ) else { return }
                 scheduleAdvancedSubmission(itemID: item.id)
             }
-            Text("\(level.rawValue)/10")
-                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                .monospacedDigit()
-                .frame(width: 38, alignment: .trailing)
             Text(parameterSummary(level: level, format: activeFormat(item)))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-            Spacer()
         }
-        .padding(.horizontal, 16)
-        .frame(height: 50)
+        .padding(14)
+        .frame(width: 290)
     }
 
     private func positionText(_ item: SessionItem) -> String {
@@ -682,11 +851,13 @@ struct InspectorView: View {
     }
 }
 
+@Observable
 @MainActor
-final class SynchronizedViewportGroup: ObservableObject {
-    private var canvases: [WeakCanvas] = []
-    private var isSynchronizing = false
-    private var currentState = ViewportState(magnification: 1, centerX: 0.5, centerY: 0.5)
+final class SynchronizedViewportGroup {
+    private(set) var magnification: CGFloat = 1
+    @ObservationIgnored private var canvases: [WeakCanvas] = []
+    @ObservationIgnored private var isSynchronizing = false
+    @ObservationIgnored private var currentState = ViewportState(magnification: 1, centerX: 0.5, centerY: 0.5)
 
     func register(_ canvas: InspectorCanvasView) {
         canvases.removeAll { $0.value == nil }
@@ -707,6 +878,7 @@ final class SynchronizedViewportGroup: ObservableObject {
         source.apply(proposedState)
         let canonicalState = source.viewportState
         currentState = canonicalState
+        updateMagnification(canonicalState.magnification)
         for canvas in canvases.compactMap(\.value) where canvas !== source {
             canvas.apply(canonicalState)
         }
@@ -718,6 +890,7 @@ final class SynchronizedViewportGroup: ObservableObject {
         defer { isSynchronizing = false }
         let state = source.viewportState
         currentState = state
+        updateMagnification(state.magnification)
         for canvas in canvases.compactMap(\.value) where canvas !== source {
             canvas.apply(state)
         }
@@ -733,6 +906,14 @@ final class SynchronizedViewportGroup: ObservableObject {
         guard let first = canvases.compactMap(\.value).first else { return }
         let magnification = first.fitMagnification
         applyToAll(ViewportState(magnification: magnification, centerX: 0.5, centerY: 0.5))
+    }
+
+    func zoomIn() {
+        setMagnification(currentState.magnification * 1.25)
+    }
+
+    func zoomOut() {
+        setMagnification(currentState.magnification / 1.25)
     }
 
     func setMagnification(_ value: CGFloat) {
@@ -751,6 +932,7 @@ final class SynchronizedViewportGroup: ObservableObject {
     private func applyToAll(_ state: ViewportState) {
         guard let first = canvases.compactMap(\.value).first else {
             currentState = state
+            updateMagnification(state.magnification)
             return
         }
         isSynchronizing = true
@@ -758,6 +940,7 @@ final class SynchronizedViewportGroup: ObservableObject {
         first.apply(state)
         let canonicalState = first.viewportState
         currentState = canonicalState
+        updateMagnification(canonicalState.magnification)
         for canvas in canvases.compactMap(\.value) where canvas !== first {
             canvas.apply(canonicalState)
         }
@@ -767,6 +950,45 @@ final class SynchronizedViewportGroup: ObservableObject {
         isSynchronizing = true
         defer { isSynchronizing = false }
         canvas.apply(state)
+    }
+
+    private func updateMagnification(_ value: CGFloat) {
+        if abs(magnification - value) > 0.001 {
+            magnification = value
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    fileprivate func inspectorControlSurface(cornerRadius: CGFloat) -> some View {
+        self
+            .background {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(.black.opacity(0.30))
+                    }
+            }
+            .environment(\.colorScheme, .dark)
+            .overlay {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(.white.opacity(0.14), lineWidth: 0.7)
+            }
+    }
+
+    @ViewBuilder
+    fileprivate func inspectorActionButtonStyle(prominent: Bool) -> some View {
+        if prominent {
+            self
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+        } else {
+            self
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+        }
     }
 }
 

@@ -358,6 +358,40 @@ final class SessionFileStore: @unchecked Sendable {
         return finalURL
     }
 
+    func removePublishedArtifactIfUnmodified(
+        _ url: URL,
+        expectedFingerprint: PublishedFingerprint
+    ) -> PublishedArtifactRemovalOutcome {
+        guard fileManager.fileExists(atPath: url.path) else {
+            return .alreadyMissing
+        }
+        let quarantined = url.deletingLastPathComponent()
+            .appendingPathComponent(".lithe-undo-\(UUID().uuidString)")
+        do {
+            try fileManager.moveItem(at: url, to: quarantined)
+        } catch {
+            return fileManager.fileExists(atPath: url.path) ? .failed : .alreadyMissing
+        }
+        if (try? fingerprint(of: quarantined)) == expectedFingerprint {
+            do {
+                try fileManager.removeItem(at: quarantined)
+                return .removed
+            } catch {
+                try? fileManager.moveItem(at: quarantined, to: url)
+                return .failed
+            }
+        }
+        let destination = fileManager.fileExists(atPath: url.path)
+            ? OutputNaming.preservedURL(outputURL: url)
+            : url
+        do {
+            try fileManager.moveItem(at: quarantined, to: destination)
+        } catch {
+            return .failed
+        }
+        return .preservedChanged
+    }
+
     func cleanup() {
         guard fileManager.fileExists(atPath: manifestURL.path) else { return }
         try? fileManager.removeItem(at: rootURL)

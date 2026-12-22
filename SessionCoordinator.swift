@@ -49,6 +49,7 @@ final class SessionCoordinator: @unchecked Sendable {
     private var activeRecompressionCount = 0
     private var activeTrashCount = 0
     private var trashInFlightSourceURLs: Set<URL> = []
+    private let onOpenSettings: (() -> Void)?
 
     var hasActiveSession: Bool {
         (!model.items.isEmpty || !model.zipItems.isEmpty || !model.trashRecords.isEmpty)
@@ -57,10 +58,16 @@ final class SessionCoordinator: @unchecked Sendable {
 
     init(
         fileStore: SessionFileStore? = nil,
-        compressionEngine: CompressionEngine = CompressionEngine()
+        compressionEngine: CompressionEngine = CompressionEngine(),
+        onOpenSettings: (() -> Void)? = nil
     ) throws {
         self.fileStore = try fileStore ?? SessionFileStore()
         self.compressionEngine = compressionEngine
+        self.onOpenSettings = onOpenSettings
+    }
+
+    func setSettingsWindowOpen(_ open: Bool) {
+        setActivity(.settings, active: open)
     }
 
     func receive(urls: [URL]) {
@@ -75,6 +82,7 @@ final class SessionCoordinator: @unchecked Sendable {
         }
         guard !supported.isEmpty else {
             model.bannerMessage = "仅支持本地 JPG、JPEG 和静态 PNG 文件"
+            model.bannerUndoAction = nil
             showPanel()
             resetAutoCloseTimer()
             return
@@ -83,6 +91,7 @@ final class SessionCoordinator: @unchecked Sendable {
             try fileStore.ensureTemporaryCapacity(for: supported)
         } catch {
             model.bannerMessage = error.localizedDescription
+            model.bannerUndoAction = nil
             showPanel()
             resetAutoCloseTimer()
             return
@@ -98,8 +107,10 @@ final class SessionCoordinator: @unchecked Sendable {
                 automaticTrashEnabled: automaticTrash
             )
         }
+        model.beginCompressionPresentation(for: newItems)
         model.append(newItems)
         model.bannerMessage = nil
+        model.bannerUndoAction = nil
         pendingBatchCount += 1
         model.activities.insert(.processing)
         showPanel()
@@ -116,6 +127,19 @@ final class SessionCoordinator: @unchecked Sendable {
         }
         worker.async { [weak self] in
             self?.processBatch(jobs, requestID: requestID)
+        }
+        let thumbnailTargets = newItems.map { ($0.id, $0.sourceURL) }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            for (itemID, sourceURL) in thumbnailTargets {
+                guard let image = ImageThumbnailLoader.makeThumbnail(for: sourceURL) else { continue }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let item = self?.model.item(id: itemID),
+                              item.thumbnail == nil else { return }
+                        item.thumbnail = image
+                    }
+                }
+            }
         }
     }
 
@@ -253,8 +277,17 @@ final class SessionCoordinator: @unchecked Sendable {
             item.publishedURL = publishedURL
             item.publishedFingerprint = fingerprint
             item.status = .ready
-            item.thumbnail = result.selectedCandidate.flatMap { NSImage(contentsOf: $0.url) }
-                ?? NSImage(contentsOf: snapshot)
+            let thumbSource = result.selectedCandidate?.url ?? snapshot
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let image = ImageThumbnailLoader.makeThumbnail(for: thumbSource) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let current = self?.model.item(id: itemID),
+                              current.generation == generation else { return }
+                        current.thumbnail = image
+                    }
+                }
+            }
         }
         showPanel()
     }
@@ -297,14 +330,21 @@ final class SessionCoordinator: @unchecked Sendable {
     private func makeResultActions() -> ResultActions {
         ResultActions(
             inspect: { [weak self] in self?.openInspector() },
+            inspectItem: { [weak self] id in self?.openInspector(for: id) },
             reveal: { [weak self] in
                 guard let self else { return }
                 SystemActions.reveal(self.model.selectedOrAllPublishedURLs())
                 self.resetAutoCloseTimer()
             },
+            revealItem: { [weak self] id in self?.revealImageRecord(id) },
+            copyItem: { [weak self] id in self?.copyImageRecord(id) },
             zip: { [weak self] in self?.createZip() },
             trashAllOriginals: { [weak self] in self?.trashAllEligibleOriginals() },
-            undoTrash: { [weak self] in self?.undoTrash() },
+            undoBannerAction: { [weak self] action in self?.performBannerUndo(action) },
+            openSettings: { [weak self] in
+                self?.resetAutoCloseTimer()
+                self?.onOpenSettings?()
+            },
             close: { [weak self] in self?.requestClose() },
             revealURL: { [weak self] url in
                 SystemActions.reveal([url])
@@ -312,6 +352,10 @@ final class SessionCoordinator: @unchecked Sendable {
             },
             select: { [weak self] id, modifiers in
                 self?.model.select(id: id, modifiers: modifiers)
+                self?.resetAutoCloseTimer()
+            },
+            selectAll: { [weak self] in
+                self?.model.selectAll()
                 self?.resetAutoCloseTimer()
             },
             prepareImageDrag: { [weak self] id, modifiers in
@@ -325,11 +369,44 @@ final class SessionCoordinator: @unchecked Sendable {
                 self?.resetAutoCloseTimer()
             },
             dragActivity: { [weak self] active in self?.setActivity(.dragging, active: active) },
-            hoverActivity: { [weak self] active in self?.setActivity(.hovering, active: active) },
+            hoverActivity: { [weak self] active in
+                if active { self?.model.refreshOutputPresence() }
+                self?.setActivity(.hovering, active: active)
+            },
+            animationActivity: { [weak self] active in self?.setActivity(.compressionAnimation, active: active) },
             menuActivity: { [weak self] active in self?.setActivity(.menu, active: active) },
+            panelMoved: { [weak self] in self?.resetAutoCloseTimer() },
+            refreshOutputPresence: { [weak self] in self?.model.refreshOutputPresence() },
             removeImageRecord: { [weak self] id in self?.removeImageRecord(id) },
             removeZipRecord: { [weak self] id in self?.removeZipRecord(id) }
         )
+    }
+
+    private func revealImageRecord(_ id: UUID) {
+        guard let item = model.item(id: id),
+              let url = accessibleURL(for: item) else { return }
+        SystemActions.reveal([url])
+        resetAutoCloseTimer()
+    }
+
+    private func copyImageRecord(_ id: UUID) {
+        guard let item = model.item(id: id),
+              let url = accessibleURL(for: item) else { return }
+        LithePasteboard.write(fileURLs: [url], requestID: UUID())
+        model.bannerMessage = "已复制到剪贴板"
+        model.bannerUndoAction = nil
+        resetAutoCloseTimer()
+    }
+
+    private func accessibleURL(for item: SessionItem) -> URL? {
+        switch item.status {
+        case .ready:
+            return item.publishedOutputExists ? item.publishedURL : nil
+        case .noBenefit:
+            return FileManager.default.fileExists(atPath: item.sourceURL.path) ? item.sourceURL : nil
+        default:
+            return nil
+        }
     }
 
     private func removeImageRecord(_ id: UUID) {
@@ -358,9 +435,13 @@ final class SessionCoordinator: @unchecked Sendable {
         )
     }
 
-    private func openInspector() {
-        let selected = model.inspectableItems.first { model.selectedItemIDs.contains($0.id) }
-        guard let item = selected ?? model.inspectableItems.first else { return }
+    private func openInspector(for itemID: UUID? = nil) {
+        guard !model.activities.contains(.processing),
+              let item = model.preferredInspectorItem(requestedID: itemID) else { return }
+        if itemID != nil {
+            model.selectedItemIDs = [item.id]
+            model.selectionAnchorID = item.id
+        }
         model.inspectorItemID = item.id
         model.activities.remove(.hovering)
         model.activities.insert(.inspector)
@@ -740,6 +821,7 @@ final class SessionCoordinator: @unchecked Sendable {
         if let error {
             item.generationFailureMessage = error.localizedDescription
             model.bannerMessage = error.localizedDescription
+            model.bannerUndoAction = nil
             return
         }
         guard let candidate, let publication else { return }
@@ -763,6 +845,7 @@ final class SessionCoordinator: @unchecked Sendable {
         item.status = .ready
         if publication.preservedOldOutput {
             model.bannerMessage = "旧输出已被修改，因此已保留"
+            model.bannerUndoAction = nil
         }
         refreshClipboardAfterInspectorChange()
         showPanel()
@@ -847,15 +930,20 @@ final class SessionCoordinator: @unchecked Sendable {
                             )
                         }
                       ) else { return }
+                let publishedFingerprint = try self.fileStore.fingerprint(of: published)
                 let artifact = ZipArtifact(
                     sessionURL: sessionURL,
                     publishedURL: published,
-                    includedItemIDs: includedIDs
+                    includedItemIDs: includedIDs,
+                    publishedFingerprint: publishedFingerprint
                 )
+                let packedCount = entries.count
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         self.model.zipItems.append(SessionZipItem(artifact: artifact))
                         self.model.activities.remove(.zipping)
+                        self.model.bannerMessage = "已打包 \(packedCount) 张图片"
+                        self.model.bannerUndoAction = .zip(artifact.id)
                         if UserDefaults.standard.bool(forKey: LitheDefaults.autoCopyResults) {
                             LithePasteboard.write(fileURLs: [published], requestID: UUID())
                         }
@@ -868,9 +956,69 @@ final class SessionCoordinator: @unchecked Sendable {
                     MainActor.assumeIsolated {
                         self.model.activities.remove(.zipping)
                         self.model.bannerMessage = "ZIP 失败：\(error.localizedDescription)"
+                        self.model.bannerUndoAction = nil
                         self.showPanel()
                         self.resetAutoCloseTimer()
                     }
+                }
+            }
+        }
+    }
+
+    private func performBannerUndo(_ action: BannerUndoAction) {
+        switch action {
+        case .trash:
+            undoTrash()
+        case let .zip(artifactID):
+            undoZip(artifactID: artifactID)
+        }
+    }
+
+    private func undoZip(artifactID: UUID) {
+        guard !model.isClosing,
+              !model.activities.contains(.undoing),
+              let zipItem = model.zipItems.first(where: { $0.id == artifactID }) else { return }
+        let artifact = zipItem.artifact
+        guard let expectedFingerprint = artifact.publishedFingerprint else {
+            model.removeZipRecord(id: artifact.id)
+            model.bannerMessage = "无法校验压缩包，已仅移除记录"
+            model.bannerUndoAction = nil
+            resetAutoCloseTimer()
+            return
+        }
+        model.activities.insert(.undoing)
+        autoCloseTimer?.invalidate()
+        worker.async { [weak self] in
+            guard let self else { return }
+            let outcome = self.fileStore.removePublishedArtifactIfUnmodified(
+                artifact.publishedURL,
+                expectedFingerprint: expectedFingerprint
+            )
+            if outcome == .removed || outcome == .alreadyMissing {
+                try? FileManager.default.removeItem(at: artifact.sessionURL)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.model.activities.remove(.undoing)
+                    switch outcome {
+                    case .removed:
+                        self.model.removeZipRecord(id: artifact.id)
+                        self.model.bannerMessage = "已撤销打包"
+                        self.model.bannerUndoAction = nil
+                        self.refreshClipboardAfterInspectorChange()
+                    case .alreadyMissing:
+                        self.model.removeZipRecord(id: artifact.id)
+                        self.model.bannerMessage = "压缩包已不存在，已移除记录"
+                        self.model.bannerUndoAction = nil
+                        self.refreshClipboardAfterInspectorChange()
+                    case .preservedChanged:
+                        self.model.bannerMessage = "压缩包已被修改，已保留文件"
+                        self.model.bannerUndoAction = nil
+                    case .failed:
+                        self.model.bannerMessage = "撤销打包失败"
+                    }
+                    self.showPanel()
+                    self.resetAutoCloseTimer()
                 }
             }
         }
@@ -900,7 +1048,10 @@ final class SessionCoordinator: @unchecked Sendable {
             )
         }
         guard !candidates.isEmpty else {
-            if !automatic { model.bannerMessage = "没有可移到废纸篓的原图" }
+            if !automatic {
+                model.bannerMessage = "没有可移到废纸篓的原图"
+                model.bannerUndoAction = nil
+            }
             return
         }
         trashInFlightSourceURLs.formUnion(candidates.map { $0.sourceURL.standardizedFileURL })
@@ -1063,12 +1214,15 @@ final class SessionCoordinator: @unchecked Sendable {
         if activeTrashCount == 0 { model.activities.remove(.trashing) }
         if let message {
             model.bannerMessage = message
+            model.bannerUndoAction = model.trashRecords.isEmpty ? nil : .trash
         } else if count > 0 {
             model.bannerMessage = skipped > 0
                 ? "已将 \(count) 个原文件移到废纸篓，跳过 \(skipped) 个"
                 : "已将 \(count) 个原文件移到废纸篓"
+            model.bannerUndoAction = model.trashRecords.isEmpty ? nil : .trash
         } else if !automatic, model.bannerMessage == nil {
             model.bannerMessage = "原图或输出已变化，未执行操作"
+            model.bannerUndoAction = nil
         }
         showPanel()
         resetAutoCloseTimer()
@@ -1134,6 +1288,7 @@ final class SessionCoordinator: @unchecked Sendable {
                     self.model.bannerMessage = finalFailureCount == 0
                         ? "已恢复 \(finalRestoredDestinations.count) 个原文件"
                         : "已恢复 \(finalRestoredDestinations.count) 个，\(finalFailureCount) 个失败"
+                    self.model.bannerUndoAction = self.model.trashRecords.isEmpty ? nil : .trash
                     self.showPanel()
                     self.resetAutoCloseTimer()
                 }
@@ -1207,10 +1362,8 @@ final class SessionCoordinator: @unchecked Sendable {
 
     private func showPanel() {
         guard model.allowsResultPanelPresentation else { return }
-        panelController.show(
-            itemCount: model.items.count + model.zipItems.count,
-            hasBanner: model.bannerMessage != nil
-        )
+        model.refreshOutputPresence()
+        panelController.show()
     }
 
     private func fixedDestinationDirectory() -> URL? {

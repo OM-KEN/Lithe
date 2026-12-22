@@ -31,41 +31,81 @@ struct LitheSettingsView: View {
             }
 
             Section("输出位置") {
-                HStack {
-                    Text(fixedOutputDirectory.isEmpty ? "与原图相同" : fixedOutputDirectory)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button("选择…") { chooseOutputDirectory() }
-                    if !fixedOutputDirectory.isEmpty {
-                        Button("重置") { fixedOutputDirectory = "" }
+                LabeledContent("保存位置") {
+                    Menu {
+                        Button {
+                            fixedOutputDirectory = ""
+                        } label: {
+                            HStack {
+                                Text("与原图相同")
+                                if fixedOutputDirectory.isEmpty {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        if !fixedOutputDirectory.isEmpty {
+                            Button {
+                                // Keep current directory selected.
+                            } label: {
+                                HStack {
+                                    Text(outputDirectoryDisplayName)
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("选择文件夹…") { chooseOutputDirectory() }
+                    } label: {
+                        Label(
+                            fixedOutputDirectory.isEmpty ? "与原图相同" : outputDirectoryDisplayName,
+                            systemImage: fixedOutputDirectory.isEmpty ? "doc.on.doc" : "folder"
+                        )
+                    }
+                    .fixedSize()
+                }
+                if !fixedOutputDirectory.isEmpty {
+                    HStack(spacing: 8) {
+                        Text(abbreviatedOutputDirectory)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(fixedOutputDirectory)
+                        Spacer()
+                        Button("在 Finder 中显示") {
+                            NSWorkspace.shared.activateFileViewerSelecting([
+                                URL(fileURLWithPath: fixedOutputDirectory, isDirectory: true)
+                            ])
+                        }
+                        .buttonStyle(.link)
+                        .font(.caption)
                     }
                 }
             }
 
             Section("关于") {
-                HStack {
-                    Text("Lithe")
-                    Spacer()
-                    Text(Bundle.main.object(
-                        forInfoDictionaryKey: "CFBundleShortVersionString"
-                    ) as? String ?? "0.1.0")
+                LabeledContent("版本") {
+                    Text(appVersion)
                         .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                LabeledContent("文档") {
+                    HStack(spacing: 8) {
+                        Button("查看许可证") { openResource(name: "LICENSE", fileExtension: nil) }
+                        Button("第三方声明") {
+                            openResource(name: "THIRD_PARTY_NOTICES", fileExtension: "md")
+                        }
+                    }
                 }
                 Text("GPL-3.0-or-later · 本软件不提供任何担保")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                HStack {
-                    Button("查看许可证") { openResource(name: "LICENSE", fileExtension: nil) }
-                    Button("第三方声明") {
-                        openResource(name: "THIRD_PARTY_NOTICES", fileExtension: "md")
-                    }
-                }
             }
         }
         .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
         .frame(width: 460)
-        .padding(.vertical, 12)
         .alert("自动移到废纸篓", isPresented: $showingTrashConfirmation) {
             Button("取消", role: .cancel) { autoTrashOriginals = false }
             Button("开启") {
@@ -75,6 +115,19 @@ struct LitheSettingsView: View {
         } message: {
             Text("压缩成功后，原图会移到系统废纸篓。你可以在结果窗口当前会话内撤销。")
         }
+    }
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+    }
+
+    private var outputDirectoryDisplayName: String {
+        let name = URL(fileURLWithPath: fixedOutputDirectory).lastPathComponent
+        return name.isEmpty ? fixedOutputDirectory : name
+    }
+
+    private var abbreviatedOutputDirectory: String {
+        (fixedOutputDirectory as NSString).abbreviatingWithTildeInPath
     }
 
     private func chooseOutputDirectory() {

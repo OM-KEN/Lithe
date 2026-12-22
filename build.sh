@@ -48,6 +48,8 @@ SOURCES=(
     ToolRunner.swift
     CompressionEngine.swift
     SessionModel.swift
+    CompressionAnimationState.swift
+    CompressionAnimationView.swift
     SystemActions.swift
     SessionCoordinator.swift
     ResultUI.swift
@@ -127,7 +129,11 @@ COMMON_SWIFTC_ARGS=(
     -framework CoreImage
     -framework UniformTypeIdentifiers
     -framework CryptoKit
+    -framework MetalKit
 )
+
+require_nonempty_file CompressionAnimation.metal
+cp CompressionAnimation.metal "$RESOURCES_DIR/CompressionAnimation.metal"
 
 ARCH_BINARIES=()
 for arch in arm64 x86_64; do
@@ -168,6 +174,7 @@ for tool in "${REQUIRED_TOOLS[@]}"; do
 done
 cmp -s LICENSE "$RESOURCES_DIR/LICENSE"
 cmp -s THIRD_PARTY_NOTICES.md "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
+cmp -s CompressionAnimation.metal "$RESOURCES_DIR/CompressionAnimation.metal"
 for license in "${REQUIRED_LICENSES[@]}"; do
     embedded_license="$RESOURCES_DIR/Licenses/$license"
     require_nonempty_file "$embedded_license"

@@ -56,6 +56,7 @@ swiftc -parse-as-library \
     ToolRunner.swift \
     CompressionEngine.swift \
     SessionModel.swift \
+    CompressionAnimationState.swift \
     SystemActions.swift \
     InspectorUI.swift \
     Tests/CoreTests.swift \

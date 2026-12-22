@@ -22,18 +22,23 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         LitheDefaults.register()
-        SessionFileStore.cleanAbandonedSessions()
+        CompressionMetalResources.warmUpInBackground()
+        DispatchQueue.global(qos: .utility).async {
+            SessionFileStore.cleanAbandonedSessions()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
-            let coordinator = try SessionCoordinator()
+            let coordinator = try SessionCoordinator(onOpenSettings: { [weak self] in
+                self?.showSettings()
+            })
             self.coordinator = coordinator
             if !pendingURLs.isEmpty {
                 coordinator.receive(urls: pendingURLs)
                 pendingURLs.removeAll()
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
                     guard let self, self.coordinator?.hasActiveSession != true else { return }
                     self.showSettings()
                 }
@@ -69,6 +74,7 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
 
     private func showSettings() {
         if let settingsController {
+            coordinator?.setSettingsWindowOpen(true)
             NSApp.activate(ignoringOtherApps: true)
             settingsController.window?.makeKeyAndOrderFront(nil)
             return
@@ -76,11 +82,13 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
         let controller = LitheSettingsWindowController { [weak self] in
             guard let self else { return }
             self.settingsController = nil
+            self.coordinator?.setSettingsWindowOpen(false)
             if self.coordinator?.hasActiveSession != true {
                 NSApp.terminate(nil)
             }
         }
         settingsController = controller
+        coordinator?.setSettingsWindowOpen(true)
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
     }
@@ -92,17 +100,25 @@ private final class LitheSettingsWindowController: NSWindowController, NSWindowD
 
     init(onClose: @escaping () -> Void) {
         self.onClose = onClose
+        let hostingView = NSHostingView(rootView: LitheSettingsView())
+        hostingView.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
+        let fitting = hostingView.fittingSize
+        let contentSize = NSSize(
+            width: max(460, fitting.width),
+            height: max(260, fitting.height)
+        )
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 470),
+            contentRect: NSRect(origin: .zero, size: contentSize),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
         )
         window.title = "Lithe 设置"
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: LitheSettingsView())
+        window.contentView = hostingView
         super.init(window: window)
         window.delegate = self
+        window.setContentSize(contentSize)
         window.center()
     }
 

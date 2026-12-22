@@ -1,6 +1,26 @@
 import AppKit
 import Foundation
+import ImageIO
 import Observation
+
+enum ImageThumbnailLoader {
+    nonisolated static func makeThumbnail(for url: URL, maxPixelSize: Int = 256) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(
+            cgImage: cgImage,
+            size: NSSize(width: cgImage.width, height: cgImage.height)
+        )
+    }
+}
 
 enum LitheDefaults {
     static let autoCopyResults = "autoCopyResults"
@@ -18,12 +38,19 @@ enum LitheDefaults {
     }
 }
 
+enum BannerUndoAction: Equatable {
+    case trash
+    case zip(UUID)
+}
+
 enum SessionActivity: Hashable {
+    case compressionAnimation
     case processing
     case recompressing
     case zipping
     case dragging
     case inspector
+    case settings
     case systemPanel
     case menu
     case trashing
@@ -163,13 +190,16 @@ final class SessionItem: Identifiable {
         id: UUID = UUID(),
         requestID: UUID,
         sourceURL: URL,
-        automaticTrashEnabled: Bool
+        automaticTrashEnabled: Bool,
+        loadThumbnailSynchronously: Bool = false
     ) {
         self.id = id
         self.requestID = requestID
         self.sourceURL = sourceURL
         self.automaticTrashEnabled = automaticTrashEnabled
-        thumbnail = NSImage(contentsOf: sourceURL)
+        if loadThumbnailSynchronously {
+            thumbnail = ImageThumbnailLoader.makeThumbnail(for: sourceURL)
+        }
     }
 
     var selectedCandidate: CompressionCandidate? {
@@ -264,8 +294,35 @@ final class SessionModel {
     var trashRecords: [TrashRecord] = []
     var activities: Set<SessionActivity> = []
     var bannerMessage: String?
+    var bannerUndoAction: BannerUndoAction?
     var inspectorItemID: UUID?
     var isClosing = false
+    private(set) var outputPresenceRevision = 0
+    private(set) var compressionCycleID: UUID?
+    private var compressionItemIDs: Set<UUID> = []
+
+    func refreshOutputPresence() {
+        outputPresenceRevision &+= 1
+    }
+
+    var compressionProgress: CompressionProgress {
+        let batch = items.filter { compressionItemIDs.contains($0.id) }
+        return CompressionProgress(
+            cycleID: compressionCycleID,
+            total: batch.count,
+            completed: batch.filter(\.canRemoveRecord).count,
+            failed: batch.filter { if case .failed = $0.status { return true }; return false }.count,
+            isProcessing: activities.contains(.processing)
+        )
+    }
+
+    func beginCompressionPresentation(for newItems: [SessionItem]) {
+        if !activities.contains(.processing) {
+            compressionCycleID = UUID()
+            compressionItemIDs.removeAll()
+        }
+        compressionItemIDs.formUnion(newItems.map(\.id))
+    }
 
     var activeImageItems: [SessionItem] { items }
 
@@ -299,6 +356,21 @@ final class SessionModel {
 
     var inspectableItems: [SessionItem] { items.filter(\.canInspect) }
 
+    func preferredInspectorItem(requestedID: UUID? = nil) -> SessionItem? {
+        if let requestedID {
+            return inspectableItems.first { $0.id == requestedID }
+        }
+        if let selected = inspectableItems.first(where: { selectedItemIDs.contains($0.id) }) {
+            return selected
+        }
+        return inspectableItems.first(where: \.reviewRecommended) ?? inspectableItems.first
+    }
+
+    func selectAll() {
+        selectedItemIDs = Set(items.map(\.id))
+        selectionAnchorID = items.last?.id
+    }
+
     func append(_ newItems: [SessionItem]) {
         items.append(contentsOf: newItems)
     }
@@ -312,6 +384,9 @@ final class SessionModel {
 
     func removeZipRecord(id: UUID) {
         zipItems.removeAll { $0.id == id }
+        if bannerUndoAction == .zip(id) {
+            bannerUndoAction = nil
+        }
     }
 
     func item(id: UUID) -> SessionItem? { items.first { $0.id == id } }

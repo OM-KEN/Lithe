@@ -5,18 +5,26 @@ import UniformTypeIdentifiers
 
 struct ResultActions {
     let inspect: () -> Void
+    let inspectItem: (UUID) -> Void
     let reveal: () -> Void
+    let revealItem: (UUID) -> Void
+    let copyItem: (UUID) -> Void
     let zip: () -> Void
     let trashAllOriginals: () -> Void
-    let undoTrash: () -> Void
+    let undoBannerAction: (BannerUndoAction) -> Void
+    let openSettings: () -> Void
     let close: () -> Void
     let revealURL: (URL) -> Void
     let select: (UUID, NSEvent.ModifierFlags) -> Void
+    let selectAll: () -> Void
     let prepareImageDrag: (UUID, NSEvent.ModifierFlags) -> [ImageDragItem]
     let applyMarqueeSelection: (Set<UUID>) -> Void
     let dragActivity: (Bool) -> Void
     let hoverActivity: (Bool) -> Void
+    let animationActivity: (Bool) -> Void
     let menuActivity: (Bool) -> Void
+    let panelMoved: () -> Void
+    let refreshOutputPresence: () -> Void
     let removeImageRecord: (UUID) -> Void
     let removeZipRecord: (UUID) -> Void
 }
@@ -26,38 +34,76 @@ final class LitheResultPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private final class ResultHostingView: NSHostingView<ResultView> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
-final class ResultPanelController {
+final class ResultPanelController: NSObject, NSWindowDelegate {
+    static let contentSize = NSSize(width: 360, height: 280)
     let panel: LitheResultPanel
-    private let hostingView: NSHostingView<ResultView>
+    private let hostingView: ResultHostingView
+    private let actions: ResultActions
     private var sessionVisibleFrame: NSRect?
     var visibleFrame: NSRect? { resolvedVisibleFrame() }
 
     init(model: SessionModel, actions: ResultActions) {
+        self.actions = actions
         panel = LitheResultPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 360, height: 220),
+            contentRect: NSRect(origin: .zero, size: Self.contentSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        hostingView = NSHostingView(rootView: ResultView(model: model, actions: actions))
-        panel.contentView = hostingView
+        hostingView = ResultHostingView(rootView: ResultView(model: model, actions: actions))
+        super.init()
+        let bounds = NSRect(origin: .zero, size: Self.contentSize)
+        let container = NSView(frame: bounds)
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.clear.cgColor
+
+        // Use frosted behind-window material for the outer card instead of a second
+        // NSGlassEffectView so inner buttons stay the sole Liquid Glass layer and
+        // keep their native interactive press animation.
+        let backdrop = NSVisualEffectView(frame: bounds)
+        backdrop.autoresizingMask = [.width, .height]
+        backdrop.material = .popover
+        backdrop.blendingMode = .behindWindow
+        backdrop.state = .active
+        backdrop.wantsLayer = true
+        backdrop.layer?.cornerRadius = ResultView.cardCornerRadius
+        backdrop.layer?.cornerCurve = .continuous
+        backdrop.layer?.masksToBounds = true
+
+        hostingView.sizingOptions = []
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        hostingView.frame = bounds
+        hostingView.autoresizingMask = [.width, .height]
+
+        container.addSubview(backdrop)
+        container.addSubview(hostingView)
+        panel.contentView = container
+        panel.delegate = self
         panel.isReleasedWhenClosed = false
         panel.becomesKeyOnlyIfNeeded = true
         panel.isFloatingPanel = true
+        panel.isMovable = true
+        panel.isMovableByWindowBackground = true
         panel.hidesOnDeactivate = false
         panel.level = .floating
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-        resize(itemCount: 1, hasBanner: false)
     }
 
-    func show(itemCount: Int, hasBanner: Bool) {
+    func show() {
+        let wasVisible = panel.isVisible
         _ = resolvedVisibleFrame()
-        resize(itemCount: itemCount, hasBanner: hasBanner)
-        positionNearCopied()
+        if !wasVisible {
+            positionNearCopied()
+        }
         panel.orderFrontRegardless()
     }
 
@@ -70,27 +116,12 @@ final class ResultPanelController {
         )?.visibleFrame
     }
 
-    func resize(itemCount: Int, hasBanner: Bool) {
-        let rows = max(1, Int(ceil(Double(max(1, itemCount)) / 3.0)))
-        let gridHeight = min(CGFloat(rows) * 126, 344)
-        let desiredHeight = 48 + gridHeight + 54 + (hasBanner ? 36 : 0) + 20
-        let availableHeight = sessionVisibleFrame.map { visible -> CGFloat in
-            let gap: CGFloat = 16
-            let copiedWidth: CGFloat = 360
-            let copiedReservedHeight: CGFloat = 360
-            let copiedLeft = visible.midX - copiedWidth / 2
-            let copiedRight = visible.midX + copiedWidth / 2
-            let fitsBeside = copiedRight + gap + 360 <= visible.maxX
-                || copiedLeft - gap - 360 >= visible.minX
-            if fitsBeside { return max(180, visible.height - 24) }
-            return max(180, visible.height - copiedReservedHeight - gap - 24)
-        } ?? desiredHeight
-        let height = min(desiredHeight, availableHeight)
-        let oldTop = panel.frame.maxY
-        panel.setContentSize(NSSize(width: 360, height: height))
-        if oldTop > 0 {
-            panel.setFrameOrigin(NSPoint(x: panel.frame.minX, y: oldTop - height))
-        }
+    func windowDidMove(_ notification: Notification) {
+        actions.panelMoved()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        actions.refreshOutputPresence()
     }
 
     private func positionNearCopied() {
@@ -138,77 +169,151 @@ struct ResultView: View {
     let model: SessionModel
     let actions: ResultActions
     @State private var cardFrames: [UUID: CGRect] = [:]
-    private static let cardCornerRadius: CGFloat = 32
+    @State private var compressionAnimation = CompressionAnimationPresentation()
+    @State private var panelSize = ResultPanelController.contentSize
+    @State private var pointerPosition: CGPoint?
+    static let cardCornerRadius: CGFloat = 32
+
+    private var totalCardCount: Int {
+        model.items.count + model.zipItems.count
+    }
 
     private var columns: [GridItem] {
-        let count = min(3, max(1, model.items.count + model.zipItems.count))
+        let count = min(3, max(1, totalCardCount))
         return Array(repeating: GridItem(.fixed(96), spacing: 8), count: count)
     }
 
+    private var isProcessing: Bool {
+        model.activities.contains(.processing)
+    }
+
     var body: some View {
-        VStack(spacing: 10) {
+        let _ = model.outputPresenceRevision
+        VStack(spacing: 6) {
             header
-            ScrollView {
-                LazyVGrid(columns: columns, alignment: .center, spacing: 10) {
-                    ForEach(model.items) { item in
-                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            GeometryReader { scrollGeometry in
+                ScrollView {
+                    LazyVGrid(columns: columns, alignment: .center, spacing: 10) {
+                        ForEach(model.items) { item in
+                            let accessible = isAccessibleOnDisk(item)
                             ResultImageCard(
                                 item: item,
                                 isSelected: model.selectedItemIDs.contains(item.id),
+                                canInspect: item.canInspect && !isProcessing,
+                                canReveal: accessible,
+                                canCopy: accessible,
                                 onSelect: { actions.select(item.id, $0) },
+                                onInspect: { actions.inspectItem(item.id) },
+                                onReveal: { actions.revealItem(item.id) },
+                                onCopy: { actions.copyItem(item.id) },
                                 onPrepareDrag: { actions.prepareImageDrag(item.id, $0) },
                                 onDragActivity: actions.dragActivity,
                                 onRemove: { actions.removeImageRecord(item.id) }
                             )
                             .reportResultCardFrame(id: item.id)
                         }
+                        ForEach(model.zipItems) { zipItem in
+                            ZipResultCard(
+                                item: zipItem,
+                                onDragActivity: actions.dragActivity,
+                                onReveal: { actions.revealURL(zipItem.artifact.publishedURL) },
+                                onRemove: { actions.removeZipRecord(zipItem.id) }
+                            )
+                        }
                     }
-                    ForEach(model.zipItems) { zipItem in
-                        ZipResultCard(
-                            item: zipItem,
-                            onDragActivity: actions.dragActivity,
-                            onReveal: { actions.revealURL(zipItem.artifact.publishedURL) },
-                            onRemove: { actions.removeZipRecord(zipItem.id) }
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, totalCardCount > 3 ? 2 : 0)
+                    .frame(
+                        maxWidth: .infinity,
+                        minHeight: scrollGeometry.size.height,
+                        alignment: totalCardCount <= 3 ? .center : .top
+                    )
+                    .coordinateSpace(name: ResultGridCoordinateSpace.name)
+                    .background {
+                        ResultMarqueeSelectionSurface(
+                            cardFrames: cardFrames,
+                            currentSelection: model.selectedItemIDs,
+                            onSelectionChanged: actions.applyMarqueeSelection
                         )
                     }
+                    .onPreferenceChange(ResultCardFramePreferenceKey.self) { cardFrames = $0 }
                 }
-                .padding(.horizontal, 2)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .coordinateSpace(name: ResultGridCoordinateSpace.name)
-                .background {
-                    ResultMarqueeSelectionSurface(
-                        cardFrames: cardFrames,
-                        currentSelection: model.selectedItemIDs,
-                        onSelectionChanged: actions.applyMarqueeSelection
-                    )
-                }
-                .onPreferenceChange(ResultCardFramePreferenceKey.self) { cardFrames = $0 }
+                .scrollIndicators(.automatic)
+                .resultScrollEdgeSoftEffect()
             }
-            .scrollIndicators(.automatic)
             if let banner = model.bannerMessage {
                 HStack(spacing: 6) {
+                    Image(systemName: bannerIcon)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
                     Text(banner)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                         .font(.system(size: 11))
-                    if !model.trashRecords.isEmpty {
-                        Button("撤销", action: actions.undoTrash)
+                        .help(banner)
+                    if let undoAction = model.bannerUndoAction {
+                        Button("撤销") { actions.undoBannerAction(undoAction) }
                             .buttonStyle(.link)
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: 11, weight: .semibold))
                     }
                 }
-                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(.primary.opacity(0.08), in: Capsule())
             }
             toolbar
         }
-        .padding(16)
-        .frame(width: 360)
-        .clipShape(RoundedRectangle(cornerRadius: Self.cardCornerRadius, style: .continuous))
+        .padding(.horizontal, 12)
+        .padding(.top, 12)
+        .padding(.bottom, 10)
+        .frame(width: ResultPanelController.contentSize.width, height: ResultPanelController.contentSize.height)
+        .background {
+            WindowDragHandleSurface()
+        }
+        .background {
+            keyboardShortcuts
+        }
+        .allowsHitTesting(!compressionAnimation.blocksContent)
+        .accessibilityHidden(compressionAnimation.isVisible)
+        .environment(\.controlActiveState, .active)
         .resultPanelSurface(cornerRadius: Self.cardCornerRadius)
         .overlay {
-            RoundedRectangle(cornerRadius: Self.cardCornerRadius, style: .continuous)
-                .stroke(.primary.opacity(0.15), lineWidth: 0.8)
+            GeometryReader { geometry in
+                ZStack {
+                    if compressionAnimation.isVisible {
+                        CompressionAnimationOverlay(presentation: compressionAnimation)
+                            .environment(\.colorScheme, .dark)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: Self.cardCornerRadius, style: .continuous))
+                .onAppear { panelSize = geometry.size }
+                .onChange(of: geometry.size) { _, size in panelSize = size }
+            }
+            .allowsHitTesting(false)
         }
         .onHover(perform: actions.hoverActivity)
+        .onContinuousHover { phase in
+            switch phase {
+            case .active(let point):
+                pointerPosition = point
+                compressionAnimation.pointerMoved(to: point, in: panelSize)
+            case .ended:
+                pointerPosition = nil
+            }
+        }
+        .onChange(of: model.compressionProgress, initial: true) { _, progress in
+            compressionAnimation.update(progress, onActivity: actions.animationActivity)
+            if let pointerPosition {
+                compressionAnimation.pointerMoved(to: pointerPosition, in: panelSize)
+            }
+        }
+        .onChange(of: model.bannerMessage) { _, banner in
+            if banner != nil { compressionAnimation.reveal() }
+        }
+        .onChange(of: model.isClosing) { _, closing in
+            if closing { compressionAnimation.stop() }
+        }
+        .onDisappear { compressionAnimation.stop() }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
             actions.menuActivity(true)
         }
@@ -217,57 +322,142 @@ struct ResultView: View {
         }
     }
 
+    private var bannerIcon: String {
+        switch model.bannerUndoAction {
+        case .zip: "archivebox.fill"
+        case .trash: "trash"
+        case nil: "info.circle.fill"
+        }
+    }
+
+    private func isAccessibleOnDisk(_ item: SessionItem) -> Bool {
+        switch item.status {
+        case .ready:
+            return item.publishedOutputExists
+        case .noBenefit:
+            return FileManager.default.fileExists(atPath: item.sourceURL.path)
+        default:
+            return false
+        }
+    }
+
+    private var keyboardShortcuts: some View {
+        ZStack {
+            Button("") {
+                guard !compressionAnimation.blocksContent,
+                      !model.inspectableItems.isEmpty,
+                      !isProcessing else { return }
+                actions.inspect()
+            }
+            .keyboardShortcut(.space, modifiers: [])
+
+            Button("") {
+                guard !compressionAnimation.blocksContent else { return }
+                actions.selectAll()
+            }
+            .keyboardShortcut("a", modifiers: .command)
+
+            Button("") {
+                guard !compressionAnimation.blocksContent else { return }
+                actions.close()
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+        }
+        .opacity(0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
     private var header: some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(model.summaryText)
                 .font(.system(size: 13, weight: .semibold))
+                .monospacedDigit()
                 .lineLimit(1)
-            Spacer()
-            iconButton(
-                symbol: "xmark",
-                help: "关闭",
-                action: actions.close
-            )
+                .truncationMode(.tail)
+                .help(model.summaryText)
+            Spacer(minLength: 4)
+            ResultGlassGroup(spacing: 8) {
+                HStack(spacing: 8) {
+                    headerIconButton(
+                        symbol: "gearshape",
+                        help: "设置",
+                        action: actions.openSettings
+                    )
+                    headerIconButton(
+                        symbol: "xmark",
+                        help: "关闭",
+                        action: actions.close
+                    )
+                }
+            }
         }
-        .frame(height: 28)
+        .frame(height: 32)
+        .background { WindowDragHandleSurface() }
     }
 
     private var toolbar: some View {
-        HStack(spacing: 12) {
-            Spacer()
-            iconButton(
-                symbol: "rectangle.split.2x1",
-                help: "检查压缩前后",
-                prominent: true,
-                disabled: model.inspectableItems.isEmpty || model.activities.contains(.processing),
-                action: actions.inspect
-            )
-            iconButton(
-                symbol: "folder",
-                help: "在 Finder 中显示",
-                disabled: model.selectedOrAllPublishedURLs().isEmpty,
-                action: actions.reveal
-            )
-            iconButton(
-                symbol: "archivebox",
-                help: "打包为 ZIP",
-                disabled: model.selectedOrAllEffectiveItems().isEmpty,
-                action: actions.zip
-            )
-            iconButton(
-                symbol: "trash",
-                help: "将全部成功项的原图移到废纸篓",
-                disabled: !model.items.contains(where: { $0.status == .ready && $0.trashedURL == nil }),
-                role: .destructive,
-                action: actions.trashAllOriginals
-            )
-            Spacer()
+        ResultGlassGroup(spacing: 12) {
+            HStack(spacing: 4) {
+                toolbarActionButton(
+                    title: "对照检查",
+                    symbol: "rectangle.split.2x1",
+                    help: "对照检查压缩前后 (空格)",
+                    prominent: true,
+                    disabled: model.inspectableItems.isEmpty || isProcessing,
+                    action: actions.inspect
+                )
+                toolbarActionButton(
+                    title: "定位文件",
+                    symbol: "folder",
+                    help: "在 Finder 中定位结果文件",
+                    disabled: model.selectedOrAllPublishedURLs().isEmpty,
+                    action: actions.reveal
+                )
+                toolbarActionButton(
+                    title: "全部打包",
+                    symbol: "archivebox",
+                    help: "将结果全部打包为 ZIP",
+                    disabled: model.selectedOrAllEffectiveItems().isEmpty,
+                    action: actions.zip
+                )
+                toolbarActionButton(
+                    title: "删除原图",
+                    symbol: "trash",
+                    help: "将全部成功项的原图移到废纸篓",
+                    disabled: !model.items.contains(where: { $0.status == .ready && $0.trashedURL == nil }),
+                    role: .destructive,
+                    action: actions.trashAllOriginals
+                )
+            }
         }
-        .frame(height: 32)
+        .frame(maxWidth: .infinity)
+        .frame(height: 56)
+        .background { WindowDragHandleSurface() }
     }
 
     @ViewBuilder
-    private func iconButton(
+    private func headerIconButton(
+        symbol: String,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        ResultCircularGlassButton(
+            symbol: symbol,
+            symbolSize: 14.5,
+            diameter: 32,
+            prominent: false,
+            disabled: false,
+            role: nil,
+            action: action
+        )
+        .help(help)
+        .accessibilityLabel(help)
+    }
+
+    @ViewBuilder
+    private func toolbarActionButton(
+        title: String,
         symbol: String,
         help: String,
         prominent: Bool = false,
@@ -275,20 +465,35 @@ struct ResultView: View {
         role: ButtonRole? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        Button(role: role, action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
-                .frame(width: 28, height: 28)
-                .background {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(prominent ? Color.accentColor.opacity(0.18) : .primary.opacity(0.06))
+        VStack(spacing: 4) {
+            ResultCircularGlassButton(
+                symbol: symbol,
+                symbolSize: 16.5,
+                diameter: 38,
+                prominent: prominent,
+                disabled: disabled,
+                role: role,
+                action: action
+            )
+            .help(help)
+            .accessibilityLabel(help)
+
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(
+                    disabled
+                        ? AnyShapeStyle(.tertiary)
+                        : role == .destructive
+                            ? AnyShapeStyle(.red.opacity(0.92))
+                            : AnyShapeStyle(.primary.opacity(0.84))
+                )
+                .lineLimit(1)
+                .fixedSize()
+                .onTapGesture {
+                    if !disabled { action() }
                 }
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .disabled(disabled)
-        .help(help)
-        .accessibilityLabel(help)
+        .frame(maxWidth: .infinity)
     }
 
 }
@@ -296,7 +501,13 @@ struct ResultView: View {
 private struct ResultImageCard: View {
     let item: SessionItem
     let isSelected: Bool
+    let canInspect: Bool
+    let canReveal: Bool
+    let canCopy: Bool
     let onSelect: (NSEvent.ModifierFlags) -> Void
+    let onInspect: () -> Void
+    let onReveal: () -> Void
+    let onCopy: () -> Void
     let onPrepareDrag: (NSEvent.ModifierFlags) -> [ImageDragItem]
     let onDragActivity: (Bool) -> Void
     let onRemove: () -> Void
@@ -311,7 +522,7 @@ private struct ResultImageCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(isSelected ? Color.accentColor : .primary.opacity(0.12), lineWidth: isSelected ? 2 : 0.7)
+                    .stroke(isSelected ? Color.accentColor : .primary.opacity(0.10), lineWidth: isSelected ? 2 : 0.7)
             }
             .overlay(alignment: .bottomTrailing) {
                 reductionBadge
@@ -319,9 +530,15 @@ private struct ResultImageCard: View {
             }
             .overlay {
                 ImageCardDragSource(
+                    canInspect: canInspect,
+                    canReveal: canReveal,
+                    canCopy: canCopy,
                     canRemove: item.canRemoveRecord,
                     previewImage: item.thumbnail,
                     onSelect: onSelect,
+                    onInspect: onInspect,
+                    onReveal: onReveal,
+                    onCopy: onCopy,
                     onPrepareDrag: onPrepareDrag,
                     onDragActivity: onDragActivity,
                     onRemove: onRemove
@@ -344,19 +561,21 @@ private struct ResultImageCard: View {
            item.status == .ready || item.status == .noBenefit {
             let displayedPercent = max(0, percent)
             Text(displayedPercent > 0 ? "−\(displayedPercent)%" : "0%")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .fixedSize()
                 .foregroundStyle(.white)
                 .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(.black.opacity(0.78), in: Capsule())
+                .padding(.vertical, 2.5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(.black.opacity(0.36), in: Capsule())
+                .environment(\.colorScheme, .dark)
                 .overlay {
                     Capsule()
-                        .stroke(.white.opacity(0.28), lineWidth: 0.5)
+                        .stroke(.white.opacity(0.22), lineWidth: 0.5)
                 }
-                .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
                 .accessibilityLabel("压缩后减少 \(displayedPercent)%")
                 .allowsHitTesting(false)
         }
@@ -365,9 +584,13 @@ private struct ResultImageCard: View {
     @ViewBuilder
     private var thumbnail: some View {
         if let image = item.thumbnail {
-            Image(nsImage: image)
-                .resizable()
-                .scaledToFill()
+            ZStack {
+                Rectangle()
+                    .fill(.primary.opacity(0.04))
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+            }
         } else {
             Rectangle()
                 .fill(.quaternary)
@@ -410,8 +633,14 @@ private struct ResultImageCard: View {
         .font(.system(size: 10, weight: .semibold))
         .foregroundStyle(.white)
         .padding(.horizontal, 7)
-        .padding(.vertical, 5)
-        .background(.black.opacity(0.68), in: Capsule())
+        .padding(.vertical, 4)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(.black.opacity(0.42), in: Capsule())
+        .environment(\.colorScheme, .dark)
+        .overlay {
+            Capsule()
+                .stroke(.white.opacity(0.18), lineWidth: 0.5)
+        }
     }
 }
 
@@ -466,6 +695,7 @@ private final class ResultMarqueeSelectionView: NSView {
     private var commandAtStart = false
 
     override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
@@ -522,10 +752,33 @@ private final class ResultMarqueeSelectionView: NSView {
     }
 }
 
+private struct WindowDragHandleSurface: NSViewRepresentable {
+    func makeNSView(context: Context) -> WindowDragHandleView {
+        WindowDragHandleView()
+    }
+
+    func updateNSView(_ nsView: WindowDragHandleView, context: Context) { }
+}
+
+private final class WindowDragHandleView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
+
 private struct ImageCardDragSource: NSViewRepresentable {
+    let canInspect: Bool
+    let canReveal: Bool
+    let canCopy: Bool
     let canRemove: Bool
     let previewImage: NSImage?
     let onSelect: (NSEvent.ModifierFlags) -> Void
+    let onInspect: () -> Void
+    let onReveal: () -> Void
+    let onCopy: () -> Void
     let onPrepareDrag: (NSEvent.ModifierFlags) -> [ImageDragItem]
     let onDragActivity: (Bool) -> Void
     let onRemove: () -> Void
@@ -535,9 +788,15 @@ private struct ImageCardDragSource: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ImageCardDragSourceView, context: Context) {
+        view.canInspect = canInspect
+        view.canReveal = canReveal
+        view.canCopy = canCopy
         view.canRemove = canRemove
         view.previewImage = previewImage
         view.onSelect = onSelect
+        view.onInspect = onInspect
+        view.onReveal = onReveal
+        view.onCopy = onCopy
         view.onPrepareDrag = onPrepareDrag
         view.onDragActivity = onDragActivity
         view.onRemove = onRemove
@@ -545,9 +804,15 @@ private struct ImageCardDragSource: NSViewRepresentable {
 }
 
 private final class ImageCardDragSourceView: NSView, NSDraggingSource {
+    var canInspect = false
+    var canReveal = false
+    var canCopy = false
     var canRemove = false
     var previewImage: NSImage?
     var onSelect: ((NSEvent.ModifierFlags) -> Void)?
+    var onInspect: (() -> Void)?
+    var onReveal: (() -> Void)?
+    var onCopy: (() -> Void)?
     var onPrepareDrag: ((NSEvent.ModifierFlags) -> [ImageDragItem])?
     var onDragActivity: ((Bool) -> Void)?
     var onRemove: (() -> Void)?
@@ -556,6 +821,7 @@ private final class ImageCardDragSourceView: NSView, NSDraggingSource {
     private var didBeginDrag = false
     private var activeOperation: ImageFileDragOperation?
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
@@ -581,23 +847,78 @@ private final class ImageCardDragSourceView: NSView, NSDraggingSource {
     }
 
     override func mouseUp(with event: NSEvent) {
-        if !didBeginDrag { onSelect?(mouseDownModifiers) }
+        if !didBeginDrag {
+            if event.clickCount == 2, canInspect {
+                onSelect?([])
+                onInspect?()
+            } else {
+                onSelect?(mouseDownModifiers)
+            }
+        }
         mouseDownPoint = nil
         didBeginDrag = false
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard canRemove else { return nil }
         let menu = NSMenu()
-        let item = NSMenuItem(
-            title: "从结果中移除",
-            action: #selector(removeRecord),
-            keyEquivalent: ""
-        )
-        item.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
-        item.target = self
-        menu.addItem(item)
-        return menu
+        var addedPrimary = false
+        if canInspect {
+            let item = NSMenuItem(
+                title: "检查压缩前后",
+                action: #selector(inspectRecord),
+                keyEquivalent: ""
+            )
+            item.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: nil)
+            item.target = self
+            menu.addItem(item)
+            addedPrimary = true
+        }
+        if canReveal {
+            let item = NSMenuItem(
+                title: "在 Finder 中显示",
+                action: #selector(revealRecord),
+                keyEquivalent: ""
+            )
+            item.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+            item.target = self
+            menu.addItem(item)
+            addedPrimary = true
+        }
+        if canCopy {
+            let item = NSMenuItem(
+                title: "拷贝结果",
+                action: #selector(copyRecord),
+                keyEquivalent: ""
+            )
+            item.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+            item.target = self
+            menu.addItem(item)
+            addedPrimary = true
+        }
+        if canRemove {
+            if addedPrimary { menu.addItem(.separator()) }
+            let item = NSMenuItem(
+                title: "从结果中移除",
+                action: #selector(removeRecord),
+                keyEquivalent: ""
+            )
+            item.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
+            item.target = self
+            menu.addItem(item)
+        }
+        return menu.items.isEmpty ? nil : menu
+    }
+
+    @objc private func inspectRecord() {
+        onInspect?()
+    }
+
+    @objc private func revealRecord() {
+        onReveal?()
+    }
+
+    @objc private func copyRecord() {
+        onCopy?()
     }
 
     @objc private func removeRecord() {
@@ -732,24 +1053,131 @@ private final class ImageFileDragOperation {
     }
 }
 
-extension View {
-    /// Mirrors Copied's card surface: native Liquid Glass on macOS 26+, material otherwise.
-    @ViewBuilder
-    fileprivate func resultPanelSurface(cornerRadius: CGFloat) -> some View {
+private struct ResultCircularGlassButton: View {
+    let symbol: String
+    let symbolSize: CGFloat
+    let diameter: CGFloat
+    let prominent: Bool
+    let disabled: Bool
+    let role: ButtonRole?
+    let action: () -> Void
+
+    private var iconStyle: AnyShapeStyle {
+        if disabled {
+            return AnyShapeStyle(.tertiary)
+        }
+        if prominent {
+            return AnyShapeStyle(.white)
+        }
+        if role == .destructive {
+            return AnyShapeStyle(.red)
+        }
+        return AnyShapeStyle(.primary)
+    }
+
+    var body: some View {
 #if compiler(>=6.2)
         if #available(macOS 26, *) {
-            self.glassEffect(in: .rect(cornerRadius: cornerRadius))
-        } else {
-            self.background {
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.ultraThinMaterial)
+            Button(role: role, action: action) {
+                Image(systemName: symbol)
+                    .font(.system(size: symbolSize, weight: .medium))
+                    .foregroundStyle(iconStyle)
+                    .frame(width: diameter, height: diameter)
+                    .contentShape(Circle())
             }
+            .buttonStyle(.plain)
+            .glassEffect(
+                prominent && !disabled
+                    ? .regular.tint(Color(nsColor: .controlAccentColor).opacity(0.80)).interactive(true)
+                    : .regular.interactive(!disabled),
+                in: .circle
+            )
+            .opacity(disabled ? 0.55 : 1)
+            .disabled(disabled)
+        } else {
+            fallbackButton
         }
 #else
-        self.background {
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(.ultraThinMaterial)
+        fallbackButton
+#endif
+    }
+
+    @ViewBuilder
+    private var fallbackButton: some View {
+        let contentDiameter = max(18, diameter - 8)
+        if prominent {
+            Button(role: role, action: action) {
+                Image(systemName: symbol)
+                    .font(.system(size: symbolSize, weight: .medium))
+                    .frame(width: contentDiameter, height: contentDiameter)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.circle)
+            .disabled(disabled)
+        } else {
+            Button(role: role, action: action) {
+                Image(systemName: symbol)
+                    .font(.system(size: symbolSize, weight: .medium))
+                    .frame(width: contentDiameter, height: contentDiameter)
+                    .resultDestructiveTint(role == .destructive && !disabled)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.circle)
+            .disabled(disabled)
         }
+    }
+}
+
+private struct ResultGlassGroup<Content: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+#if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+#else
+        content()
+#endif
+    }
+}
+
+extension View {
+    /// The outer card backdrop is rendered by an AppKit `NSVisualEffectView` in
+    /// `ResultPanelController`; this adds a subtle crisp hairline rim around the card.
+    @ViewBuilder
+    fileprivate func resultPanelSurface(cornerRadius: CGFloat) -> some View {
+        self.overlay {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .strokeBorder(.primary.opacity(0.16), lineWidth: 0.8)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    fileprivate func resultDestructiveTint(_ active: Bool) -> some View {
+        if active {
+            self.foregroundStyle(.red)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    fileprivate func resultScrollEdgeSoftEffect() -> some View {
+#if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            self.scrollEdgeEffectStyle(.soft, for: .vertical)
+        } else {
+            self
+        }
+#else
+        self
 #endif
     }
 }
