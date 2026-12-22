@@ -48,6 +48,8 @@ struct CoreTests {
         selectionAndGenerationAreDeterministic()
         try resultDragPlanAndMarqueeSelectionAreDeterministic()
         resultPercentageUsesSelectedCandidateBytes()
+        resultPanelHeightExpandsOnlyWhenScrollingUpToThreeAndHalfRows()
+        inspectorSidebarWidthPersistsAndClampsSafely()
         compressionAnimationPreservesTimingAndRealProgress()
         compressionPresentationTracksOnlyCurrentWork()
         inspectorTargetSelectionAndSettingsActivityWorkAsExpected()
@@ -976,6 +978,7 @@ struct CoreTests {
             close: { },
             previous: { },
             next: { },
+            selectItem: { model.inspectorItemID = $0 },
             selectCandidate: { _ in },
             recompress: { _ in },
             preparePNGPaletteCandidates: { },
@@ -985,11 +988,21 @@ struct CoreTests {
         hostingView.frame = NSRect(x: 0, y: 0, width: 1_200, height: 690)
         hostingView.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        expect(
+            model.visitedInspectorItemIDs.contains(pngItem.id)
+                && !model.visitedInspectorItemIDs.contains(jpegItem.id),
+            "opening inspector marks only the viewed item as visited"
+        )
 
         model.inspectorItemID = jpegItem.id
         hostingView.layoutSubtreeIfNeeded()
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         hostingView.layoutSubtreeIfNeeded()
+        expect(
+            model.visitedInspectorItemIDs.contains(pngItem.id)
+                && model.visitedInspectorItemIDs.contains(jpegItem.id),
+            "switching inspector items records visited state for previously viewed filenames"
+        )
 
         func canvases(in view: NSView) -> [InspectorCanvasView] {
             let current = (view as? InspectorCanvasView).map { [$0] } ?? []
@@ -998,7 +1011,7 @@ struct CoreTests {
         let jpegCanvases = canvases(in: hostingView)
         expect(jpegCanvases.count == 2, "JPEG inspector keeps original and candidate canvases")
         expect(
-            jpegCanvases.allSatisfy { $0.frame.width > 500 && $0.frame.height > 500 },
+            jpegCanvases.allSatisfy { $0.frame.width > 420 && $0.frame.height > 500 },
             "JPEG inspector keeps both canvas columns visibly laid out"
         )
         expect(
@@ -2524,6 +2537,81 @@ struct CoreTests {
         case .none, .noneSkipFirst, .noneSkipLast: false
         default: true
         }
+    }
+
+    private static func resultPanelHeightExpandsOnlyWhenScrollingUpToThreeAndHalfRows() {
+        let compact = ResultPanelHeightPolicy.compactHeight
+        expect(!ResultPanelHeightPolicy.canExpand(cardCount: 1), "1 card stays single-row")
+        expect(!ResultPanelHeightPolicy.canExpand(cardCount: 3), "3 cards fit in one row")
+        expect(ResultPanelHeightPolicy.canExpand(cardCount: 4), "4 cards overflow into row 2")
+
+        // Before scrolling, multi-row panels remain compact.
+        expect(
+            ResultPanelHeightPolicy.targetHeight(cardCount: 12, hasBanner: false, isScrollExpanded: false) == compact,
+            "unscrolled 12-card panel stays compact"
+        )
+        // Single-row panel never grows even if scroll expansion is requested.
+        expect(
+            ResultPanelHeightPolicy.targetHeight(cardCount: 3, hasBanner: false, isScrollExpanded: true) == compact,
+            "3-card panel never expands"
+        )
+
+        let twoRows = ResultPanelHeightPolicy.targetHeight(cardCount: 4, hasBanner: false, isScrollExpanded: true)
+        let threeRows = ResultPanelHeightPolicy.targetHeight(cardCount: 9, hasBanner: false, isScrollExpanded: true)
+        let fourRows = ResultPanelHeightPolicy.targetHeight(cardCount: 12, hasBanner: false, isScrollExpanded: true)
+        let twentyRows = ResultPanelHeightPolicy.targetHeight(cardCount: 20, hasBanner: false, isScrollExpanded: true)
+        let fourRowsWithBanner = ResultPanelHeightPolicy.targetHeight(cardCount: 12, hasBanner: true, isScrollExpanded: true)
+        expect(twoRows > compact && twoRows < threeRows, "2-row expansion adapts cleanly between compact and 3 rows")
+        expect(threeRows < fourRows, "4+ rows expand further to show 3.5 rows")
+        expect(fourRows == twentyRows, "4+ rows cap consistently at 3.5 visible rows")
+        expect(fourRowsWithBanner == fourRows + ResultPanelHeightPolicy.bannerExtraHeight, "banner reserves its own vertical space")
+
+        // Downward resize anchors top edge and clamps inside visible screen height.
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let topAnchored = ResultPanelHeightPolicy.resizedFrame(
+            currentFrame: NSRect(x: 800, y: 608, width: 360, height: compact),
+            targetHeight: fourRows,
+            visibleFrame: visible
+        )
+        expect(abs(topAnchored.maxY - (608 + compact)) < 0.5, "expanding downward keeps top edge fixed")
+        expect(abs(topAnchored.height - fourRows) < 0.5, "expanded frame adopts target height")
+
+        let clampedNearBottom = ResultPanelHeightPolicy.resizedFrame(
+            currentFrame: NSRect(x: 800, y: 20, width: 360, height: compact),
+            targetHeight: fourRows,
+            visibleFrame: visible
+        )
+        expect(clampedNearBottom.minY >= visible.minY + ResultPanelHeightPolicy.screenEdgeMargin, "near-bottom expansion stays on screen")
+        expect(clampedNearBottom.maxY <= visible.maxY - ResultPanelHeightPolicy.screenEdgeMargin, "clamped panel stays below top margin")
+    }
+
+    private static func inspectorSidebarWidthPersistsAndClampsSafely() {
+        let suiteName = "com.lithe.tests.sidebar-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            expect(false, "failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        expect(
+            InspectorSidebarWidthPolicy.load(from: defaults) == InspectorSidebarWidthPolicy.defaultWidth,
+            "sidebar width defaults to wider defaultWidth when unset"
+        )
+        InspectorSidebarWidthPolicy.save(295, to: defaults)
+        expect(
+            InspectorSidebarWidthPolicy.load(from: defaults) == 295,
+            "dragged sidebar width persists across inspector reopenings"
+        )
+        InspectorSidebarWidthPolicy.save(0, to: defaults)
+        expect(
+            InspectorSidebarWidthPolicy.load(from: defaults) == 295,
+            "collapsing sidebar to zero width never overwrites saved width"
+        )
+        InspectorSidebarWidthPolicy.save(600, to: defaults)
+        expect(
+            InspectorSidebarWidthPolicy.load(from: defaults) == InspectorSidebarWidthPolicy.maxWidth,
+            "oversized sidebar width clamps to maximum"
+        )
     }
 
     private static func makePaletteFriendlyImage() -> CGImage {

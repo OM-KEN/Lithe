@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -38,16 +39,44 @@ private final class ResultHostingView: NSHostingView<ResultView> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+@Observable
+@MainActor
+private final class ResultScrollController {
+    var restoreRequestID = UUID()
+    var targetRestoreOffsetY: CGFloat?
+    @ObservationIgnored var latestOffsetY: CGFloat = 0
+}
+
+@MainActor
+private final class ResultPanelEventBridge {
+    var onScrollExpandRequested: (() -> Void)?
+    var onLayoutMetricsChanged: (() -> Void)?
+    var onAnimationVisibilityChanged: ((Bool) -> Void)?
+}
+
 @MainActor
 final class ResultPanelController: NSObject, NSWindowDelegate {
-    static let contentSize = NSSize(width: 360, height: 280)
+    static let contentSize = NSSize(
+        width: ResultPanelHeightPolicy.panelWidth,
+        height: ResultPanelHeightPolicy.compactHeight
+    )
     let panel: LitheResultPanel
+    private let model: SessionModel
     private let hostingView: ResultHostingView
     private let actions: ResultActions
+    private let eventBridge = ResultPanelEventBridge()
+    private let scrollController = ResultScrollController()
     private var sessionVisibleFrame: NSRect?
+    private var scrollMonitor: Any?
+    private var isScrollExpanded = false
+    private var isAnimationVisible = false
+    private var hasPreservedPresentation = false
+    private var preservedScrollOffsetY: CGFloat = 0
+    private var targetPanelHeight = ResultPanelHeightPolicy.compactHeight
     var visibleFrame: NSRect? { resolvedVisibleFrame() }
 
     init(model: SessionModel, actions: ResultActions) {
+        self.model = model
         self.actions = actions
         panel = LitheResultPanel(
             contentRect: NSRect(origin: .zero, size: Self.contentSize),
@@ -55,8 +84,24 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        hostingView = ResultHostingView(rootView: ResultView(model: model, actions: actions))
+        let bridge = eventBridge
+        hostingView = ResultHostingView(
+            rootView: ResultView(
+                model: model,
+                actions: actions,
+                scrollController: scrollController,
+                onScrollExpandRequested: { bridge.onScrollExpandRequested?() },
+                onLayoutMetricsChanged: { bridge.onLayoutMetricsChanged?() },
+                onAnimationVisibilityChanged: { bridge.onAnimationVisibilityChanged?($0) }
+            )
+        )
         super.init()
+        bridge.onScrollExpandRequested = { [weak self] in self?.expandForScrollingIfNeeded() }
+        bridge.onLayoutMetricsChanged = { [weak self] in self?.updatePanelHeight(animated: true) }
+        bridge.onAnimationVisibilityChanged = { [weak self] visible in
+            self?.handleAnimationVisibilityChanged(visible)
+        }
+
         let bounds = NSRect(origin: .zero, size: Self.contentSize)
         let container = NSView(frame: bounds)
         container.wantsLayer = true
@@ -96,18 +141,164 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         panel.isOpaque = false
         panel.hasShadow = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            self?.handleScrollWheel(event)
+            return event
+        }
+    }
+
+    deinit {
+        if let scrollMonitor {
+            NSEvent.removeMonitor(scrollMonitor)
+        }
     }
 
     func show() {
         let wasVisible = panel.isVisible
         _ = resolvedVisibleFrame()
         if !wasVisible {
+            if hasPreservedPresentation {
+                hasPreservedPresentation = false
+                updatePanelHeight(animated: false)
+                panel.orderFrontRegardless()
+                restoreScrollOffset(preservedScrollOffsetY)
+                return
+            }
+            resetToCompactHeight()
             positionNearCopied()
+            panel.orderFrontRegardless()
+            restoreScrollOffset(0)
+            return
         }
+        updatePanelHeight(animated: true)
         panel.orderFrontRegardless()
     }
 
-    func hide() { panel.orderOut(nil) }
+    func hide(preservingPresentation: Bool = false) {
+        if preservingPresentation {
+            preservedScrollOffsetY = currentScrollOffsetY()
+            hasPreservedPresentation = true
+            panel.orderOut(nil)
+            return
+        }
+        hasPreservedPresentation = false
+        preservedScrollOffsetY = 0
+        panel.orderOut(nil)
+        resetToCompactHeight()
+    }
+
+    private func currentScrollOffsetY() -> CGFloat {
+        if let scrollView = findScrollView(in: hostingView) {
+            return max(0, scrollView.contentView.bounds.origin.y)
+        }
+        return max(0, scrollController.latestOffsetY)
+    }
+
+    private func restoreScrollOffset(_ offsetY: CGFloat) {
+        let clampedTarget = max(0, offsetY)
+        scrollController.latestOffsetY = clampedTarget
+        scrollController.targetRestoreOffsetY = clampedTarget
+        scrollController.restoreRequestID = UUID()
+        applyScrollOffsetToScrollView(clampedTarget)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.panel.isVisible else { return }
+            self.applyScrollOffsetToScrollView(clampedTarget)
+        }
+    }
+
+    private func applyScrollOffsetToScrollView(_ offsetY: CGFloat) {
+        guard let scrollView = findScrollView(in: hostingView),
+              let documentView = scrollView.documentView else { return }
+        scrollView.layoutSubtreeIfNeeded()
+        let clipView = scrollView.contentView
+        let maxOffset = max(0, documentView.bounds.height - clipView.bounds.height)
+        let clampedY = min(max(0, offsetY), maxOffset)
+        let origin = NSPoint(x: clipView.bounds.origin.x, y: clampedY)
+        clipView.scroll(to: origin)
+        scrollView.reflectScrolledClipView(clipView)
+    }
+
+    private func findScrollView(in view: NSView) -> NSScrollView? {
+        if let scrollView = view as? NSScrollView {
+            return scrollView
+        }
+        for subview in view.subviews {
+            if let found = findScrollView(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    func expandForScrollingIfNeeded() {
+        let cardCount = model.items.count + model.zipItems.count
+        guard !isAnimationVisible, ResultPanelHeightPolicy.canExpand(cardCount: cardCount) else { return }
+        guard !isScrollExpanded else { return }
+        isScrollExpanded = true
+        updatePanelHeight(animated: true)
+    }
+
+    private func handleScrollWheel(_ event: NSEvent) {
+        guard panel.isVisible,
+              event.window === panel,
+              !isAnimationVisible,
+              event.momentumPhase.isEmpty,
+              event.scrollingDeltaY < -0.5,
+              let contentView = panel.contentView,
+              contentView.bounds.contains(event.locationInWindow) else { return }
+        expandForScrollingIfNeeded()
+    }
+
+    private func handleAnimationVisibilityChanged(_ visible: Bool) {
+        guard isAnimationVisible != visible else { return }
+        isAnimationVisible = visible
+        if visible, isScrollExpanded {
+            isScrollExpanded = false
+            updatePanelHeight(animated: panel.isVisible)
+        }
+    }
+
+    private func resetToCompactHeight() {
+        isScrollExpanded = false
+        targetPanelHeight = Self.contentSize.height
+        if abs(panel.frame.height - Self.contentSize.height) > 0.5
+            || abs(panel.frame.width - Self.contentSize.width) > 0.5 {
+            panel.setContentSize(Self.contentSize)
+        }
+    }
+
+    private func updatePanelHeight(animated: Bool) {
+        let cardCount = model.items.count + model.zipItems.count
+        if !ResultPanelHeightPolicy.canExpand(cardCount: cardCount) {
+            isScrollExpanded = false
+        }
+        let visible = panel.screen?.visibleFrame ?? resolvedVisibleFrame()
+        let desiredHeight = ResultPanelHeightPolicy.targetHeight(
+            cardCount: cardCount,
+            hasBanner: model.bannerMessage != nil,
+            isScrollExpanded: isScrollExpanded && !isAnimationVisible,
+            availableHeight: visible?.height
+        )
+        guard abs(desiredHeight - targetPanelHeight) > 0.5
+            || abs(panel.frame.height - desiredHeight) > 0.5 else { return }
+        targetPanelHeight = desiredHeight
+        let targetFrame = ResultPanelHeightPolicy.resizedFrame(
+            currentFrame: panel.frame,
+            targetHeight: desiredHeight,
+            visibleFrame: visible
+        )
+        if animated && panel.isVisible {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.24
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                context.allowsImplicitAnimation = true
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            panel.setFrame(targetFrame, display: true)
+        }
+    }
 
     func refreshScreenForNewInvocation() {
         sessionVisibleFrame = (
@@ -168,6 +359,10 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
 struct ResultView: View {
     let model: SessionModel
     let actions: ResultActions
+    fileprivate var scrollController = ResultScrollController()
+    var onScrollExpandRequested: () -> Void = {}
+    var onLayoutMetricsChanged: () -> Void = {}
+    var onAnimationVisibilityChanged: (Bool) -> Void = { _ in }
     @State private var cardFrames: [UUID: CGRect] = [:]
     @State private var compressionAnimation = CompressionAnimationPresentation()
     @State private var panelSize = ResultPanelController.contentSize
@@ -189,8 +384,16 @@ struct ResultView: View {
 
     var body: some View {
         let _ = model.outputPresenceRevision
-        VStack(spacing: 6) {
+        VStack(spacing: 0) {
             header
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 6)
+                .background { WindowDragHandleSurface() }
+                .overlay(alignment: .bottom) {
+                    resultBarSeparator
+                }
+
             GeometryReader { scrollGeometry in
                 ScrollView {
                     LazyVGrid(columns: columns, alignment: .center, spacing: 10) {
@@ -221,12 +424,13 @@ struct ResultView: View {
                             )
                         }
                     }
-                    .padding(.horizontal, 2)
-                    .padding(.vertical, totalCardCount > 3 ? 2 : 0)
+                    .padding(.horizontal, 14)
+                    .padding(.top, totalCardCount > ResultPanelHeightPolicy.cardsPerRow ? ResultPanelHeightPolicy.gridTopPadding : 4)
+                    .padding(.bottom, totalCardCount > ResultPanelHeightPolicy.cardsPerRow ? ResultPanelHeightPolicy.gridBottomPadding : 4)
                     .frame(
                         maxWidth: .infinity,
                         minHeight: scrollGeometry.size.height,
-                        alignment: totalCardCount <= 3 ? .center : .top
+                        alignment: totalCardCount <= ResultPanelHeightPolicy.cardsPerRow ? .center : .top
                     )
                     .coordinateSpace(name: ResultGridCoordinateSpace.name)
                     .background {
@@ -239,34 +443,45 @@ struct ResultView: View {
                     .onPreferenceChange(ResultCardFramePreferenceKey.self) { cardFrames = $0 }
                 }
                 .scrollIndicators(.automatic)
-                .resultScrollEdgeSoftEffect()
+                .resultScrollBehavior(
+                    scrollController: scrollController,
+                    canExpand: totalCardCount > ResultPanelHeightPolicy.cardsPerRow && !compressionAnimation.isVisible,
+                    onExpand: onScrollExpandRequested
+                )
             }
-            if let banner = model.bannerMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: bannerIcon)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Text(banner)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .font(.system(size: 11))
-                        .help(banner)
-                    if let undoAction = model.bannerUndoAction {
-                        Button("撤销") { actions.undoBannerAction(undoAction) }
-                            .buttonStyle(.link)
-                            .font(.system(size: 11, weight: .semibold))
+
+            VStack(spacing: 6) {
+                if let banner = model.bannerMessage {
+                    HStack(spacing: 6) {
+                        Image(systemName: bannerIcon)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        Text(banner)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .font(.system(size: 12))
+                            .help(banner)
+                        if let undoAction = model.bannerUndoAction {
+                            Button("撤销") { actions.undoBannerAction(undoAction) }
+                                .buttonStyle(.link)
+                                .font(.system(size: 12, weight: .semibold))
+                        }
                     }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4.5)
+                    .background(.primary.opacity(0.08), in: Capsule())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(.primary.opacity(0.08), in: Capsule())
+                toolbar
             }
-            toolbar
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
+            .padding(.bottom, 10)
+            .background { WindowDragHandleSurface() }
+            .overlay(alignment: .top) {
+                resultBarSeparator
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-        .frame(width: ResultPanelController.contentSize.width, height: ResultPanelController.contentSize.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             WindowDragHandleSurface()
         }
@@ -276,6 +491,7 @@ struct ResultView: View {
         .allowsHitTesting(!compressionAnimation.blocksContent)
         .accessibilityHidden(compressionAnimation.isVisible)
         .environment(\.controlActiveState, .active)
+        .clipShape(RoundedRectangle(cornerRadius: Self.cardCornerRadius, style: .continuous))
         .resultPanelSurface(cornerRadius: Self.cardCornerRadius)
         .overlay {
             GeometryReader { geometry in
@@ -307,8 +523,15 @@ struct ResultView: View {
                 compressionAnimation.pointerMoved(to: pointerPosition, in: panelSize)
             }
         }
+        .onChange(of: compressionAnimation.isVisible, initial: true) { _, visible in
+            onAnimationVisibilityChanged(visible)
+        }
+        .onChange(of: totalCardCount) { _, _ in
+            onLayoutMetricsChanged()
+        }
         .onChange(of: model.bannerMessage) { _, banner in
             if banner != nil { compressionAnimation.reveal() }
+            onLayoutMetricsChanged()
         }
         .onChange(of: model.isClosing) { _, closing in
             if closing { compressionAnimation.stop() }
@@ -320,6 +543,13 @@ struct ResultView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
             actions.menuActivity(false)
         }
+    }
+
+    private var resultBarSeparator: some View {
+        Rectangle()
+            .fill(Color(nsColor: .separatorColor))
+            .frame(height: 1)
+            .allowsHitTesting(false)
     }
 
     private var bannerIcon: String {
@@ -371,7 +601,7 @@ struct ResultView: View {
     private var header: some View {
         HStack(spacing: 8) {
             Text(model.summaryText)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -393,7 +623,6 @@ struct ResultView: View {
             }
         }
         .frame(height: 32)
-        .background { WindowDragHandleSurface() }
     }
 
     private var toolbar: some View {
@@ -432,8 +661,7 @@ struct ResultView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 56)
-        .background { WindowDragHandleSurface() }
+        .frame(height: 58)
     }
 
     @ViewBuilder
@@ -479,7 +707,7 @@ struct ResultView: View {
             .accessibilityLabel(help)
 
             Text(title)
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(
                     disabled
                         ? AnyShapeStyle(.tertiary)
@@ -546,7 +774,7 @@ private struct ResultImageCard: View {
             }
 
             Text(item.publishedURL?.lastPathComponent ?? item.sourceURL.lastPathComponent)
-                .font(.system(size: 10))
+                .font(.system(size: 11.5))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(width: 96)
@@ -561,7 +789,7 @@ private struct ResultImageCard: View {
            item.status == .ready || item.status == .noBenefit {
             let displayedPercent = max(0, percent)
             Text(displayedPercent > 0 ? "−\(displayedPercent)%" : "0%")
-                .font(.system(size: 10.5, weight: .semibold))
+                .font(.system(size: 11.5, weight: .semibold))
                 .monospacedDigit()
                 .lineLimit(1)
                 .fixedSize()
@@ -607,7 +835,7 @@ private struct ResultImageCard: View {
             if item.generationFailureMessage != nil {
                 statusPill(symbol: "exclamationmark.triangle", text: "生成失败")
             } else {
-                statusPill(symbol: "checkmark", text: "无需压缩")
+                statusPill(symbol: "minus.circle", text: "无需压缩")
             }
         case .failed:
             statusPill(symbol: "exclamationmark.triangle", text: "失败")
@@ -617,7 +845,7 @@ private struct ResultImageCard: View {
             } else if item.isRecompressing {
                 statusPill(symbol: nil, text: "处理中", progress: true)
             } else if !item.publishedOutputExists {
-                statusPill(symbol: "arrow.down.doc", text: "输出已移除")
+                statusPill(symbol: "trash", text: "输出已移除")
             } else if item.reviewRecommended {
                 statusPill(symbol: "viewfinder", text: "建议检查")
             }
@@ -630,9 +858,9 @@ private struct ResultImageCard: View {
             if let symbol { Image(systemName: symbol) }
             Text(text)
         }
-        .font(.system(size: 10, weight: .semibold))
+        .font(.system(size: 11, weight: .semibold))
         .foregroundStyle(.white)
-        .padding(.horizontal, 7)
+        .padding(.horizontal, 7.5)
         .padding(.vertical, 4)
         .background(.ultraThinMaterial, in: Capsule())
         .background(.black.opacity(0.42), in: Capsule())
@@ -1061,6 +1289,7 @@ private struct ResultCircularGlassButton: View {
     let disabled: Bool
     let role: ButtonRole?
     let action: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
     private var iconStyle: AnyShapeStyle {
         if disabled {
@@ -1079,19 +1308,23 @@ private struct ResultCircularGlassButton: View {
 #if compiler(>=6.2)
         if #available(macOS 26, *) {
             Button(role: role, action: action) {
-                Image(systemName: symbol)
-                    .font(.system(size: symbolSize, weight: .medium))
-                    .foregroundStyle(iconStyle)
-                    .frame(width: diameter, height: diameter)
-                    .contentShape(Circle())
+                ZStack {
+                    if prominent && !disabled {
+                        Circle()
+                            .fill(
+                                Color(nsColor: .controlAccentColor)
+                                    .opacity(colorScheme == .dark ? 0.56 : 0.90)
+                            )
+                    }
+                    Image(systemName: symbol)
+                        .font(.system(size: symbolSize, weight: .medium))
+                        .foregroundStyle(iconStyle)
+                }
+                .frame(width: diameter, height: diameter)
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .glassEffect(
-                prominent && !disabled
-                    ? .regular.tint(Color(nsColor: .controlAccentColor).opacity(0.80)).interactive(true)
-                    : .regular.interactive(!disabled),
-                in: .circle
-            )
+            .glassEffect(.regular.interactive(!disabled), in: .circle)
             .opacity(disabled ? 0.55 : 1)
             .disabled(disabled)
         } else {
@@ -1169,16 +1402,48 @@ extension View {
     }
 
     @ViewBuilder
-    fileprivate func resultScrollEdgeSoftEffect() -> some View {
-#if compiler(>=6.2)
-        if #available(macOS 26, *) {
-            self.scrollEdgeEffectStyle(.soft, for: .vertical)
+    fileprivate func resultScrollBehavior(
+        scrollController: ResultScrollController,
+        canExpand: Bool,
+        onExpand: @escaping () -> Void
+    ) -> some View {
+        if #available(macOS 15, *) {
+            self.modifier(
+                ResultScrollStateModifier(
+                    scrollController: scrollController,
+                    canExpand: canExpand,
+                    onExpand: onExpand
+                )
+            )
         } else {
             self
         }
-#else
-        self
-#endif
+    }
+}
+
+@available(macOS 15, *)
+private struct ResultScrollStateModifier: ViewModifier {
+    let scrollController: ResultScrollController
+    let canExpand: Bool
+    let onExpand: () -> Void
+    @State private var scrollPosition = ScrollPosition(y: 0)
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($scrollPosition)
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentOffset.y + geometry.contentInsets.top
+            } action: { _, offset in
+                let normalized = max(0, offset)
+                scrollController.latestOffsetY = normalized
+                if canExpand, normalized > 4 {
+                    onExpand()
+                }
+            }
+            .onChange(of: scrollController.restoreRequestID) { _, _ in
+                guard let target = scrollController.targetRestoreOffsetY else { return }
+                scrollPosition.scrollTo(y: target)
+            }
     }
 }
 
@@ -1195,7 +1460,7 @@ private struct ZipResultCard: View {
                 .frame(width: 96, height: 96)
                 .overlay {
                     Image(systemName: "archivebox.fill")
-                        .font(.system(size: 28))
+                        .font(.system(size: 30))
                         .foregroundStyle(.secondary)
                 }
                 .onTapGesture(count: 2, perform: onReveal)
@@ -1214,7 +1479,7 @@ private struct ZipResultCard: View {
                     ) ?? NSItemProvider()
                 }
             Text(item.artifact.publishedURL.lastPathComponent)
-                .font(.system(size: 10))
+                .font(.system(size: 11.5))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(width: 96)

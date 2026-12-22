@@ -28,13 +28,36 @@ enum LitheDefaults {
     static let autoTrashConfirmationSeen = "autoTrashConfirmationSeen"
     static let autoCloseInterval = "autoCloseInterval"
     static let fixedOutputDirectory = "fixedOutputDirectory"
+    static let inspectorSidebarWidth = "inspectorSidebarWidth"
 
     static func register() {
         UserDefaults.standard.register(defaults: [
             autoCopyResults: true,
             autoTrashOriginals: false,
             autoCloseInterval: 10.0,
+            inspectorSidebarWidth: Double(InspectorSidebarWidthPolicy.defaultWidth),
         ])
+    }
+}
+
+enum InspectorSidebarWidthPolicy {
+    static let defaultWidth: CGFloat = 236
+    static let minWidth: CGFloat = 180
+    static let maxWidth: CGFloat = 420
+
+    static func clamped(_ width: CGFloat) -> CGFloat {
+        min(maxWidth, max(minWidth, width.rounded()))
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> CGFloat {
+        let stored = defaults.double(forKey: LitheDefaults.inspectorSidebarWidth)
+        guard stored >= Double(minWidth) else { return defaultWidth }
+        return clamped(CGFloat(stored))
+    }
+
+    static func save(_ width: CGFloat, to defaults: UserDefaults = .standard) {
+        guard width >= minWidth else { return }
+        defaults.set(Double(clamped(width)), forKey: LitheDefaults.inspectorSidebarWidth)
     }
 }
 
@@ -106,6 +129,81 @@ enum MarqueeSelectionPolicy {
             rectangle.intersects(frame.standardized) ? id : nil
         })
         return command ? baseSelection.union(intersecting) : intersecting
+    }
+}
+
+enum ResultPanelHeightPolicy {
+    static let panelWidth: CGFloat = 360
+    static let compactHeight: CGFloat = 280
+    static let cardsPerRow = 3
+    static let cardHeight: CGFloat = 116
+    static let rowSpacing: CGFloat = 10
+    static let gridTopPadding: CGFloat = 6
+    static let gridBottomPadding: CGFloat = 8
+    static let topBarHeight: CGFloat = 50
+    static let bottomBarHeight: CGFloat = 74
+    static let bannerExtraHeight: CGFloat = 32
+    static let screenEdgeMargin: CGFloat = 12
+
+    static func canExpand(cardCount: Int) -> Bool {
+        cardCount > cardsPerRow
+    }
+
+    static func targetHeight(
+        cardCount: Int,
+        hasBanner: Bool,
+        isScrollExpanded: Bool,
+        availableHeight: CGFloat? = nil
+    ) -> CGFloat {
+        guard isScrollExpanded, canExpand(cardCount: cardCount) else {
+            return compactHeight
+        }
+        let rows = (cardCount + cardsPerRow - 1) / cardsPerRow
+        let fullRowsHeight =
+            gridTopPadding
+            + CGFloat(rows) * cardHeight
+            + CGFloat(max(0, rows - 1)) * rowSpacing
+            + gridBottomPadding
+        let threeAndHalfRowsHeight =
+            gridTopPadding
+            + 3 * cardHeight
+            + 3 * rowSpacing
+            + (cardHeight * 0.48).rounded()
+        let viewportHeight = rows >= 4
+            ? threeAndHalfRowsHeight
+            : min(fullRowsHeight, threeAndHalfRowsHeight)
+        let chromeHeight = topBarHeight + bottomBarHeight + (hasBanner ? bannerExtraHeight : 0)
+        var height = max(compactHeight, ceil(chromeHeight + viewportHeight))
+        if let availableHeight {
+            let maxAllowed = max(compactHeight, floor(availableHeight - screenEdgeMargin * 2))
+            height = min(height, maxAllowed)
+        }
+        return height
+    }
+
+    static func resizedFrame(
+        currentFrame: NSRect,
+        targetHeight: CGFloat,
+        visibleFrame: NSRect?
+    ) -> NSRect {
+        let topY = currentFrame.maxY
+        var originY = topY - targetHeight
+        if let visible = visibleFrame {
+            let minY = visible.minY + screenEdgeMargin
+            let maxY = visible.maxY - screenEdgeMargin
+            if originY < minY {
+                originY = min(minY, max(visible.minY, maxY - targetHeight))
+            }
+            if originY + targetHeight > maxY {
+                originY = max(visible.minY, maxY - targetHeight)
+            }
+        }
+        return NSRect(
+            x: currentFrame.origin.x,
+            y: originY,
+            width: currentFrame.size.width,
+            height: targetHeight
+        )
     }
 }
 
@@ -296,6 +394,7 @@ final class SessionModel {
     var bannerMessage: String?
     var bannerUndoAction: BannerUndoAction?
     var inspectorItemID: UUID?
+    var visitedInspectorItemIDs: Set<UUID> = []
     var isClosing = false
     private(set) var outputPresenceRevision = 0
     private(set) var compressionCycleID: UUID?
@@ -356,6 +455,10 @@ final class SessionModel {
 
     var inspectableItems: [SessionItem] { items.filter(\.canInspect) }
 
+    func markInspectorItemVisited(_ id: UUID) {
+        visitedInspectorItemIDs.insert(id)
+    }
+
     func preferredInspectorItem(requestedID: UUID? = nil) -> SessionItem? {
         if let requestedID {
             return inspectableItems.first { $0.id == requestedID }
@@ -380,6 +483,7 @@ final class SessionModel {
         selectedItemIDs.remove(id)
         if selectionAnchorID == id { selectionAnchorID = nil }
         if inspectorItemID == id { inspectorItemID = nil }
+        visitedInspectorItemIDs.remove(id)
     }
 
     func removeZipRecord(id: UUID) {

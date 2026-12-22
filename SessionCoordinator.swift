@@ -426,6 +426,7 @@ final class SessionCoordinator: @unchecked Sendable {
             close: { [weak self] in self?.inspectorController?.close() },
             previous: { [weak self] in self?.moveInspector(by: -1) },
             next: { [weak self] in self?.moveInspector(by: 1) },
+            selectItem: { [weak self] itemID in self?.selectInspectorItem(itemID) },
             selectCandidate: { [weak self] format in self?.publishExistingCandidate(format: format) },
             recompress: { [weak self] quality in self?.recompressCurrentItem(quality: quality) },
             preparePNGPaletteCandidates: { [weak self] in self?.preparePNGPaletteCandidates() },
@@ -443,10 +444,11 @@ final class SessionCoordinator: @unchecked Sendable {
             model.selectionAnchorID = item.id
         }
         model.inspectorItemID = item.id
+        model.markInspectorItemVisited(item.id)
         model.activities.remove(.hovering)
         model.activities.insert(.inspector)
         autoCloseTimer?.invalidate()
-        panelController.hide()
+        panelController.hide(preservingPresentation: true)
         let controller = InspectorWindowController(
             model: model,
             actions: makeInspectorActions(),
@@ -469,14 +471,23 @@ final class SessionCoordinator: @unchecked Sendable {
         resetAutoCloseTimer()
     }
 
+    private func selectInspectorItem(_ itemID: UUID) {
+        guard model.inspectorItemID != itemID,
+              model.inspectableItems.contains(where: { $0.id == itemID }) else { return }
+        if let current = model.inspectorItemID {
+            cancelPNGPreparation(itemID: current)
+        }
+        model.inspectorItemID = itemID
+        model.markInspectorItemVisited(itemID)
+    }
+
     private func moveInspector(by delta: Int) {
         let values = model.inspectableItems
         guard !values.isEmpty,
               let current = model.inspectorItemID,
               let index = values.firstIndex(where: { $0.id == current }) else { return }
-        cancelPNGPreparation(itemID: current)
         let next = (index + delta + values.count) % values.count
-        model.inspectorItemID = values[next].id
+        selectInspectorItem(values[next].id)
     }
 
     private func preparePNGPaletteCandidates() {

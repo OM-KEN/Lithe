@@ -35,6 +35,7 @@ struct InspectorActions {
     let close: () -> Void
     let previous: () -> Void
     let next: () -> Void
+    let selectItem: (UUID) -> Void
     let selectCandidate: (LitheImageFormat) -> Void
     let recompress: (CompressionQuality) -> Void
     let preparePNGPaletteCandidates: () -> Void
@@ -57,8 +58,8 @@ final class InspectorWindowController: NSObject, NSWindowDelegate {
             ?? NSScreen.main?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1200, height: 720)
         let size = NSSize(
-            width: min(1200, max(1, visible.width - 48)),
-            height: min(720, max(1, visible.height - 48))
+            width: min(1320, max(1, visible.width - 48)),
+            height: min(760, max(1, visible.height - 48))
         )
         window = NSWindow(
             contentRect: NSRect(origin: .zero, size: size),
@@ -76,11 +77,8 @@ final class InspectorWindowController: NSObject, NSWindowDelegate {
         window.backgroundColor = .clear
         window.titlebarAppearsTransparent = true
         window.collectionBehavior = [.fullScreenPrimary]
-        window.appearance = NSAppearance(named: .darkAqua)
         let hostingController = NSHostingController(
             rootView: InspectorView(model: model, actions: actions)
-                .preferredColorScheme(.dark)
-                .environment(\.colorScheme, .dark)
         )
         hostingController.sizingOptions = []
         hostingController.view.wantsLayer = true
@@ -109,14 +107,15 @@ final class InspectorWindowController: NSObject, NSWindowDelegate {
 }
 
 private struct InspectorCanvasBackdrop: NSViewRepresentable {
+    let colorScheme: ColorScheme
+
     func makeNSView(context: Context) -> NSView {
 #if compiler(>=6.2)
         if #available(macOS 26, *) {
             let glass = NSGlassEffectView()
             glass.style = .regular
             glass.cornerRadius = 0
-            glass.tintColor = NSColor.black.withAlphaComponent(0.18)
-            glass.appearance = NSAppearance(named: .darkAqua)
+            applyTint(to: glass)
             return glass
         }
 #endif
@@ -124,16 +123,31 @@ private struct InspectorCanvasBackdrop: NSViewRepresentable {
         effect.material = .popover
         effect.blendingMode = .behindWindow
         effect.state = .active
-        effect.appearance = NSAppearance(named: .darkAqua)
         return effect
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) { }
+    func updateNSView(_ nsView: NSView, context: Context) {
+#if compiler(>=6.2)
+        if #available(macOS 26, *), let glass = nsView as? NSGlassEffectView {
+            applyTint(to: glass)
+        }
+#endif
+    }
+
+#if compiler(>=6.2)
+    @available(macOS 26, *)
+    private func applyTint(to glass: NSGlassEffectView) {
+        glass.tintColor = colorScheme == .dark
+            ? NSColor.black.withAlphaComponent(0.18)
+            : NSColor.white.withAlphaComponent(0.20)
+    }
+#endif
 }
 
 struct InspectorView: View {
     let model: SessionModel
     let actions: InspectorActions
+    @Environment(\.colorScheme) private var colorScheme
     @State private var quality: CompressionQuality = .default
     @State private var advancedLevel = Double(QualityLevel.six.rawValue)
     @State private var isAdvancedExpanded = false
@@ -145,67 +159,22 @@ struct InspectorView: View {
     @State private var background: InspectorBackground = .transparent
     @State private var pendingFormat: LitheImageFormat?
     @State private var viewportGroup = SynchronizedViewportGroup()
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var initialSidebarWidth: CGFloat = InspectorSidebarWidthPolicy.load()
+    @State private var observedSidebarWidth: CGFloat = InspectorSidebarWidthPolicy.load()
+    @State private var sidebarWidthSaveTask: Task<Void, Never>?
 
     var body: some View {
         Group {
             if let item = currentItem {
-                VStack(spacing: 0) {
-                    comparison(item)
-                        .id(item.id)
-                    controls(item)
-                }
-                .background(alignment: .top) {
-                    GeometryReader { proxy in
-                        Color(nsColor: .windowBackgroundColor)
-                            .frame(height: proxy.safeAreaInsets.top)
-                            .ignoresSafeArea(edges: .top)
-                            .overlay(alignment: .bottom) {
-                                Rectangle()
-                                    .fill(.white.opacity(0.08))
-                                    .frame(height: 1)
-                            }
+                if canNavigateItems {
+                    NavigationSplitView(columnVisibility: $columnVisibility) {
+                        sidebarFileList(selectedItemID: item.id)
+                    } detail: {
+                        inspectorDetail(item)
                     }
-                    .allowsHitTesting(false)
-                }
-                .navigationTitle(item.sourceURL.lastPathComponent)
-                .navigationSubtitle(positionText(item))
-                .toolbar {
-                    inspectorToolbar(item)
-                }
-                .background {
-                    keyboardShortcuts
-                }
-                .onChange(of: item.id) { _, _ in
-                    isAdvancedExpanded = false
-                    synchronizeQuality(from: item)
-                    synchronizePNGCandidate(from: item)
-                    pendingFormat = nil
-                    viewportGroup.resetToActualSize()
-                }
-                .onChange(of: item.selectedCandidate?.id) { _, _ in
-                    synchronizeQuality(from: item)
-                    synchronizePNGCandidate(from: item)
-                }
-                .onChange(of: item.pngPreparationState) { _, state in
-                    if state == .ready { synchronizePNGCandidate(from: item) }
-                }
-                .onChange(of: item.isRecompressing) { _, isRecompressing in
-                    if !isRecompressing { pendingFormat = nil }
-                }
-                .onChange(of: item.generationFailureMessage) { _, message in
-                    guard message != nil, !item.isRecompressing else { return }
-                    synchronizeQuality(from: item)
-                }
-                .onAppear {
-                    synchronizeQuality(from: item)
-                    synchronizePNGCandidate(from: item)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        viewportGroup.resetToActualSize()
-                    }
-                }
-                .onDisappear {
-                    advancedDebounceTask?.cancel()
-                    pngCandidateDebounceTask?.cancel()
+                } else {
+                    inspectorDetail(item)
                 }
             } else {
                 ContentUnavailableView("没有可检查的图片", systemImage: "photo.badge.exclamationmark")
@@ -215,8 +184,251 @@ struct InspectorView: View {
                     .navigationSubtitle("")
             }
         }
-        .preferredColorScheme(.dark)
-        .environment(\.colorScheme, .dark)
+    }
+
+    private func inspectorDetail(_ item: SessionItem) -> some View {
+        VStack(spacing: 0) {
+            comparison(item)
+                .id(item.id)
+            controls(item)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(alignment: .top) {
+            GeometryReader { proxy in
+                Color(nsColor: .windowBackgroundColor)
+                    .frame(height: proxy.safeAreaInsets.top)
+                    .ignoresSafeArea(edges: .top)
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(Color(nsColor: .separatorColor))
+                            .frame(height: 1)
+                    }
+            }
+            .allowsHitTesting(false)
+        }
+        .navigationTitle(item.sourceURL.lastPathComponent)
+        .navigationSubtitle(positionText(item))
+        .toolbar {
+            inspectorToolbar(item)
+        }
+        .background {
+            keyboardShortcuts
+        }
+        .onChange(of: item.id) { _, newID in
+            model.markInspectorItemVisited(newID)
+            isAdvancedExpanded = false
+            synchronizeQuality(from: item)
+            synchronizePNGCandidate(from: item)
+            pendingFormat = nil
+            viewportGroup.resetToActualSize()
+        }
+        .onChange(of: item.selectedCandidate?.id) { _, _ in
+            synchronizeQuality(from: item)
+            synchronizePNGCandidate(from: item)
+        }
+        .onChange(of: item.pngPreparationState) { _, state in
+            if state == .ready { synchronizePNGCandidate(from: item) }
+        }
+        .onChange(of: item.isRecompressing) { _, isRecompressing in
+            if !isRecompressing { pendingFormat = nil }
+        }
+        .onChange(of: item.generationFailureMessage) { _, message in
+            guard message != nil, !item.isRecompressing else { return }
+            synchronizeQuality(from: item)
+        }
+        .onAppear {
+            model.markInspectorItemVisited(item.id)
+            synchronizeQuality(from: item)
+            synchronizePNGCandidate(from: item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                viewportGroup.resetToActualSize()
+            }
+        }
+        .onDisappear {
+            advancedDebounceTask?.cancel()
+            pngCandidateDebounceTask?.cancel()
+            sidebarWidthSaveTask?.cancel()
+            if columnVisibility != .detailOnly,
+               observedSidebarWidth >= InspectorSidebarWidthPolicy.minWidth {
+                InspectorSidebarWidthPolicy.save(observedSidebarWidth)
+            }
+        }
+    }
+
+    private func sidebarFileList(selectedItemID: UUID) -> some View {
+        let _ = model.outputPresenceRevision
+        let items = model.inspectableItems
+        let selection = Binding<UUID?>(
+            get: { model.inspectorItemID },
+            set: { newID in
+                guard let newID else { return }
+                actions.selectItem(newID)
+            }
+        )
+        return ScrollViewReader { proxy in
+            List(items, selection: selection) { entry in
+                let isSelected = entry.id == selectedItemID
+                let isVisited = model.visitedInspectorItemIDs.contains(entry.id)
+                let status = sidebarItemStatus(for: entry)
+                HStack(spacing: 8) {
+                    sidebarStatusIcon(status, dimmed: isVisited && !isSelected)
+                        .frame(width: 18, height: 18)
+                    Text(entry.sourceURL.lastPathComponent)
+                        .font(.system(size: 14))
+                        .foregroundStyle(
+                            isSelected
+                                ? AnyShapeStyle(.primary)
+                                : isVisited
+                                    ? AnyShapeStyle(.primary.opacity(0.68))
+                                    : AnyShapeStyle(.primary)
+                        )
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .tag(entry.id)
+                .id(entry.id)
+                .help(sidebarItemTooltip(entry, status: status, isVisited: isVisited))
+            }
+            .listStyle(.sidebar)
+            .navigationSplitViewColumnWidth(
+                min: InspectorSidebarWidthPolicy.minWidth,
+                ideal: initialSidebarWidth,
+                max: InspectorSidebarWidthPolicy.maxWidth
+            )
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onChange(of: proxy.size.width) { _, width in
+                            guard columnVisibility != .detailOnly,
+                                  width >= InspectorSidebarWidthPolicy.minWidth else {
+                                sidebarWidthSaveTask?.cancel()
+                                return
+                            }
+                            observedSidebarWidth = width
+                            scheduleSidebarWidthSave(width)
+                        }
+                }
+            }
+            .onAppear {
+                proxy.scrollTo(selectedItemID, anchor: .center)
+            }
+            .onChange(of: selectedItemID) { _, newID in
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
+        }
+    }
+
+    private func scheduleSidebarWidthSave(_ width: CGFloat) {
+        sidebarWidthSaveTask?.cancel()
+        sidebarWidthSaveTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 250_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, columnVisibility != .detailOnly else { return }
+            InspectorSidebarWidthPolicy.save(width)
+        }
+    }
+
+    private enum SidebarItemStatus {
+        case processing
+        case failed
+        case noBenefit
+        case outputRemoved
+        case reviewRecommended
+        case ready
+
+        var label: String {
+            switch self {
+            case .processing: "正在重新压缩"
+            case .failed: "生成失败"
+            case .noBenefit: "无需压缩"
+            case .outputRemoved: "输出已移除"
+            case .reviewRecommended: "建议检查"
+            case .ready: "压缩成功"
+            }
+        }
+    }
+
+    private func sidebarItemStatus(for item: SessionItem) -> SidebarItemStatus {
+        if item.isRecompressing {
+            return .processing
+        }
+        if item.generationFailureMessage != nil {
+            return .failed
+        }
+        switch item.status {
+        case .snapshotting, .queued, .processing:
+            return .processing
+        case .failed:
+            return .failed
+        case .noBenefit:
+            return .noBenefit
+        case .ready:
+            if !item.publishedOutputExists {
+                return .outputRemoved
+            }
+            if item.reviewRecommended {
+                return .reviewRecommended
+            }
+            return .ready
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarStatusIcon(_ status: SidebarItemStatus, dimmed: Bool) -> some View {
+        let opacity = dimmed ? 0.72 : 1.0
+        switch status {
+        case .processing:
+            ProgressView()
+                .controlSize(.mini)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(Color.red.opacity(opacity))
+        case .noBenefit:
+            Image(systemName: "minus.circle")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(dimmed ? AnyShapeStyle(.primary.opacity(0.52)) : AnyShapeStyle(.secondary))
+        case .outputRemoved:
+            Image(systemName: "trash")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(dimmed ? AnyShapeStyle(.primary.opacity(0.52)) : AnyShapeStyle(.secondary))
+        case .reviewRecommended:
+            Image(systemName: "viewfinder")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(warningIconColor.opacity(opacity))
+        case .ready:
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(Color.green.opacity(opacity))
+        }
+    }
+
+    private func sidebarItemTooltip(
+        _ item: SessionItem,
+        status: SidebarItemStatus,
+        isVisited: Bool
+    ) -> String {
+        let name = item.sourceURL.lastPathComponent
+        var tags = [status.label]
+        if isVisited { tags.append("已查看") }
+        return "\(name)（\(tags.joined(separator: " · "))）"
+    }
+
+    private var warningBadgeForeground: Color {
+        colorScheme == .dark ? .yellow : Color(red: 0.72, green: 0.40, blue: 0.0)
+    }
+
+    private var warningBadgeBackground: Color {
+        colorScheme == .dark ? .yellow.opacity(0.16) : .orange.opacity(0.15)
+    }
+
+    private var warningIconColor: Color {
+        colorScheme == .dark ? .yellow : .orange
     }
 
     private var currentItem: SessionItem? {
@@ -230,31 +442,17 @@ struct InspectorView: View {
 
     @ToolbarContentBuilder
     private func inspectorToolbar(_ item: SessionItem) -> some ToolbarContent {
-        ToolbarItemGroup(placement: .navigation) {
-            Button(action: actions.previous) {
-                Label("上一张", systemImage: "chevron.left")
-            }
-            .disabled(!canNavigateItems)
-            .help("上一张 (←)")
-
-            Button(action: actions.next) {
-                Label("下一张", systemImage: "chevron.right")
-            }
-            .disabled(!canNavigateItems)
-            .help("下一张 (→)")
-        }
-
         if item.reviewRecommended {
             ToolbarItem(placement: .automatic) {
                 HStack(spacing: 4) {
                     Image(systemName: "viewfinder")
                     Text("建议检查")
                 }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.yellow)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(.yellow.opacity(0.16), in: Capsule())
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(warningBadgeForeground)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4.5)
+                .background(warningBadgeBackground, in: Capsule())
                 .fixedSize()
                 .help("存在更小结果，建议放大对比文字、边缘与渐变")
             }
@@ -284,6 +482,13 @@ struct InspectorView: View {
             .help("缩小 (⌘-)")
 
             Button {
+                viewportGroup.zoomIn()
+            } label: {
+                Label("放大", systemImage: "plus.magnifyingglass")
+            }
+            .help("放大 (⌘+)")
+
+            Button {
                 viewportGroup.resetToActualSize()
             } label: {
                 Text("\(Int((viewportGroup.magnification * 100).rounded()))%")
@@ -292,13 +497,6 @@ struct InspectorView: View {
                     .frame(minWidth: 42)
             }
             .help("按实际像素显示 100% (⌘0)")
-
-            Button {
-                viewportGroup.zoomIn()
-            } label: {
-                Label("放大", systemImage: "plus.magnifyingglass")
-            }
-            .help("放大 (⌘+)")
 
             Button {
                 viewportGroup.fit()
@@ -311,6 +509,10 @@ struct InspectorView: View {
 
     private var keyboardShortcuts: some View {
         ZStack {
+            Button("") { if canNavigateItems { actions.previous() } }
+                .keyboardShortcut(.upArrow, modifiers: [])
+            Button("") { if canNavigateItems { actions.next() } }
+                .keyboardShortcut(.downArrow, modifiers: [])
             Button("") { if canNavigateItems { actions.previous() } }
                 .keyboardShortcut(.leftArrow, modifiers: [])
             Button("") { if canNavigateItems { actions.next() } }
@@ -386,7 +588,7 @@ struct InspectorView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             if background == .transparent {
-                InspectorCanvasBackdrop()
+                InspectorCanvasBackdrop(colorScheme: colorScheme)
             }
         }
         .clipped()
@@ -394,7 +596,7 @@ struct InspectorView: View {
 
     private var columnDivider: some View {
         Rectangle()
-            .fill(.white.opacity(0.12))
+            .fill(Color(nsColor: .separatorColor))
             .frame(width: 1)
     }
 
@@ -424,15 +626,18 @@ struct InspectorView: View {
                         Image(systemName: "checkmark.circle.fill")
                         Text("已选用")
                     }
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.accentColor.opacity(0.82), in: Capsule())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Color.accentColor.opacity(colorScheme == .dark ? 0.85 : 0.94),
+                        in: Capsule()
+                    )
                 }
                 if let qualityWarning {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(warningIconColor)
                         .help(qualityWarning)
                         .accessibilityLabel(qualityWarning)
                 }
@@ -443,13 +648,13 @@ struct InspectorView: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .font(.system(size: 12))
+            .font(.system(size: 13))
             .padding(.horizontal, 12)
-            .frame(height: 34)
+            .frame(height: 38)
             .background(Color(nsColor: .windowBackgroundColor))
             .overlay(alignment: .bottom) {
                 Rectangle()
-                    .fill(.white.opacity(0.08))
+                    .fill(Color(nsColor: .separatorColor))
                     .frame(height: 1)
             }
             .contentShape(Rectangle())
@@ -471,12 +676,12 @@ struct InspectorView: View {
             .overlay {
                 if isLoading {
                     ZStack {
-                        Color.black.opacity(0.16)
+                        Color.black.opacity(colorScheme == .dark ? 0.18 : 0.08)
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
                             Text("正在重新压缩…")
-                                .font(.system(size: 12, weight: .medium))
+                                .font(.system(size: 13, weight: .medium))
                         }
                         .foregroundStyle(.primary)
                         .padding(.horizontal, 14)
@@ -512,7 +717,7 @@ struct InspectorView: View {
                 Divider()
                     .frame(height: 16)
                 Label("重新压缩失败", systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
+                    .font(.system(size: 12))
                     .foregroundStyle(.red)
                     .lineLimit(1)
                     .help(message)
@@ -520,11 +725,11 @@ struct InspectorView: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
-        .frame(height: 48)
+        .frame(height: 52)
         .background(Color(nsColor: .windowBackgroundColor))
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(.white.opacity(0.08))
+                .fill(Color(nsColor: .separatorColor))
                 .frame(height: 1)
         }
     }
@@ -538,28 +743,25 @@ struct InspectorView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(width: 220)
+        .controlSize(.large)
+        .frame(width: 256)
 
-        Button {
+        InspectorSegmentedActionButton(
+            title: quality.preset == nil ? quality.displayName : "高级",
+            symbolName: "slider.horizontal.3",
+            isSelected: quality.preset == nil || isAdvancedExpanded
+        ) {
             advancedDebounceTask?.cancel()
             isAdvancedExpanded.toggle()
             if isAdvancedExpanded {
                 advancedLevel = Double(quality.level.rawValue)
             }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "slider.horizontal.3")
-                Text(quality.preset == nil ? quality.displayName : "高级")
-            }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(.white)
         }
-        .inspectorActionButtonStyle(prominent: quality.preset == nil)
+        .controlSize(.large)
+        .fixedSize()
         .help(quality.preset == nil ? quality.displayName : "展开 1–10 级高级质量")
         .popover(isPresented: $isAdvancedExpanded, arrowEdge: .top) {
             advancedControlsPopover(item)
-                .preferredColorScheme(.dark)
-                .environment(\.colorScheme, .dark)
         }
     }
 
@@ -569,9 +771,9 @@ struct InspectorView: View {
         case .idle:
             if let candidate = displayedPNGCandidate(item) {
                 Text(pngCandidateSummary(candidate))
-                    .font(.system(size: 12))
+                    .font(.system(size: 13))
                     .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.78))
+                    .foregroundStyle(.secondary)
             }
             Button("进一步减小…", action: actions.preparePNGPaletteCandidates)
                 .inspectorActionButtonStyle(prominent: true)
@@ -579,14 +781,14 @@ struct InspectorView: View {
             ProgressView()
                 .controlSize(.small)
             Text("正在准备更小的 PNG 结果…")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.9))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.primary)
         case .ready:
             if item.pngCandidates.count > 1 {
                 HStack(spacing: 10) {
                     Text("更小")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
                     Slider(
                         value: $pngCandidatePosition,
                         in: 0 ... Double(max(0, item.pngCandidates.count - 1)),
@@ -597,21 +799,21 @@ struct InspectorView: View {
                             if !editing { submitPNGCandidate(item: item) }
                         }
                     )
-                    .frame(width: 220)
+                    .frame(width: 230)
                     .onChange(of: pngCandidatePosition) { _, _ in
                         guard !isEditingPNGCandidate else { return }
                         schedulePNGCandidateSubmission(itemID: item.id)
                     }
                     Text("更清晰")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.72))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
                     if let candidate = displayedPNGCandidate(item) {
                         Divider()
                             .frame(height: 16)
                         Text(pngCandidateSummary(candidate))
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 12.5))
                             .monospacedDigit()
-                            .foregroundStyle(.white.opacity(0.78))
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
@@ -619,24 +821,24 @@ struct InspectorView: View {
                 HStack(spacing: 10) {
                     if let candidate = displayedPNGCandidate(item) {
                         Text(pngCandidateSummary(candidate))
-                            .font(.system(size: 12))
+                            .font(.system(size: 13))
                             .monospacedDigit()
-                            .foregroundStyle(.white.opacity(0.9))
+                            .foregroundStyle(.primary)
                     }
                     Text("无更小且有效的调色板结果")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(.white.opacity(0.68))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
                 }
             }
         case let .failed(message):
             if let candidate = displayedPNGCandidate(item) {
                 Text(pngCandidateSummary(candidate))
-                    .font(.system(size: 12))
+                    .font(.system(size: 13))
                     .monospacedDigit()
-                    .foregroundStyle(.white.opacity(0.78))
+                    .foregroundStyle(.secondary)
             }
             Label("准备失败：\(message)", systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 11))
+                .font(.system(size: 12))
                 .foregroundStyle(.red)
                 .lineLimit(1)
                 .help(message)
@@ -650,10 +852,10 @@ struct InspectorView: View {
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("高级质量")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Text("\(level.rawValue) / 10")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
                     .monospacedDigit()
             }
             Slider(
@@ -676,12 +878,12 @@ struct InspectorView: View {
                 scheduleAdvancedSubmission(itemID: item.id)
             }
             Text(parameterSummary(level: level, format: activeFormat(item)))
-                .font(.system(size: 11))
+                .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
         .padding(14)
-        .frame(width: 290)
+        .frame(width: 310)
     }
 
     private func positionText(_ item: SessionItem) -> String {
@@ -965,17 +1167,13 @@ extension View {
         self
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(.black.opacity(0.30))
-                    }
+                    .fill(.regularMaterial)
             }
-            .environment(\.colorScheme, .dark)
             .overlay {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(.white.opacity(0.14), lineWidth: 0.7)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 0.7)
             }
+            .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
     }
 
     @ViewBuilder
@@ -984,10 +1182,69 @@ extension View {
             self
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
+                .controlSize(.large)
         } else {
             self
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
+                .controlSize(.large)
+        }
+    }
+}
+
+private struct InspectorSegmentedActionButton: NSViewRepresentable {
+    let title: String
+    let symbolName: String
+    let isSelected: Bool
+    let action: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isSelected: isSelected, action: action)
+    }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(
+            labels: [title],
+            trackingMode: .selectAny,
+            target: context.coordinator,
+            action: #selector(Coordinator.clicked(_:))
+        )
+        control.segmentStyle = .automatic
+        control.controlSize = .large
+        configure(control)
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.isSelected = isSelected
+        context.coordinator.action = action
+        control.controlSize = .large
+        configure(control)
+    }
+
+    private func configure(_ control: NSSegmentedControl) {
+        control.setLabel(title, forSegment: 0)
+        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
+            let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+            control.setImage(image.withSymbolConfiguration(symbolConfig), forSegment: 0)
+            control.setImageScaling(.scaleProportionallyDown, forSegment: 0)
+        }
+        control.setSelected(isSelected, forSegment: 0)
+        control.sizeToFit()
+    }
+
+    final class Coordinator: NSObject {
+        var isSelected: Bool
+        var action: () -> Void
+
+        init(isSelected: Bool, action: @escaping () -> Void) {
+            self.isSelected = isSelected
+            self.action = action
+        }
+
+        @objc func clicked(_ sender: NSSegmentedControl) {
+            sender.setSelected(isSelected, forSegment: 0)
+            action()
         }
     }
 }

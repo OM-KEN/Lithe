@@ -66,7 +66,7 @@ struct LitheSettingsView: View {
                 if !fixedOutputDirectory.isEmpty {
                     HStack(spacing: 8) {
                         Text(abbreviatedOutputDirectory)
-                            .font(.caption)
+                            .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -78,7 +78,7 @@ struct LitheSettingsView: View {
                             ])
                         }
                         .buttonStyle(.link)
-                        .font(.caption)
+                        .font(.system(size: 12))
                     }
                 }
             }
@@ -98,7 +98,7 @@ struct LitheSettingsView: View {
                     }
                 }
                 Text("GPL-3.0-or-later · 本软件不提供任何担保")
-                    .font(.caption)
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
         }
