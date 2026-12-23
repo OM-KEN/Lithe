@@ -55,12 +55,16 @@ swiftc -parse-as-library \
     FileLifecycle.swift \
     ToolRunner.swift \
     CompressionEngine.swift \
+    HeadlessCompression.swift \
+    LitheMCPServer.swift \
     SessionModel.swift \
     CompressionAnimationState.swift \
     SystemActions.swift \
     InspectorUI.swift \
+    SettingsView.swift \
     Tests/CoreTests.swift \
     -framework AppKit \
+    -framework SwiftUI \
     -framework CryptoKit \
     -framework CoreImage \
     -framework ImageIO \
@@ -68,6 +72,29 @@ swiftc -parse-as-library \
     -o .build/tests/CoreTests
 
 .build/tests/CoreTests
+
+swiftc \
+    -O \
+    LitheModels.swift \
+    FileLifecycle.swift \
+    ToolRunner.swift \
+    CompressionEngine.swift \
+    HeadlessCompression.swift \
+    LitheMCPServer.swift \
+    LitheCLI.swift \
+    -framework Foundation \
+    -framework CoreGraphics \
+    -framework CoreImage \
+    -framework ImageIO \
+    -framework UniformTypeIdentifiers \
+    -framework CryptoKit \
+    -o .build/tests/lithe
+
+ui_deps=$(otool -L .build/tests/lithe | grep -E '/(AppKit|SwiftUI|MetalKit)\.framework/' || true)
+if [[ -n "$ui_deps" ]]; then
+    echo "CLI 测试二进制不应链接 UI 框架: $ui_deps" >&2
+    exit 1
+fi
 
 for tool in "${REQUIRED_TOOLS[@]}"; do
     verify_tool_binary "Vendor/bin/$tool"
@@ -103,4 +130,125 @@ verify_image "$SMOKE_DIR/oxipng.png" png
 verify_image "$SMOKE_DIR/pngquant.png" png
 verify_image "$SMOKE_DIR/cjpegli.jpg" jpeg
 verify_image "$SMOKE_DIR/jpegtran.jpg" jpeg
+
+CLI_BIN="$(pwd -P)/.build/tests/lithe"
+TOOLS_DIR="$(pwd -P)/Vendor/bin"
+CLI_SESSION_ROOT="$(getconf DARWIN_USER_TEMP_DIR)com.lithe.cli"
+
+LITHE_TOOLS_DIR="$TOOLS_DIR" python3 - "$CLI_BIN" "$SMOKE_DIR" "$CLI_SESSION_ROOT" <<'PY'
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+cli_bin, smoke_dir, session_root = sys.argv[1], sys.argv[2], sys.argv[3]
+
+def list_sessions():
+    if not os.path.isdir(session_root):
+        return set()
+    return {name for name in os.listdir(session_root) if name.startswith("session-")}
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+def make_png(path, width, height, transparent):
+    import struct, zlib
+    raw = bytearray()
+    for y in range(height):
+        raw.append(0)
+        for x in range(width):
+            alpha = int((x * 255) / (width // 4)) if (transparent and x < width // 4) else 255
+            r = (x * alpha) // width
+            g = (y * alpha) // height
+            b = (((x ^ y) & 0xFF) * alpha) // 255
+            raw.extend((r, g, b, alpha))
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 1)) + chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+
+before_sessions = list_sessions()
+
+opaque_png = os.path.join(smoke_dir, "opaque.png")
+alpha_png = os.path.join(smoke_dir, "alpha.png")
+make_png(opaque_png, 512, 384, transparent=False)
+make_png(alpha_png, 512, 384, transparent=True)
+opaque_hash = sha256(opaque_png)
+alpha_hash = sha256(alpha_png)
+
+# 1. version --json
+proc = subprocess.run([cli_bin, "version", "--json"], capture_output=True, text=True, check=True)
+version_report = json.loads(proc.stdout)
+assert version_report["schemaVersion"] == 1, version_report
+assert version_report["allToolsAvailable"] is True, version_report
+assert len(version_report["tools"]) == 4 and all(t["available"] for t in version_report["tools"]), version_report
+
+# 2. inspect --json
+proc = subprocess.run([cli_bin, "inspect", opaque_png, alpha_png, "--json"], capture_output=True, text=True, check=True)
+inspect_report = json.loads(proc.stdout)
+assert inspect_report["schemaVersion"] == 1, inspect_report
+items = {os.path.basename(i["path"]): i for i in inspect_report["items"]}
+assert items["opaque.png"]["hasTransparency"] is False, items["opaque.png"]
+assert items["opaque.png"]["pixelSize"] == {"width": 512, "height": 384}, items["opaque.png"]
+assert items["alpha.png"]["hasTransparency"] is True, items["alpha.png"]
+assert items["alpha.png"]["pixelSize"] == {"width": 512, "height": 384}, items["alpha.png"]
+
+# 3. compress --json (single)
+proc = subprocess.run([cli_bin, "compress", opaque_png, "--json"], capture_output=True, text=True, check=True)
+single_report = json.loads(proc.stdout)
+assert single_report["schemaVersion"] == 1, single_report
+assert single_report["summary"]["total"] == 1 and single_report["summary"]["failed"] == 0, single_report
+single_out = single_report["results"][0]["outputPath"]
+assert single_out and os.path.isfile(single_out) and single_out != opaque_png, single_report
+assert sha256(opaque_png) == opaque_hash, "original opaque.png modified"
+
+# 4. compress --json (batch)
+proc = subprocess.run([cli_bin, "compress", opaque_png, alpha_png, "--json"], capture_output=True, text=True, check=True)
+batch_report = json.loads(proc.stdout)
+assert batch_report["summary"]["total"] == 2 and batch_report["summary"]["failed"] == 0, batch_report
+for res in batch_report["results"]:
+    assert res["status"] == "compressed", res
+    assert res["outputPath"] and os.path.isfile(res["outputPath"]), res
+    assert res["outputPath"] not in (opaque_png, alpha_png), res
+assert sha256(opaque_png) == opaque_hash and sha256(alpha_png) == alpha_hash, "originals modified"
+
+# 5. mcp stdio round-trip
+mcp_requests = [
+    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1.0"}}},
+    {"jsonrpc": "2.0", "method": "notifications/initialized"},
+    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "inspect_images", "arguments": {"paths": [opaque_png, alpha_png]}}},
+    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "compress_images", "arguments": {"paths": [opaque_png, alpha_png], "outputDir": os.path.join(smoke_dir, "mcp-out")}}},
+]
+stdin_payload = "".join(json.dumps(req) + "\n" for req in mcp_requests)
+mcp_proc = subprocess.run([cli_bin, "mcp"], input=stdin_payload, capture_output=True, text=True)
+assert mcp_proc.returncode == 0, f"mcp exit={mcp_proc.returncode} stderr={mcp_proc.stderr}"
+raw_lines = mcp_proc.stdout.splitlines()
+assert len(raw_lines) == 4, f"expected 4 JSON-RPC responses, got {len(raw_lines)}: {mcp_proc.stdout!r}"
+responses = {}
+for line in raw_lines:
+    parsed = json.loads(line)
+    assert parsed.get("jsonrpc") == "2.0" and "error" not in parsed, parsed
+    responses[parsed["id"]] = parsed["result"]
+assert responses[1]["protocolVersion"] == "2024-11-05", responses[1]
+tool_names = [t["name"] for t in responses[2]["tools"]]
+assert tool_names == ["compress_images", "inspect_images"], tool_names
+assert responses[3]["isError"] is False, responses[3]
+assert len(responses[3]["structuredContent"]["items"]) == 2, responses[3]
+assert responses[4]["isError"] is False, responses[4]
+assert responses[4]["structuredContent"]["summary"]["failed"] == 0, responses[4]
+assert responses[4]["structuredContent"]["summary"]["compressed"] == 2, responses[4]
+for res in responses[4]["structuredContent"]["results"]:
+    assert os.path.isfile(res["outputPath"]), res
+assert sha256(opaque_png) == opaque_hash and sha256(alpha_png) == alpha_hash, "originals modified by mcp"
+
+after_sessions = list_sessions()
+leaked = after_sessions - before_sessions
+assert not leaked, f"leaked CLI temp session dirs: {leaked}"
+print("CLI & MCP smoke: PASS")
+PY
 echo "All Lithe tests passed"

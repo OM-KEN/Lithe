@@ -53,6 +53,43 @@ final class ToolRunner: @unchecked Sendable {
         self.toolsDirectory = toolsDirectory
     }
 
+    static func defaultCLIToolsDirectory(
+        executablePath: String = CommandLine.arguments.first ?? "",
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        if let overridePath = environment["LITHE_TOOLS_DIR"], !overridePath.isEmpty {
+            let overrideURL = URL(fileURLWithPath: overridePath, isDirectory: true).standardizedFileURL
+            var isDirectory = ObjCBool(false)
+            if fileManager.fileExists(atPath: overrideURL.path, isDirectory: &isDirectory),
+               isDirectory.boolValue {
+                return overrideURL
+            }
+        }
+        guard !executablePath.isEmpty else { return nil }
+        let resolvedExecutable = URL(fileURLWithPath: executablePath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+        let helpersDirectory = resolvedExecutable.deletingLastPathComponent()
+        let contentsDirectory = helpersDirectory.deletingLastPathComponent()
+        guard helpersDirectory.lastPathComponent == "Helpers",
+              contentsDirectory.lastPathComponent == "Contents" else {
+            return nil
+        }
+        let toolsURL = contentsDirectory
+            .appendingPathComponent("Resources", isDirectory: true)
+            .appendingPathComponent("Tools", isDirectory: true)
+            .standardizedFileURL
+        var isDirectory = ObjCBool(false)
+        guard fileManager.fileExists(atPath: toolsURL.path, isDirectory: &isDirectory),
+              isDirectory.boolValue else {
+            return nil
+        }
+        return toolsURL
+    }
+
+    var resolvedToolsDirectory: URL? { toolsDirectory }
+
     func bundledTool(named name: String) -> URL? {
         toolsDirectory?
             .appendingPathComponent(name)

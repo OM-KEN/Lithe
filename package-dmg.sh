@@ -91,6 +91,10 @@ hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT_DIR" "$DMG_PATH" >/dev/nu
 IS_MOUNTED=true
 test -d "$MOUNT_DIR/$APP_NAME.app"
 test -L "$MOUNT_DIR/Applications"
+test -x "$MOUNT_DIR/$APP_NAME.app/Contents/Helpers/lithe"
+codesign --verify --strict "$MOUNT_DIR/$APP_NAME.app/Contents/Helpers/lithe"
+test -s "$MOUNT_DIR/$APP_NAME.app/Contents/Resources/AI/ai-setup.md"
+test -s "$MOUNT_DIR/$APP_NAME.app/Contents/Resources/AI/SKILL.md"
 codesign --verify --deep --strict "$MOUNT_DIR/$APP_NAME.app"
 MOUNTED_VERSION=$(plutil -extract CFBundleShortVersionString raw "$MOUNT_DIR/$APP_NAME.app/Contents/Info.plist")
 [[ "$MOUNTED_VERSION" == "$VERSION" ]]

@@ -81,6 +81,21 @@ struct LitheSettingsWindowContentView: View {
     }
 }
 
+enum LitheAIOnboardingPrompt {
+    static let onlineSetupGuideURL = "https://raw.githubusercontent.com/OM-KEN/Lithe/main/docs/ai-setup.md"
+
+    static func prompt(appBundlePath: String = Bundle.main.bundlePath) -> String {
+        var normalizedPath = appBundlePath
+        while normalizedPath.count > 1, normalizedPath.hasSuffix("/") {
+            normalizedPath.removeLast()
+        }
+        let setupGuidePath = "\(normalizedPath)/Contents/Resources/AI/ai-setup.md"
+        let cliPath = "\(normalizedPath)/Contents/Helpers/lithe"
+        let skillPath = "\(normalizedPath)/Contents/Resources/AI/SKILL.md"
+        return "请先阅读本机内置的 Lithe AI 接入指南 \"\(setupGuidePath)\"（如需查看最新客户端路径说明可补充参考 \(onlineSetupGuideURL)），并结合你当前运行的环境，帮我配置本机的 Lithe（可执行文件：\"\(cliPath)\"，Skill 文件：\"\(skillPath)\"），让你以后压缩或缩放本地 JPG/PNG 图片时直接调用它。"
+    }
+}
+
 struct LitheGeneralSettingsTab: View {
     var onLayoutChange: () -> Void = {}
 
@@ -90,6 +105,8 @@ struct LitheGeneralSettingsTab: View {
     @AppStorage(LitheDefaults.autoCloseInterval) private var autoCloseInterval = 10.0
     @AppStorage(LitheDefaults.fixedOutputDirectory) private var fixedOutputDirectory = ""
     @State private var showingTrashConfirmation = false
+    @State private var didCopyAIPrompt = false
+    @State private var copyFeedbackTask: Task<Void, Never>?
 
     var body: some View {
         Form {
@@ -164,12 +181,40 @@ struct LitheGeneralSettingsTab: View {
                     }
                 }
             }
+
+            Section("AI 与命令行") {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        Text("接入配置")
+                        Spacer()
+                        Button {
+                            copyAIPrompt()
+                        } label: {
+                            Label(
+                                didCopyAIPrompt ? "已复制" : "复制配置提示词",
+                                systemImage: didCopyAIPrompt ? "checkmark" : "doc.on.doc"
+                            )
+                            .labelStyle(.titleAndIcon)
+                        }
+                        .fixedSize()
+                        .help("复制包含当前 Lithe 路径的 AI 配置提示词")
+                    }
+
+                    Text("将提示词发送给 AI 助手，让它直接使用 Lithe。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: fixedOutputDirectory) { _, _ in
             onLayoutChange()
+        }
+        .onDisappear {
+            resetCopyFeedback()
         }
         .alert("自动移到废纸篓", isPresented: $showingTrashConfirmation) {
             Button("取消", role: .cancel) { autoTrashOriginals = false }
@@ -199,6 +244,29 @@ struct LitheGeneralSettingsTab: View {
         if panel.runModal() == .OK, let url = panel.url {
             fixedOutputDirectory = url.path
         }
+    }
+
+    private func copyAIPrompt() {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        guard pasteboard.setString(LitheAIOnboardingPrompt.prompt(), forType: .string) else {
+            return
+        }
+
+        copyFeedbackTask?.cancel()
+        didCopyAIPrompt = true
+        copyFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            didCopyAIPrompt = false
+            copyFeedbackTask = nil
+        }
+    }
+
+    private func resetCopyFeedback() {
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
+        didCopyAIPrompt = false
     }
 }
 

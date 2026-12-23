@@ -2,6 +2,9 @@ import CryptoKit
 import Darwin
 import Foundation
 
+@_silgen_name("flock")
+private func litheFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 enum FileLifecycleError: LocalizedError {
     case insufficientTemporarySpace(required: Int64, available: Int64)
     case sourceMissing(URL)
@@ -99,8 +102,14 @@ final class SessionFileStore: @unchecked Sendable {
     let rootURL: URL
     private let fileManager: FileManager
     private let manifestURL: URL
+    private let lockFDGuard = NSLock()
+    private var lockFD: Int32 = -1
 
-    init(fileManager: FileManager = .default, baseDirectory: URL? = nil) throws {
+    init(
+        fileManager: FileManager = .default,
+        baseDirectory: URL? = nil,
+        useSessionLock: Bool = false
+    ) throws {
         self.fileManager = fileManager
         let base = baseDirectory ?? fileManager.temporaryDirectory
             .appendingPathComponent("com.lithe.app", isDirectory: true)
@@ -108,26 +117,102 @@ final class SessionFileStore: @unchecked Sendable {
         rootURL = base.appendingPathComponent("session-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: rootURL, withIntermediateDirectories: false)
         manifestURL = rootURL.appendingPathComponent(".lithe-session")
-        try Data("Lithe session v1".utf8).write(to: manifestURL, options: .atomic)
+        if useSessionLock {
+            let lockURL = rootURL.appendingPathComponent(".lithe-lock")
+            let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else {
+                try? fileManager.removeItem(at: rootURL)
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard litheFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                let code = errno
+                Darwin.close(fd)
+                try? fileManager.removeItem(at: rootURL)
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EWOULDBLOCK)
+            }
+            lockFD = fd
+        }
+        do {
+            try Data("Lithe session v1".utf8).write(to: manifestURL, options: .atomic)
+        } catch {
+            try? fileManager.removeItem(at: rootURL)
+            releaseLock()
+            throw error
+        }
+    }
+
+    deinit {
+        releaseLock()
+    }
+
+    static func cliBaseDirectory(fileManager: FileManager = .default) -> URL {
+        fileManager.temporaryDirectory
+            .appendingPathComponent("com.lithe.cli", isDirectory: true)
     }
 
     static func cleanAbandonedSessions(
         fileManager: FileManager = .default,
-        baseDirectory: URL? = nil
+        baseDirectory: URL? = nil,
+        requireSessionLock: Bool = false,
+        minimumAge: TimeInterval = 0
     ) {
         let base = baseDirectory ?? fileManager.temporaryDirectory
             .appendingPathComponent("com.lithe.app", isDirectory: true)
         guard let children = try? fileManager.contentsOfDirectory(
             at: base,
-            includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [
+                .isDirectoryKey,
+                .isSymbolicLinkKey,
+                .contentModificationDateKey,
+            ],
             options: [.skipsHiddenFiles]
         ) else { return }
+        let now = Date()
         for child in children where child.lastPathComponent.hasPrefix("session-") {
+            let values = try? child.resourceValues(forKeys: [
+                .isDirectoryKey,
+                .isSymbolicLinkKey,
+                .contentModificationDateKey,
+            ])
+            guard values?.isDirectory == true, values?.isSymbolicLink != true else {
+                continue
+            }
+            if minimumAge > 0 {
+                guard let modified = values?.contentModificationDate,
+                      now.timeIntervalSince(modified) >= minimumAge else {
+                    continue
+                }
+            }
             let manifest = child.appendingPathComponent(".lithe-session")
             guard (try? Data(contentsOf: manifest)) == Data("Lithe session v1".utf8) else {
                 continue
             }
-            try? fileManager.removeItem(at: child)
+            if requireSessionLock {
+                let lockURL = child.appendingPathComponent(".lithe-lock")
+                let fd = Darwin.open(lockURL.path, O_RDWR | O_NOFOLLOW)
+                guard fd >= 0 else { continue }
+                guard litheFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                    Darwin.close(fd)
+                    continue
+                }
+                defer {
+                    _ = litheFlock(fd, LOCK_UN)
+                    Darwin.close(fd)
+                }
+                guard (try? Data(contentsOf: manifest)) == Data("Lithe session v1".utf8) else {
+                    continue
+                }
+                if minimumAge > 0 {
+                    let currentValues = try? child.resourceValues(forKeys: [.contentModificationDateKey])
+                    guard let modified = currentValues?.contentModificationDate,
+                          now.timeIntervalSince(modified) >= minimumAge else {
+                        continue
+                    }
+                }
+                try? fileManager.removeItem(at: child)
+            } else {
+                try? fileManager.removeItem(at: child)
+            }
         }
     }
 
@@ -393,8 +478,19 @@ final class SessionFileStore: @unchecked Sendable {
     }
 
     func cleanup() {
+        defer { releaseLock() }
         guard fileManager.fileExists(atPath: manifestURL.path) else { return }
         try? fileManager.removeItem(at: rootURL)
+    }
+
+    private func releaseLock() {
+        lockFDGuard.lock()
+        let fd = lockFD
+        lockFD = -1
+        lockFDGuard.unlock()
+        guard fd >= 0 else { return }
+        _ = litheFlock(fd, LOCK_UN)
+        Darwin.close(fd)
     }
 
     private func publishCopy(candidateURL: URL, finalURL: URL) throws {

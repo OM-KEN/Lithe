@@ -2,11 +2,16 @@
 set -euo pipefail
 
 APP_NAME="Lithe"
+HELPER_NAME="lithe"
 BUILD_DIR=".build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
+HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
 RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
 APP_EXECUTABLE="$(pwd -P)/$MACOS_DIR/$APP_NAME"
+HELPER_EXECUTABLE="$(pwd -P)/$HELPERS_DIR/$HELPER_NAME"
+AI_SETUP_DOC="docs/ai-setup.md"
+AI_SKILL_DOC="skills/lithe/SKILL.md"
 VERSION=$(tr -d '[:space:]' < VERSION)
 SIGN_IDENTITY=${LITHE_SIGN_IDENTITY:--}
 CODESIGN_ARGS=(
@@ -58,6 +63,20 @@ SOURCES=(
     LitheApp.swift
 )
 
+HELPER_SOURCES=(
+    LitheModels.swift
+    FileLifecycle.swift
+    ToolRunner.swift
+    CompressionEngine.swift
+    HeadlessCompression.swift
+    LitheMCPServer.swift
+    LitheCLI.swift
+)
+
+escape_ere() {
+    printf '%s' "$1" | sed -e 's/[][\.|$(){}?+*^]/\\&/g'
+}
+
 require_nonempty_file() {
     local file=$1
     if [[ ! -s "$file" ]]; then
@@ -95,19 +114,40 @@ verify_tool_binary() {
     verify_system_dependencies "$executable"
 }
 
+verify_no_ui_frameworks() {
+    local executable=$1
+    local ui_deps
+    ui_deps=$(otool -L "$executable" | grep -E '/(AppKit|SwiftUI|MetalKit)\.framework/' || true)
+    if [[ -n "$ui_deps" ]]; then
+        echo "无头辅助工具不应链接 UI 框架: $executable -> $ui_deps" >&2
+        exit 1
+    fi
+}
+
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "VERSION 必须是 MAJOR.MINOR.PATCH" >&2
     exit 1
 fi
 
-if running_pids=$(/usr/bin/pgrep -x -f "$APP_EXECUTABLE" 2>/dev/null); then
+APP_EXE_PATTERN="^$(escape_ere "$APP_EXECUTABLE")( |$)"
+HELPER_EXE_PATTERN="^$(escape_ere "$HELPER_EXECUTABLE")( |$)"
+
+if running_pids=$(/usr/bin/pgrep -f "$APP_EXE_PATTERN" 2>/dev/null); then
     echo "检测到正在运行的 Lithe 构建产物（PID: ${running_pids//$'\n'/, }）。" >&2
     echo "请先关闭 Lithe，确认会话进程退出后再构建；拒绝覆盖正在执行的 App。" >&2
     exit 1
 fi
 
+if helper_pids=$(/usr/bin/pgrep -f "$HELPER_EXE_PATTERN" 2>/dev/null); then
+    echo "检测到正在运行的 lithe CLI/MCP 辅助进程（PID: ${helper_pids//$'\n'/, }）。" >&2
+    echo "请先结束相关 lithe 进程后再构建；拒绝覆盖正在执行的辅助工具。" >&2
+    exit 1
+fi
+
 require_nonempty_file LICENSE
 require_nonempty_file THIRD_PARTY_NOTICES.md
+require_nonempty_file "$AI_SETUP_DOC"
+require_nonempty_file "$AI_SKILL_DOC"
 for tool in "${REQUIRED_TOOLS[@]}"; do
     verify_tool_binary "Vendor/bin/$tool"
 done
@@ -119,7 +159,7 @@ case "$APP_BUNDLE" in
     .build/Lithe.app) /bin/rm -rf -- "$APP_BUNDLE" ;;
     *) echo "拒绝删除异常构建目录: $APP_BUNDLE" >&2; exit 1 ;;
 esac
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/Tools" "$RESOURCES_DIR/Licenses"
+mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$RESOURCES_DIR/Tools" "$RESOURCES_DIR/Licenses" "$RESOURCES_DIR/AI"
 
 COMMON_SWIFTC_ARGS=(
     -O
@@ -130,6 +170,16 @@ COMMON_SWIFTC_ARGS=(
     -framework UniformTypeIdentifiers
     -framework CryptoKit
     -framework MetalKit
+)
+
+HELPER_SWIFTC_ARGS=(
+    -O
+    -framework Foundation
+    -framework CoreGraphics
+    -framework CoreImage
+    -framework ImageIO
+    -framework UniformTypeIdentifiers
+    -framework CryptoKit
 )
 
 require_nonempty_file CompressionAnimation.metal
@@ -149,9 +199,27 @@ lipo -create "${ARCH_BINARIES[@]}" -output "$MACOS_DIR/$APP_NAME"
 rm -f "${ARCH_BINARIES[@]}"
 lipo "$MACOS_DIR/$APP_NAME" -verify_arch arm64 x86_64
 
+HELPER_ARCH_BINARIES=()
+for arch in arm64 x86_64; do
+    helper_binary="$BUILD_DIR/$HELPER_NAME-$arch"
+    swiftc \
+        -o "$helper_binary" \
+        -target "$arch-apple-macosx14.0" \
+        "${HELPER_SWIFTC_ARGS[@]}" \
+        "${HELPER_SOURCES[@]}"
+    HELPER_ARCH_BINARIES+=("$helper_binary")
+done
+lipo -create "${HELPER_ARCH_BINARIES[@]}" -output "$HELPERS_DIR/$HELPER_NAME"
+rm -f "${HELPER_ARCH_BINARIES[@]}"
+strip -x "$HELPERS_DIR/$HELPER_NAME"
+chmod 755 "$HELPERS_DIR/$HELPER_NAME"
+lipo "$HELPERS_DIR/$HELPER_NAME" -verify_arch arm64 x86_64
+
 cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 cp LICENSE "$RESOURCES_DIR/LICENSE"
 cp THIRD_PARTY_NOTICES.md "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
+cp "$AI_SETUP_DOC" "$RESOURCES_DIR/AI/ai-setup.md"
+cp "$AI_SKILL_DOC" "$RESOURCES_DIR/AI/SKILL.md"
 for license in "${REQUIRED_LICENSES[@]}"; do
     cp "Vendor/licenses/$license" "$RESOURCES_DIR/Licenses/$license"
 done
@@ -165,6 +233,7 @@ for tool in "${REQUIRED_TOOLS[@]}"; do
     codesign "${CODESIGN_ARGS[@]}" "$destination"
 done
 
+codesign "${CODESIGN_ARGS[@]}" "$HELPERS_DIR/$HELPER_NAME"
 codesign "${CODESIGN_ARGS[@]}" "$APP_BUNDLE"
 
 for tool in "${REQUIRED_TOOLS[@]}"; do
@@ -172,8 +241,13 @@ for tool in "${REQUIRED_TOOLS[@]}"; do
     verify_tool_binary "$embedded_tool"
     codesign --verify --strict "$embedded_tool"
 done
+verify_tool_binary "$HELPERS_DIR/$HELPER_NAME"
+verify_no_ui_frameworks "$HELPERS_DIR/$HELPER_NAME"
+codesign --verify --strict "$HELPERS_DIR/$HELPER_NAME"
 cmp -s LICENSE "$RESOURCES_DIR/LICENSE"
 cmp -s THIRD_PARTY_NOTICES.md "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
+cmp -s "$AI_SETUP_DOC" "$RESOURCES_DIR/AI/ai-setup.md"
+cmp -s "$AI_SKILL_DOC" "$RESOURCES_DIR/AI/SKILL.md"
 cmp -s CompressionAnimation.metal "$RESOURCES_DIR/CompressionAnimation.metal"
 for license in "${REQUIRED_LICENSES[@]}"; do
     embedded_license="$RESOURCES_DIR/Licenses/$license"

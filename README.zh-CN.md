@@ -23,6 +23,13 @@ Lithe 是一款轻量的 macOS 图片压缩工具。它会自动压缩 JPG 和 P
 2. 将 Lithe 拖入“应用程序”。
 3. 如果首次启动出现 macOS 提示，请右键 Lithe，选择“打开”。
 
+## 命令行与 AI 集成
+
+Lithe 在 `/Applications/Lithe.app/Contents/Helpers/lithe` 内置了与界面完全隔离的命令行工具与 `stdio` MCP 服务。可在 **设置 → 通用** 底部复制配置提示词，或直接查看：
+
+- [AI 接入指南](docs/ai-setup.md)（CLI 软链接、Agent Skill 安装与 MCP 配置）
+- [Agent Skill](skills/lithe/SKILL.md)
+
 ## 构建
 
 ```bash

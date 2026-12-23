@@ -23,6 +23,13 @@ Lithe is a lightweight image compressor for macOS. It automatically compresses J
 2. Drag Lithe into Applications.
 3. If macOS shows a warning on first launch, right-click Lithe and choose **Open**.
 
+## CLI & AI Integration
+
+Lithe bundles a headless CLI and `stdio` MCP server at `/Applications/Lithe.app/Contents/Helpers/lithe` (isolated from the GUI app). Copy the setup prompt from **Settings → General**, or follow the guides directly:
+
+- [AI setup guide](docs/ai-setup.md) (CLI symlink, Agent Skill installation, and MCP configuration)
+- [Agent Skill](skills/lithe/SKILL.md)
+
 ## Build
 
 ```bash

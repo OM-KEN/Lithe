@@ -83,6 +83,21 @@ struct CoreTests {
         try jpegSubsamplingPolicyAndDetectorFollowPhaseOneStrategy()
         resizeReminderThreeTriggerMatrixAndPresetPersistenceWork()
         try imageResizeCompressionPreservesMetadataAndSnapshot()
+        try headlessToolDirectoryResolvesHelperBundleRelativeToSymlink()
+        try headlessInspectReportsMetadataAndTransparency()
+        try headlessCompressMatchesGUIPolicyDecisionForSameParameters()
+        try headlessCompressDefaultsToNonDestructiveOutput()
+        try headlessCompressRejectsImplicitInPlaceViaOutputPath()
+        try headlessCompressInPlaceConvertsOpaquePNGToJPEGWithNotice()
+        try headlessCompressInPlaceProtectsExistingSameStemJPEGConflict()
+        try headlessCompressInPlaceAbortsWhenOriginalChangesDuringCompression()
+        try headlessBatchDetectsCrossFileOutputCollisions()
+        try headlessCompressLockedFormatAndTransparentPNGGuard()
+        try headlessCompressDryRunDoesNotWriteFiles()
+        try headlessConcurrentTasksUseIsolatedEnginesAndCancelSafely()
+        try headlessSessionCleanupRespectsActiveFlockAndManifest()
+        try mcpServerHandlesInitializeToolsListAndToolCallsCleanly()
+        settingsAIOnboardingPromptEmbedsBundlePaths()
         print("CoreTests: PASS")
     }
 
@@ -3082,5 +3097,1002 @@ struct CoreTests {
             fatalError("unable to construct palette-friendly test image")
         }
         return image
+    }
+
+    private static func makePhotoLikeOpaqueImage() -> CGImage {
+        let width = 512
+        let height = 384
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            let fy = Double(y) / Double(height)
+            for x in 0..<width {
+                let fx = Double(x) / Double(width)
+                let r = 128.0 + 80.0 * sin(fx * 6.0) * cos(fy * 4.0) + 40.0 * fx
+                let g = 120.0 + 75.0 * cos(fx * 5.0 + fy * 3.0) + 35.0 * fy
+                let b = 132.0 + 70.0 * sin((fx + fy) * 5.0) - 30.0 * fx
+                let index = (y * width + x) * 4
+                pixels[index] = UInt8(max(0, min(255, Int(r))))
+                pixels[index + 1] = UInt8(max(0, min(255, Int(g))))
+                pixels[index + 2] = UInt8(max(0, min(255, Int(b))))
+                pixels[index + 3] = 255
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let image = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            fatalError("unable to construct photo-like opaque test image")
+        }
+        return image
+    }
+
+    private static func makeTempDir(_ label: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Lithe-\(label)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func vendoredToolsURL() -> URL {
+        URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/bin", isDirectory: true)
+    }
+
+    private static func headlessToolDirectoryResolvesHelperBundleRelativeToSymlink() throws {
+        let base = try makeTempDir("HeadlessToolDir")
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let contents = base.appendingPathComponent("Fake.app/Contents", isDirectory: true)
+        let helpers = contents.appendingPathComponent("Helpers", isDirectory: true)
+        let tools = contents.appendingPathComponent("Resources/Tools", isDirectory: true)
+        let aiDir = contents.appendingPathComponent("Resources/AI", isDirectory: true)
+        let overrideTools = base.appendingPathComponent("override-tools", isDirectory: true)
+        let binDir = base.appendingPathComponent("bin", isDirectory: true)
+        for dir in [helpers, tools, aiDir, overrideTools, binDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let helperURL = helpers.appendingPathComponent("lithe")
+        try writeExecutableScript("#!/bin/sh\nexit 0\n", to: helperURL)
+        for tool in HeadlessCompression.requiredToolNames {
+            try writeExecutableScript("#!/bin/sh\nexit 0\n", to: tools.appendingPathComponent(tool))
+        }
+        try Data("# setup\n".utf8).write(to: aiDir.appendingPathComponent("ai-setup.md"))
+        try Data("# skill\n".utf8).write(to: aiDir.appendingPathComponent("SKILL.md"))
+        let plist: [String: Any] = ["CFBundleShortVersionString": "9.8.7"]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contents.appendingPathComponent("Info.plist"))
+
+        let symlinkURL = binDir.appendingPathComponent("lithe")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: helperURL)
+
+        let resolvedTools = ToolRunner.defaultCLIToolsDirectory(
+            executablePath: symlinkURL.path,
+            environment: [:]
+        )
+        expect(
+            resolvedTools?.resolvingSymlinksInPath().path == tools.resolvingSymlinksInPath().path,
+            "symlinked helper resolves to bundle Resources/Tools"
+        )
+
+        let overridden = ToolRunner.defaultCLIToolsDirectory(
+            executablePath: symlinkURL.path,
+            environment: ["LITHE_TOOLS_DIR": overrideTools.path]
+        )
+        expect(
+            overridden?.resolvingSymlinksInPath().path == overrideTools.resolvingSymlinksInPath().path,
+            "LITHE_TOOLS_DIR takes precedence when pointing to a valid directory"
+        )
+
+        let invalidOverrideFallback = ToolRunner.defaultCLIToolsDirectory(
+            executablePath: symlinkURL.path,
+            environment: ["LITHE_TOOLS_DIR": base.appendingPathComponent("missing").path]
+        )
+        expect(
+            invalidOverrideFallback?.resolvingSymlinksInPath().path == tools.resolvingSymlinksInPath().path,
+            "non-existent LITHE_TOOLS_DIR falls back to bundle Resources/Tools"
+        )
+
+        let standaloneBinary = binDir.appendingPathComponent("standalone-lithe")
+        try writeExecutableScript("#!/bin/sh\nexit 0\n", to: standaloneBinary)
+        expect(
+            ToolRunner.defaultCLIToolsDirectory(executablePath: standaloneBinary.path, environment: [:]) == nil,
+            "non-bundle executable without LITHE_TOOLS_DIR returns nil"
+        )
+
+        let versionReport = HeadlessCompression.versionReport(
+            executablePath: symlinkURL.path,
+            environment: [:]
+        )
+        expect(
+            versionReport.schemaVersion == 1
+                && versionReport.version == "9.8.7"
+                && versionReport.allToolsAvailable
+                && versionReport.aiSetupPath?.hasSuffix("/Contents/Resources/AI/ai-setup.md") == true
+                && versionReport.skillPath?.hasSuffix("/Contents/Resources/AI/SKILL.md") == true,
+            "versionReport reads Info.plist version, all bundled tools, and AI docs via symlink"
+        )
+    }
+
+    private static func headlessInspectReportsMetadataAndTransparency() throws {
+        let base = try makeTempDir("HeadlessInspect")
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        guard let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) else {
+            expect(false, "Display P3 color space is available")
+            return
+        }
+        let opaqueURL = base.appendingPathComponent("opaque.png")
+        let transparentURL = base.appendingPathComponent("transparent.png")
+        let jpegURL = base.appendingPathComponent("oriented.jpg")
+        let apngURL = base.appendingPathComponent("animated.png")
+        let missingURL = base.appendingPathComponent("missing.png")
+
+        try makeTestPNG(at: opaqueURL, transparent: false, frameCount: 1, colorSpace: displayP3, dpi: 144)
+        try makeTestPNG(at: transparentURL, transparent: true, frameCount: 1)
+        try makeTestJPEG(at: jpegURL, dpi: 120, orientation: 6, quality: 0.92)
+        try makeTestPNG(at: apngURL, transparent: false, frameCount: 2)
+
+        let report = try HeadlessCompression.inspect(paths: [
+            opaqueURL.path,
+            transparentURL.path,
+            jpegURL.path,
+            apngURL.path,
+            missingURL.path,
+        ])
+        expect(report.schemaVersion == 1 && report.items.count == 5, "inspect returns schemaVersion 1 and all items")
+
+        let opaque = report.items[0]
+        expect(
+            opaque.format == "png"
+                && opaque.pixelSize == HeadlessPixelSize(width: 512, height: 384)
+                && opaque.hasTransparency == false
+                && opaque.isAnimatedPNG == false
+                && opaque.hasEmbeddedICCProfile == true
+                && abs((opaque.dpiWidth ?? 0) - 144) < 0.5
+                && opaque.error == nil,
+            "inspect reports opaque PNG dimensions, transparency, ICC, and DPI"
+        )
+
+        let transparent = report.items[1]
+        expect(
+            transparent.format == "png"
+                && transparent.hasTransparency == true
+                && transparent.isAnimatedPNG == false
+                && transparent.error == nil,
+            "inspect reports transparent PNG transparency accurately"
+        )
+
+        let jpeg = report.items[2]
+        expect(
+            jpeg.format == "jpeg"
+                && jpeg.pixelSize == HeadlessPixelSize(width: 384, height: 512)
+                && jpeg.hasTransparency == false
+                && jpeg.orientation == 6
+                && abs((jpeg.dpiWidth ?? 0) - 120) < 0.5
+                && jpeg.error == nil,
+            "inspect reports JPEG orientation-adjusted size, orientation, and DPI"
+        )
+
+        let apng = report.items[3]
+        expect(
+            apng.format == "png" && apng.isAnimatedPNG && apng.error != nil,
+            "inspect detects animated PNG and reports error"
+        )
+
+        let missing = report.items[4]
+        expect(missing.byteCount == 0 && missing.error != nil, "inspect reports missing file cleanly")
+    }
+
+    private static func headlessCompressMatchesGUIPolicyDecisionForSameParameters() throws {
+        let base = try makeTempDir("HeadlessParity")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+        let guiStore = try SessionFileStore(baseDirectory: sessions)
+        defer { guiStore.cleanup() }
+
+        let opaqueURL = base.appendingPathComponent("opaque.png")
+        let photoURL = base.appendingPathComponent("photo-opaque.png")
+        let alphaURL = base.appendingPathComponent("alpha.png")
+        let jpegURL = base.appendingPathComponent("photo.jpg")
+        try makeTestPNG(at: opaqueURL, transparent: false, frameCount: 1)
+        try makeTestPNG(at: photoURL, transparent: false, frameCount: 1, image: makePhotoLikeOpaqueImage())
+        try makeTestPNG(at: alphaURL, transparent: true, frameCount: 1)
+        try makeTestJPEG(at: jpegURL, dpi: 72, quality: 0.98)
+
+        for sourceURL in [opaqueURL, photoURL, alphaURL, jpegURL] {
+            let itemID = UUID()
+            let snapshot = try guiStore.createSnapshot(sourceURL: sourceURL, itemID: itemID)
+            let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: tools))
+            let guiResult = try engine.compress(
+                snapshotURL: snapshot,
+                itemID: itemID,
+                generation: 1,
+                preset: .balanced,
+                resize: nil,
+                fileStore: guiStore
+            )
+            let cliReport = try HeadlessCompression.compress(
+                options: HeadlessCompressOptions(
+                    paths: [sourceURL.path],
+                    quality: .preset(.balanced),
+                    format: .auto,
+                    dryRun: true
+                ),
+                toolsDirectory: tools,
+                sessionBaseDirectory: sessions
+            )
+            expect(cliReport.results.count == 1, "single input yields single result")
+            let cliResult = cliReport.results[0]
+            expect(cliResult.inputFormat == guiResult.inputFormat.rawValue, "inputFormat matches GUI")
+            expect(cliResult.hasTransparency == guiResult.hasTransparency, "hasTransparency matches GUI")
+            if let guiCandidate = guiResult.selectedCandidate {
+                let roundedSSIM = (guiCandidate.ssim * 10_000).rounded() / 10_000
+                expect(
+                    cliResult.status == "compressed"
+                        && cliResult.outputFormat == guiCandidate.format.rawValue
+                        && cliResult.outputBytes == guiCandidate.byteCount
+                        && cliResult.backend == guiCandidate.backend.rawValue
+                        && cliResult.ssim == roundedSSIM
+                        && cliResult.reviewRecommended == guiResult.reviewRecommended,
+                    "headless decision matches GUI for \(sourceURL.lastPathComponent)"
+                )
+            } else {
+                expect(
+                    cliResult.status == "no_benefit" && cliResult.outputPath == nil,
+                    "no-benefit decision matches GUI for \(sourceURL.lastPathComponent)"
+                )
+            }
+        }
+    }
+
+    private static func headlessCompressDefaultsToNonDestructiveOutput() throws {
+        let base = try makeTempDir("HeadlessNonDestructive")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+
+        let opaqueURL = base.appendingPathComponent("hero.png")
+        let alphaURL = base.appendingPathComponent("icon.png")
+        try makeTestPNG(at: opaqueURL, transparent: false, frameCount: 1)
+        try makeTestPNG(at: alphaURL, transparent: true, frameCount: 1)
+        let opaqueBefore = try Data(contentsOf: opaqueURL)
+        let alphaBefore = try Data(contentsOf: alphaURL)
+
+        let first = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [opaqueURL.path, alphaURL.path]),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        expect(first.summary.failed == 0 && first.summary.compressed == 2, "first default batch compresses both images")
+        let firstHeroOut = first.results[0].outputPath.map(URL.init(fileURLWithPath:))
+        let firstIconOut = first.results[1].outputPath.map(URL.init(fileURLWithPath:))
+        expect(firstHeroOut?.lastPathComponent.hasPrefix("hero-Lithed.") == true, "first output uses -Lithed suffix")
+        expect(firstIconOut?.lastPathComponent == "icon-Lithed.png", "transparent PNG output keeps .png")
+        let opaqueAfterFirst = try Data(contentsOf: opaqueURL)
+        let alphaAfterFirst = try Data(contentsOf: alphaURL)
+        expect(opaqueAfterFirst == opaqueBefore, "opaque original preserved")
+        expect(alphaAfterFirst == alphaBefore, "transparent original preserved")
+        let firstHeroData = try Data(contentsOf: firstHeroOut!)
+
+        let second = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [opaqueURL.path]),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        let secondHeroOut = second.results[0].outputPath.map(URL.init(fileURLWithPath:))
+        expect(secondHeroOut?.lastPathComponent.hasPrefix("hero-Lithed-2.") == true, "second run increments suffix to -Lithed-2")
+        let firstHeroDataAfter = try Data(contentsOf: firstHeroOut!)
+        let opaqueAfterSecond = try Data(contentsOf: opaqueURL)
+        expect(firstHeroDataAfter == firstHeroData, "first published output is never overwritten")
+        expect(opaqueAfterSecond == opaqueBefore, "original remains intact after second run")
+    }
+
+    private static func headlessCompressRejectsImplicitInPlaceViaOutputPath() throws {
+        let base = try makeTempDir("HeadlessRejectImplicitInPlace")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+
+        let sourceURL = base.appendingPathComponent("hero.png")
+        try makeTestPNG(at: sourceURL, transparent: false, frameCount: 1, image: makePhotoLikeOpaqueImage())
+        let originalData = try Data(contentsOf: sourceURL)
+
+        let symlinkURL = base.appendingPathComponent("hero-link.png")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: sourceURL)
+
+        expectThrows("-o pointing directly to source path is rejected") {
+            _ = try HeadlessCompression.compress(
+                options: HeadlessCompressOptions(paths: [sourceURL.path], outputPath: sourceURL.path),
+                toolsDirectory: tools,
+                sessionBaseDirectory: sessions
+            )
+        }
+        expectThrows("-o pointing via symlink to source path is rejected") {
+            _ = try HeadlessCompression.compress(
+                options: HeadlessCompressOptions(paths: [sourceURL.path], outputPath: symlinkURL.path),
+                toolsDirectory: tools,
+                sessionBaseDirectory: sessions
+            )
+        }
+        let sourceAfterReject = try Data(contentsOf: sourceURL)
+        expect(sourceAfterReject == originalData, "source file untouched after rejected -o")
+
+        let mismatchedOut = base.appendingPathComponent("still-png.png")
+        let mismatchReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [sourceURL.path],
+                format: .auto,
+                outputPath: mismatchedOut.path
+            ),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        if mismatchReport.results[0].inputFormat == "png",
+           mismatchReport.results[0].status == "failed" {
+            expect(
+                !FileManager.default.fileExists(atPath: mismatchedOut.path),
+                "mismatched output extension refuses to write JPEG bytes into .png"
+            )
+        } else {
+            expect(false, "expected opaque PNG auto-converted to JPEG to reject .png explicit output path")
+        }
+    }
+
+    private static func headlessCompressInPlaceConvertsOpaquePNGToJPEGWithNotice() throws {
+        let base = try makeTempDir("HeadlessInPlaceConvert")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+
+        let pngURL = base.appendingPathComponent("hero.png")
+        let jpgURL = base.appendingPathComponent("hero.jpg")
+        try makeTestPNG(at: pngURL, transparent: false, frameCount: 1, image: makePhotoLikeOpaqueImage())
+
+        let report = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [pngURL.path], format: .auto, inPlace: true),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        expect(report.summary.failed == 0 && report.summary.formatChangedCount == 1, "in-place opaque PNG converts once")
+        let item = report.results[0]
+        expect(
+            item.status == "compressed"
+                && item.formatChanged
+                && item.inputFormat == "png"
+                && item.outputFormat == "jpeg"
+                && item.replacedOriginal
+                && item.outputPath == jpgURL.path,
+            "in-place conversion reports format change and new .jpg path"
+        )
+        expect(!FileManager.default.fileExists(atPath: pngURL.path), "original hero.png removed after verified conversion")
+        expect(FileManager.default.fileExists(atPath: jpgURL.path), "hero.jpg created")
+        let decoded = try ImageDecoder.decode(jpgURL)
+        expect(decoded.format == .jpeg && decoded.pixelSize == ImagePixelSize(width: 512, height: 384), "converted hero.jpg decodes as valid JPEG")
+        let notice = item.notice ?? ""
+        expect(
+            notice.contains("不透明 PNG 已自动转为 JPEG")
+                && notice.contains("hero.png")
+                && notice.contains("hero.jpg")
+                && notice.contains("--format png")
+                && !notice.contains("open -a Lithe"),
+            "in-place conversion emits clear format-change notice without open -a Lithe"
+        )
+    }
+
+    private static func headlessCompressInPlaceProtectsExistingSameStemJPEGConflict() throws {
+        let base = try makeTempDir("HeadlessSameStemConflict")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+
+        let pngURL = base.appendingPathComponent("photo.png")
+        let jpgURL = base.appendingPathComponent("photo.jpg")
+        try makeTestPNG(at: pngURL, transparent: false, frameCount: 1, image: makePhotoLikeOpaqueImage())
+        try makeTestJPEG(at: jpgURL, dpi: 72, quality: 0.9)
+        let pngBefore = try Data(contentsOf: pngURL)
+        let jpgBefore = try Data(contentsOf: jpgURL)
+
+        let report = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [pngURL.path], format: .auto, inPlace: true, overwrite: false),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        expect(report.summary.failed == 1, "existing same-stem .jpg triggers conflict failure")
+        expect(report.results[0].status == "failed" && !report.results[0].replacedOriginal, "conflict never marks original replaced")
+        let pngAfterConflict = try Data(contentsOf: pngURL)
+        let jpgAfterConflict = try Data(contentsOf: jpgURL)
+        expect(pngAfterConflict == pngBefore, "conflict preserves original photo.png")
+        expect(jpgAfterConflict == jpgBefore, "conflict preserves existing photo.jpg")
+    }
+
+    private static func makeMutatingToolsDirectory(
+        in base: URL,
+        targetFile: URL,
+        replacementBytes: Data
+    ) throws -> URL {
+        let realTools = vendoredToolsURL()
+        let fakeTools = base.appendingPathComponent("tools-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeTools, withIntermediateDirectories: true)
+        for name in HeadlessCompression.requiredToolNames where name != "cjpegli" {
+            try FileManager.default.createSymbolicLink(
+                at: fakeTools.appendingPathComponent(name),
+                withDestinationURL: realTools.appendingPathComponent(name)
+            )
+        }
+        let payloadURL = base.appendingPathComponent("payload-\(UUID().uuidString).bin")
+        let markerURL = base.appendingPathComponent("mutated-\(UUID().uuidString).flag")
+        try replacementBytes.write(to: payloadURL)
+        let wrapper = """
+        #!/bin/sh
+        if [ ! -f "\(markerURL.path)" ]; then
+            cp "\(payloadURL.path)" "\(targetFile.path)"
+            : > "\(markerURL.path)"
+        fi
+        exec "\(realTools.appendingPathComponent("cjpegli").path)" "$@"
+        """
+        try writeExecutableScript(wrapper, to: fakeTools.appendingPathComponent("cjpegli"))
+        return fakeTools
+    }
+
+    private static func headlessCompressInPlaceAbortsWhenOriginalChangesDuringCompression() throws {
+        let base = try makeTempDir("HeadlessInPlaceRace")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+
+        // Same-format path (JPEG -> JPEG)
+        let jpegURL = base.appendingPathComponent("race-same.jpg")
+        try makeTestJPEG(at: jpegURL, dpi: 72, quality: 0.99)
+        let modifiedJPEG = Data("USER_MODIFIED_JPEG_VERSION".utf8)
+        let jpegTools = try makeMutatingToolsDirectory(
+            in: base,
+            targetFile: jpegURL,
+            replacementBytes: modifiedJPEG
+        )
+        let jpegReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [jpegURL.path], format: .jpeg, inPlace: true),
+            toolsDirectory: jpegTools,
+            sessionBaseDirectory: sessions
+        )
+        expect(
+            jpegReport.results[0].status == "failed" && !jpegReport.results[0].replacedOriginal,
+            "same-format in-place aborts when original changes during compression"
+        )
+        let jpegAfterRace = try Data(contentsOf: jpegURL)
+        expect(
+            jpegAfterRace == modifiedJPEG,
+            "same-format race preserves user's modified JPEG"
+        )
+
+        // Format-changed path (opaque PNG -> JPEG)
+        let pngURL = base.appendingPathComponent("race-convert.png")
+        let convertedURL = base.appendingPathComponent("race-convert.jpg")
+        try makeTestPNG(at: pngURL, transparent: false, frameCount: 1, image: makePhotoLikeOpaqueImage())
+        let modifiedPNG = Data("USER_MODIFIED_PNG_VERSION".utf8)
+        let pngTools = try makeMutatingToolsDirectory(
+            in: base,
+            targetFile: pngURL,
+            replacementBytes: modifiedPNG
+        )
+        let pngReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [pngURL.path], format: .auto, inPlace: true),
+            toolsDirectory: pngTools,
+            sessionBaseDirectory: sessions
+        )
+        expect(
+            pngReport.results[0].status == "failed" && !pngReport.results[0].replacedOriginal,
+            "format-changed in-place aborts when original changes during compression"
+        )
+        let pngAfterRace = try Data(contentsOf: pngURL)
+        expect(
+            pngAfterRace == modifiedPNG,
+            "format-changed race never deletes user's modified PNG"
+        )
+        expect(
+            !FileManager.default.fileExists(atPath: convertedURL.path),
+            "format-changed race stops before writing conflicting JPEG when pre-commit check detects change"
+        )
+    }
+
+    private static func headlessBatchDetectsCrossFileOutputCollisions() throws {
+        let base = try makeTempDir("HeadlessBatchCollisions")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+
+        // Case A: in-place batch where a.png wants to convert to a.jpg while a.jpg is also in the batch.
+        let inPlaceDir = base.appendingPathComponent("inplace", isDirectory: true)
+        try FileManager.default.createDirectory(at: inPlaceDir, withIntermediateDirectories: true)
+        let pngURL = inPlaceDir.appendingPathComponent("a.png")
+        let jpgURL = inPlaceDir.appendingPathComponent("a.jpg")
+        try makeTestPNG(at: pngURL, transparent: false, frameCount: 1, image: makePhotoLikeOpaqueImage())
+        try makeTestJPEG(at: jpgURL, dpi: 72, quality: 0.95)
+        let pngBefore = try Data(contentsOf: pngURL)
+        let jpgBefore = try Data(contentsOf: jpgURL)
+
+        let inPlaceReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [pngURL.path, jpgURL.path], format: .auto, inPlace: true),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        let pngRes = inPlaceReport.results.first { $0.inputPath == pngURL.path }!
+        expect(
+            pngRes.status == "failed" && !pngRes.replacedOriginal,
+            "in-place batch rejects a.png -> a.jpg when a.jpg is in the same batch"
+        )
+        let pngAfterCollision = try Data(contentsOf: pngURL)
+        expect(pngAfterCollision == pngBefore, "a.png remains intact on cross-file in-place collision")
+        let jpgDecoded = try ImageDecoder.decode(jpgURL)
+        expect(jpgDecoded.format == .jpeg && jpgBefore.count > 0, "a.jpg remains a valid JPEG")
+
+        // Case B: two subdirectories both writing icon.png to the same --out-dir.
+        let sub1 = base.appendingPathComponent("sub1", isDirectory: true)
+        let sub2 = base.appendingPathComponent("sub2", isDirectory: true)
+        let outDir = base.appendingPathComponent("out", isDirectory: true)
+        for dir in [sub1, sub2, outDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let icon1 = sub1.appendingPathComponent("icon.png")
+        let icon2 = sub2.appendingPathComponent("icon.png")
+        try makeTestPNG(at: icon1, transparent: true, frameCount: 1)
+        try makeTestPNG(at: icon2, transparent: true, frameCount: 1)
+
+        let outDirReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [icon1.path, icon2.path],
+                outputDir: outDir.path,
+                overwrite: true
+            ),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        expect(
+            outDirReport.summary.failed == 2
+                && !FileManager.default.fileExists(atPath: outDir.appendingPathComponent("icon.png").path),
+            "out-dir batch detects duplicate target names across subdirectories and writes neither"
+        )
+
+        // Case C: --out-dir equal to source directory conflicts with batch input.
+        let selfOutReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [icon1.path],
+                outputDir: sub1.path,
+                overwrite: true
+            ),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        expect(
+            selfOutReport.summary.failed == 1,
+            "out-dir colliding with batch input path refuses implicit overwrite"
+        )
+    }
+
+    private static func headlessCompressLockedFormatAndTransparentPNGGuard() throws {
+        let base = try makeTempDir("HeadlessFormatGuards")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+
+        let opaqueURL = base.appendingPathComponent("opaque.png")
+        let alphaURL = base.appendingPathComponent("alpha.png")
+        let jpegURL = base.appendingPathComponent("photo.jpg")
+        try makeTestPNG(at: opaqueURL, transparent: false, frameCount: 1, image: makePhotoLikeOpaqueImage())
+        try makeTestPNG(at: alphaURL, transparent: true, frameCount: 1)
+        try makeTestJPEG(at: jpegURL, dpi: 72, quality: 0.98)
+
+        let lockedPNG = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [opaqueURL.path], format: .png, dryRun: true),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        expect(
+            lockedPNG.results[0].status != "failed"
+                && lockedPNG.results[0].outputFormat == "png"
+                && !lockedPNG.results[0].formatChanged,
+            "locked --format png prevents opaque PNG from converting to JPEG"
+        )
+
+        let alphaToJPEG = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [alphaURL.path], format: .jpeg),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        expect(
+            alphaToJPEG.results[0].status == "failed"
+                && (alphaToJPEG.results[0].error ?? "").contains("透明"),
+            "transparent PNG refuses explicit --format jpeg"
+        )
+
+        let explicitPNGToJPEG = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(paths: [opaqueURL.path], format: .jpeg, dryRun: true),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        let explicitJPEGNotice = explicitPNGToJPEG.results[0].notice ?? ""
+        expect(
+            explicitPNGToJPEG.results[0].status == "compressed"
+                && explicitPNGToJPEG.results[0].formatChanged
+                && explicitJPEGNotice.contains("已按要求将 PNG 转为 JPEG"),
+            "explicit --format jpeg reports explicit-conversion notice"
+        )
+
+        let explicitJPEGToPNG = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [jpegURL.path],
+                format: .png,
+                resize: .percentage(10),
+                dryRun: true
+            ),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        let explicitPNGNotice = explicitJPEGToPNG.results[0].notice ?? ""
+        expect(
+            explicitJPEGToPNG.results[0].status == "compressed"
+                && explicitJPEGToPNG.results[0].formatChanged
+                && explicitPNGNotice.contains("已按要求将 JPEG 转为 PNG"),
+            "explicit --format png on JPEG reports explicit JPEG->PNG conversion notice"
+        )
+
+        for format in [HeadlessFormatOption.auto, .png] {
+            let pngColorsOnJPEG = try HeadlessCompression.compress(
+                options: HeadlessCompressOptions(paths: [jpegURL.path], format: format, pngColors: 128),
+                toolsDirectory: tools,
+                sessionBaseDirectory: sessions
+            )
+            expect(
+                pngColorsOnJPEG.results[0].status == "failed"
+                    && (pngColorsOnJPEG.results[0].error ?? "").contains("--png-colors"),
+                "--png-colors on JPEG fails explicitly under format \(format.rawValue)"
+            )
+        }
+
+        expectThrows("--png-colors combined with --format jpeg is rejected upfront") {
+            _ = try HeadlessCompression.compress(
+                options: HeadlessCompressOptions(paths: [opaqueURL.path], format: .jpeg, pngColors: 128),
+                toolsDirectory: tools,
+                sessionBaseDirectory: sessions
+            )
+        }
+    }
+
+    private static func headlessCompressDryRunDoesNotWriteFiles() throws {
+        let base = try makeTempDir("HeadlessDryRun")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+        let sourceDir = base.appendingPathComponent("src", isDirectory: true)
+        let outDir = base.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let opaqueURL = sourceDir.appendingPathComponent("opaque.png")
+        let alphaURL = sourceDir.appendingPathComponent("alpha.png")
+        try makeTestPNG(at: opaqueURL, transparent: false, frameCount: 1)
+        try makeTestPNG(at: alphaURL, transparent: true, frameCount: 1)
+        let opaqueBefore = try Data(contentsOf: opaqueURL)
+        let alphaBefore = try Data(contentsOf: alphaURL)
+
+        let report = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [opaqueURL.path, alphaURL.path],
+                outputDir: outDir.path,
+                dryRun: true
+            ),
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+        expect(report.dryRun && report.summary.failed == 0, "dry-run succeeds")
+        expect(
+            report.results.allSatisfy { $0.outputPath == nil && !$0.replacedOriginal },
+            "dry-run leaves outputPath null and replacedOriginal false"
+        )
+        expect(
+            report.results.allSatisfy { ($0.notice ?? "").contains("--dry-run") },
+            "dry-run includes reminder in notice"
+        )
+        let srcEntries = try FileManager.default.contentsOfDirectory(atPath: sourceDir.path).sorted()
+        let outEntries = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
+        expect(srcEntries == ["alpha.png", "opaque.png"], "dry-run creates no files in source dir")
+        expect(outEntries.isEmpty, "dry-run creates no files in outputDir")
+        let opaqueAfterDryRun = try Data(contentsOf: opaqueURL)
+        let alphaAfterDryRun = try Data(contentsOf: alphaURL)
+        expect(opaqueAfterDryRun == opaqueBefore && alphaAfterDryRun == alphaBefore, "dry-run leaves originals untouched")
+    }
+
+    private static func headlessConcurrentTasksUseIsolatedEnginesAndCancelSafely() throws {
+        let base = try makeTempDir("HeadlessConcurrency")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let realTools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+
+        let slowTools = base.appendingPathComponent("slow-tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: slowTools, withIntermediateDirectories: true)
+        let startedMarker = base.appendingPathComponent("slow.started")
+        for name in HeadlessCompression.requiredToolNames {
+            if name == "cjpegli" {
+                let script = """
+                #!/bin/sh
+                : > "\(startedMarker.path)"
+                exec /bin/sleep 10
+                """
+                try writeExecutableScript(script, to: slowTools.appendingPathComponent(name))
+            } else {
+                try FileManager.default.createSymbolicLink(
+                    at: slowTools.appendingPathComponent(name),
+                    withDestinationURL: realTools.appendingPathComponent(name)
+                )
+            }
+        }
+
+        let slowJPEG = base.appendingPathComponent("slow.jpg")
+        let fastPNG1 = base.appendingPathComponent("fast1.png")
+        let fastPNG2 = base.appendingPathComponent("fast2.png")
+        try makeTestJPEG(at: slowJPEG, dpi: 72, quality: 0.95)
+        try makeTestPNG(at: fastPNG1, transparent: false, frameCount: 1)
+        try makeTestPNG(at: fastPNG2, transparent: true, frameCount: 1)
+
+        let cancelToken = HeadlessCancellationToken()
+        let healthyToken = HeadlessCancellationToken()
+        let group = DispatchGroup()
+        var slowReport: HeadlessBatchReport?
+        var fastReport: HeadlessBatchReport?
+        let captured = CapturedError()
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { group.leave() }
+            do {
+                slowReport = try HeadlessCompression.compress(
+                    options: HeadlessCompressOptions(paths: [slowJPEG.path], format: .jpeg),
+                    toolsDirectory: slowTools,
+                    sessionBaseDirectory: sessions,
+                    cancellationToken: cancelToken
+                )
+            } catch {
+                captured.store(error)
+            }
+        }
+
+        expect(waitForFile(at: startedMarker, timeout: 5.0), "slow task launched fake cjpegli")
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { group.leave() }
+            do {
+                fastReport = try HeadlessCompression.compress(
+                    options: HeadlessCompressOptions(
+                        paths: [fastPNG1.path, fastPNG2.path],
+                        jobs: 2
+                    ),
+                    toolsDirectory: realTools,
+                    sessionBaseDirectory: sessions,
+                    cancellationToken: healthyToken
+                )
+            } catch {
+                captured.store(error)
+            }
+        }
+
+        let cancelStart = Date()
+        cancelToken.cancel()
+        let waitResult = group.wait(timeout: .now() + 15.0)
+        expect(waitResult == .success, "cancelled and concurrent healthy tasks both complete promptly")
+        expect(Date().timeIntervalSince(cancelStart) < 10.0, "cancellation terminates slow tool before sleep finishes")
+        expect(captured.load() == nil, "concurrent runs do not throw unexpected errors")
+        expect(slowReport?.summary.failed == 1, "cancelled task reports failure")
+        expect(
+            fastReport?.summary.compressed == 2 && fastReport?.summary.failed == 0,
+            "cancelling one task never affects concurrent healthy tasks using isolated engines"
+        )
+    }
+
+    private static func headlessSessionCleanupRespectsActiveFlockAndManifest() throws {
+        let base = try makeTempDir("HeadlessCleanup")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let oldDate = Date().addingTimeInterval(-7_200)
+
+        let activeStore = try SessionFileStore(baseDirectory: base, useSessionLock: true)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: activeStore.rootURL.path)
+
+        let abandoned = base.appendingPathComponent("session-abandoned", isDirectory: true)
+        try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: true)
+        try Data("Lithe session v1".utf8).write(to: abandoned.appendingPathComponent(".lithe-session"))
+        try Data().write(to: abandoned.appendingPathComponent(".lithe-lock"))
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: abandoned.path)
+
+        let recent = base.appendingPathComponent("session-recent", isDirectory: true)
+        try FileManager.default.createDirectory(at: recent, withIntermediateDirectories: true)
+        try Data("Lithe session v1".utf8).write(to: recent.appendingPathComponent(".lithe-session"))
+        try Data().write(to: recent.appendingPathComponent(".lithe-lock"))
+
+        let foreign = base.appendingPathComponent("session-foreign", isDirectory: true)
+        try FileManager.default.createDirectory(at: foreign, withIntermediateDirectories: true)
+        try Data().write(to: foreign.appendingPathComponent(".lithe-lock"))
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: foreign.path)
+
+        let wrongManifest = base.appendingPathComponent("session-wrong-manifest", isDirectory: true)
+        try FileManager.default.createDirectory(at: wrongManifest, withIntermediateDirectories: true)
+        try Data("Not Lithe".utf8).write(to: wrongManifest.appendingPathComponent(".lithe-session"))
+        try Data().write(to: wrongManifest.appendingPathComponent(".lithe-lock"))
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: wrongManifest.path)
+
+        let symlinkTarget = base.appendingPathComponent("external-target", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkTarget, withIntermediateDirectories: true)
+        try Data("Lithe session v1".utf8).write(to: symlinkTarget.appendingPathComponent(".lithe-session"))
+        try Data().write(to: symlinkTarget.appendingPathComponent(".lithe-lock"))
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: symlinkTarget.path)
+        let symlink = base.appendingPathComponent("session-symlink")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: symlinkTarget)
+
+        SessionFileStore.cleanAbandonedSessions(
+            baseDirectory: base,
+            requireSessionLock: true,
+            minimumAge: 600
+        )
+
+        expect(FileManager.default.fileExists(atPath: activeStore.rootURL.path), "active flock-held session is preserved")
+        expect(!FileManager.default.fileExists(atPath: abandoned.path), "old unlocked valid session is removed")
+        expect(FileManager.default.fileExists(atPath: recent.path), "recent session inside grace period is preserved")
+        expect(FileManager.default.fileExists(atPath: foreign.path), "session without manifest is preserved")
+        expect(FileManager.default.fileExists(atPath: wrongManifest.path), "session with mismatched manifest is preserved")
+        expect(FileManager.default.fileExists(atPath: symlink.path) && FileManager.default.fileExists(atPath: symlinkTarget.path), "symlink session and target are preserved")
+
+        let activePath = activeStore.rootURL.path
+        activeStore.cleanup()
+        expect(!FileManager.default.fileExists(atPath: activePath), "cleanup deletes active session directory")
+    }
+
+    private static func mcpServerHandlesInitializeToolsListAndToolCallsCleanly() throws {
+        let base = try makeTempDir("HeadlessMCP")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = vendoredToolsURL()
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+        let opaqueURL = base.appendingPathComponent("opaque.png")
+        try makeTestPNG(at: opaqueURL, transparent: false, frameCount: 1, image: makePhotoLikeOpaqueImage())
+
+        let server = LitheMCPServer(
+            executablePath: "/Applications/Lithe.app/Contents/Helpers/lithe",
+            toolsDirectory: tools,
+            sessionBaseDirectory: sessions
+        )
+
+        final class FrameCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storage: [Data] = []
+            func append(_ data: Data) {
+                lock.lock()
+                storage.append(data)
+                lock.unlock()
+            }
+            func all() -> [Data] {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage
+            }
+        }
+
+        func send(_ object: [String: Any]) throws -> [[String: Any]] {
+            let line = try JSONSerialization.data(withJSONObject: object, options: [])
+            let collector = FrameCollector()
+            server.handleMessageSync(line) { data in
+                collector.append(data)
+            }
+            return try collector.all().map { frame in
+                expect(frame.last == 0x0A, "MCP frame ends with newline")
+                let body = frame.dropLast()
+                expect(!body.contains(0x0A), "MCP frame is strictly single-line JSON")
+                return try JSONSerialization.jsonObject(with: body) as! [String: Any]
+            }
+        }
+
+        let init2024 = try send([
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": ["protocolVersion": "2024-11-05", "capabilities": [:]],
+        ])
+        let init2024Result = init2024[0]["result"] as! [String: Any]
+        expect(init2024Result["protocolVersion"] as? String == "2024-11-05", "negotiates 2024-11-05")
+        expect((init2024Result["serverInfo"] as? [String: Any])?["name"] as? String == "lithe", "reports serverInfo.name")
+
+        let initFallback = try send([
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": ["protocolVersion": "2099-01-01", "capabilities": [:]],
+        ])
+        expect(
+            (initFallback[0]["result"] as? [String: Any])?["protocolVersion"] as? String == "2025-11-25",
+            "falls back to latest supported protocolVersion"
+        )
+
+        let initialized = try send(["jsonrpc": "2.0", "method": "notifications/initialized"])
+        expect(initialized.isEmpty, "notification emits no response")
+
+        let listed = try send(["jsonrpc": "2.0", "id": 3, "method": "tools/list"])
+        let toolList = (listed[0]["result"] as! [String: Any])["tools"] as! [[String: Any]]
+        expect(
+            toolList.compactMap { $0["name"] as? String } == ["compress_images", "inspect_images"],
+            "tools/list exposes compress_images and inspect_images"
+        )
+
+        let inspected = try send([
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": ["name": "inspect_images", "arguments": ["paths": [opaqueURL.path]]],
+        ])
+        let inspectResult = inspected[0]["result"] as! [String: Any]
+        expect(inspectResult["isError"] as? Bool == false, "inspect_images succeeds")
+        let inspectedItems = (inspectResult["structuredContent"] as! [String: Any])["items"] as! [[String: Any]]
+        expect(inspectedItems[0]["hasTransparency"] as? Bool == false, "inspect_images reports transparency")
+
+        let compressed = try send([
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": ["name": "compress_images", "arguments": ["paths": [opaqueURL.path]]],
+        ])
+        let compressResult = compressed[0]["result"] as! [String: Any]
+        expect(compressResult["isError"] as? Bool == false, "compress_images succeeds")
+        let structured = compressResult["structuredContent"] as! [String: Any]
+        expect(structured["schemaVersion"] as? Int == 1, "compress_images returns schemaVersion 1")
+        let summary = structured["summary"] as! [String: Any]
+        expect(summary["compressed"] as? Int == 1 && summary["failed"] as? Int == 0, "compress_images compresses opaque PNG")
+
+        let conflict = try send([
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": [
+                "name": "compress_images",
+                "arguments": ["paths": [opaqueURL.path], "preset": "balanced", "quality": 6],
+            ],
+        ])
+        let conflictResult = conflict[0]["result"] as! [String: Any]
+        expect(conflictResult["isError"] as? Bool == true, "conflicting MCP arguments return isError: true")
+
+        let badInPlace = try send([
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": [
+                "name": "compress_images",
+                "arguments": ["paths": [opaqueURL.path], "outputPath": opaqueURL.path],
+            ],
+        ])
+        let badInPlaceResult = badInPlace[0]["result"] as! [String: Any]
+        expect(badInPlaceResult["isError"] as? Bool == true, "implicit in-place via outputPath returns isError: true")
+
+        let parseCollector = FrameCollector()
+        server.handleMessageSync(Data("{not-json".utf8)) { parseCollector.append($0) }
+        let parseFrames = parseCollector.all()
+        let parseObj = try JSONSerialization.jsonObject(with: parseFrames[0].dropLast()) as! [String: Any]
+        expect((parseObj["error"] as? [String: Any])?["code"] as? Int == -32700, "malformed JSON returns -32700")
+    }
+
+    private static func settingsAIOnboardingPromptEmbedsBundlePaths() {
+        let prompt = LitheAIOnboardingPrompt.prompt(appBundlePath: "/Applications/Lithe.app/")
+        expect(
+            prompt.contains("/Applications/Lithe.app/Contents/Resources/AI/ai-setup.md")
+                && prompt.contains("/Applications/Lithe.app/Contents/Helpers/lithe")
+                && prompt.contains("/Applications/Lithe.app/Contents/Resources/AI/SKILL.md")
+                && prompt.contains(LitheAIOnboardingPrompt.onlineSetupGuideURL)
+                && !prompt.contains("Lithe.app//Contents")
+                && !prompt.contains("open -a Lithe"),
+            "AI onboarding prompt embeds normalized bundle paths and online guide URL"
+        )
     }
 }
