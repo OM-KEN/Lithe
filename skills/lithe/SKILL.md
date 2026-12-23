@@ -7,6 +7,11 @@ description: 压缩、优化或缩放本地静态 JPG/JPEG/PNG 图片（compress
 
 优先调用已配置的 `lithe`（或 `/Applications/Lithe.app/Contents/Helpers/lithe`，切勿使用 `Contents/MacOS/lithe` 或 `Contents/MacOS/Lithe`）。MCP 环境下直接调用 `compress_images`。
 
+## 定位与未安装兜底
+
+- 若 `lithe` 缺失或软链失效，依次检查 `/Applications/Lithe.app/Contents/Helpers/lithe`、`~/Applications/Lithe.app/Contents/Helpers/lithe`，或运行 `mdfind "kMDItemCFBundleIdentifier == 'com.lithe.app'"` 查找自定义安装位置；找到后直接调用并提醒用户更新软链或 MCP 路径。
+- 若确认本机未安装 Lithe，明确告知用户未检测到 Lithe 并附上下载页 `https://github.com/OM-KEN/Lithe/releases`，按用户意愿决定先安装还是改用其他本地工具临时处理。
+
 ## 直接批量调用
 
 - 普通压缩**直接批量执行**，不要先调 `inspect` / `inspect_images`：

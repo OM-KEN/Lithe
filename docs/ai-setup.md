@@ -11,13 +11,13 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
 
 ## 1. 自检
 
-先确认可执行文件、版本和 4 个内嵌编解码器（`oxipng`、`pngquant`、`cjpegli`、`jpegtran`）均就绪。如果 `Lithe.app` 不在 `/Applications`，请将 `<appPath>` 替换为实际 `.app` 路径：
+先确认可执行文件、版本和 4 个内嵌编解码器（`oxipng`、`pngquant`、`cjpegli`、`jpegtran`）均就绪。如果 `Lithe.app` 不在 `/Applications`，请先检查 `~/Applications/Lithe.app` 或用 `mdfind "kMDItemCFBundleIdentifier == 'com.lithe.app'"` 定位实际 `.app` 路径并替换 `<appPath>`：
 
 ```bash
 "<appPath>/Contents/Helpers/lithe" version --json
 ```
 
-若命令执行成功且工具与内置 AI 文档路径正常，再继续配置对应客户端。
+若命令返回退出码 `0` 且 `allToolsAvailable: true`，再继续配置对应客户端；若本机确实未安装 Lithe，请明确告知用户并提供下载页 `https://github.com/OM-KEN/Lithe/releases`，按用户意愿决定先安装或临时改用其他本地工具。
 
 ---
 
@@ -137,7 +137,7 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
 | `--jobs <n>` | 批量并发数（每任务独立引擎实例） | `min(2, max(1, CPU核数 / 2))` |
 | `--json` | 向 `stdout` 输出单份 `schemaVersion: 1` 结构化 JSON | 关闭 |
 
-- **退出码**：`0` 全部成功（含 `no_benefit`），`1` 存在单张或部分失败，`2` 参数非法或入口路径错误。
+- **退出码**：`0` 全部成功（含 `no_benefit`），`1` 存在单张或部分失败（或 `version` 检测到工具缺失），`2` 参数非法或入口路径错误。
 - **关键 JSON 字段**：`summary`（汇总计数与字节节省）与 `results[]`（`status`、`inputPath`、`outputPath`、`inputFormat`、`outputFormat`、`formatChanged`、`replacedOriginal`、`hasTransparency`、`originalSize`、`outputSize`、`inputBytes`、`outputBytes`、`savedBytes`、`savedPercent`、`ssim`、`backend`、`reviewRecommended`、`notice`、`error`）。
 
 ### MCP 工具
@@ -148,4 +148,10 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
 
 ### 常见排查
 
-若移动或重新安装 `Lithe.app` 后 `lithe` 报错找不到工具或路径失效，请重新指向新的 `<appPath>/Contents/Helpers/lithe` 建立软链接（或更新 MCP `command`），再执行 `lithe version --json` 确认。
+若移动、重装或自定义安装了 `Lithe.app` 导致 `lithe` 断链或报错找不到工具，先运行：
+
+```bash
+mdfind "kMDItemCFBundleIdentifier == 'com.lithe.app'"
+```
+
+定位新的 `<appPath>`，重新指向 `<appPath>/Contents/Helpers/lithe` 建立软链接（或更新 MCP `command`），再执行 `lithe version --json` 确认退出码为 `0` 且 `allToolsAvailable: true`。如确认本机未安装 Lithe，可从 `https://github.com/OM-KEN/Lithe/releases` 下载安装。
