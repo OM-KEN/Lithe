@@ -329,18 +329,29 @@ enum HeadlessCompression {
     }
 
     static func resolvedExecutableURL(
-        executablePath: String = CommandLine.arguments.first ?? ""
-    ) -> URL {
-        URL(fileURLWithPath: executablePath)
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
+        executablePath: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        ToolRunner.resolveCLIExecutableURL(
+            executablePath: executablePath,
+            environment: environment,
+            fileManager: fileManager
+        )
     }
 
     static func bundleContentsDirectory(
-        executablePath: String = CommandLine.arguments.first ?? ""
+        executablePath: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
     ) -> URL? {
-        guard !executablePath.isEmpty else { return nil }
-        let executable = resolvedExecutableURL(executablePath: executablePath)
+        guard let executable = resolvedExecutableURL(
+            executablePath: executablePath,
+            environment: environment,
+            fileManager: fileManager
+        ) else {
+            return nil
+        }
         let helpers = executable.deletingLastPathComponent()
         let contents = helpers.deletingLastPathComponent()
         guard helpers.lastPathComponent == "Helpers",
@@ -351,9 +362,15 @@ enum HeadlessCompression {
     }
 
     static func appVersion(
-        executablePath: String = CommandLine.arguments.first ?? ""
+        executablePath: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
     ) -> String {
-        if let contents = bundleContentsDirectory(executablePath: executablePath) {
+        if let contents = bundleContentsDirectory(
+            executablePath: executablePath,
+            environment: environment,
+            fileManager: fileManager
+        ) {
             let plistURL = contents.appendingPathComponent("Info.plist")
             if let data = try? Data(contentsOf: plistURL),
                let plist = try? PropertyListSerialization.propertyList(
@@ -369,10 +386,15 @@ enum HeadlessCompression {
     }
 
     static func bundledAIDirectory(
-        executablePath: String = CommandLine.arguments.first ?? "",
+        executablePath: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         fileManager: FileManager = .default
     ) -> URL? {
-        guard let contents = bundleContentsDirectory(executablePath: executablePath) else {
+        guard let contents = bundleContentsDirectory(
+            executablePath: executablePath,
+            environment: environment,
+            fileManager: fileManager
+        ) else {
             return nil
         }
         let aiURL = contents
@@ -388,7 +410,7 @@ enum HeadlessCompression {
     }
 
     static func versionReport(
-        executablePath: String = CommandLine.arguments.first ?? "",
+        executablePath: String? = nil,
         toolsDirectory: URL? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         fileManager: FileManager = .default
@@ -403,13 +425,25 @@ enum HeadlessCompression {
             let url = runner.bundledTool(named: name)
             return HeadlessToolStatus(name: name, path: url?.path, available: url != nil)
         }
-        let aiDir = bundledAIDirectory(executablePath: executablePath, fileManager: fileManager)
+        let aiDir = bundledAIDirectory(
+            executablePath: executablePath,
+            environment: environment,
+            fileManager: fileManager
+        )
         let aiSetup = aiDir?.appendingPathComponent("ai-setup.md")
         let skill = aiDir?.appendingPathComponent("SKILL.md")
         return HeadlessVersionReport(
             schemaVersion: schemaVersion,
-            version: appVersion(executablePath: executablePath),
-            executablePath: resolvedExecutableURL(executablePath: executablePath).path,
+            version: appVersion(
+                executablePath: executablePath,
+                environment: environment,
+                fileManager: fileManager
+            ),
+            executablePath: resolvedExecutableURL(
+                executablePath: executablePath,
+                environment: environment,
+                fileManager: fileManager
+            )?.path ?? "",
             toolsDirectory: resolvedTools?.path,
             allToolsAvailable: statuses.allSatisfy(\.available),
             tools: statuses,

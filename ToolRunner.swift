@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MachO
 
 struct ToolResult: Sendable {
     let exitCode: Int32
@@ -53,8 +54,33 @@ final class ToolRunner: @unchecked Sendable {
         self.toolsDirectory = toolsDirectory
     }
 
+    static func resolveCLIExecutableURL(
+        executablePath: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> URL? {
+        if let executablePath {
+            return resolveExplicitCLIExecutablePath(
+                executablePath,
+                environment: environment,
+                fileManager: fileManager
+            )
+        }
+        if let processExecutableURL = currentProcessExecutableURL() {
+            return processExecutableURL
+        }
+        guard let fallbackArgument = CommandLine.arguments.first else {
+            return nil
+        }
+        return resolveExplicitCLIExecutablePath(
+            fallbackArgument,
+            environment: environment,
+            fileManager: fileManager
+        )
+    }
+
     static func defaultCLIToolsDirectory(
-        executablePath: String = CommandLine.arguments.first ?? "",
+        executablePath: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         fileManager: FileManager = .default
     ) -> URL? {
@@ -66,10 +92,13 @@ final class ToolRunner: @unchecked Sendable {
                 return overrideURL
             }
         }
-        guard !executablePath.isEmpty else { return nil }
-        let resolvedExecutable = URL(fileURLWithPath: executablePath)
-            .resolvingSymlinksInPath()
-            .standardizedFileURL
+        guard let resolvedExecutable = resolveCLIExecutableURL(
+            executablePath: executablePath,
+            environment: environment,
+            fileManager: fileManager
+        ) else {
+            return nil
+        }
         let helpersDirectory = resolvedExecutable.deletingLastPathComponent()
         let contentsDirectory = helpersDirectory.deletingLastPathComponent()
         guard helpersDirectory.lastPathComponent == "Helpers",
@@ -86,6 +115,65 @@ final class ToolRunner: @unchecked Sendable {
             return nil
         }
         return toolsURL
+    }
+
+    private static func resolveExplicitCLIExecutablePath(
+        _ executablePath: String,
+        environment: [String: String],
+        fileManager: FileManager
+    ) -> URL? {
+        guard !executablePath.isEmpty else { return nil }
+        if executablePath.contains("/") {
+            return URL(fileURLWithPath: executablePath)
+                .resolvingSymlinksInPath()
+                .standardizedFileURL
+        }
+        if let pathValue = environment["PATH"] {
+            for rawEntry in pathValue.split(separator: ":", omittingEmptySubsequences: false) {
+                let directoryPath = rawEntry.isEmpty ? "." : String(rawEntry)
+                let candidateURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
+                    .appendingPathComponent(executablePath)
+                var isDirectory = ObjCBool(false)
+                if fileManager.fileExists(atPath: candidateURL.path, isDirectory: &isDirectory),
+                   !isDirectory.boolValue,
+                   fileManager.isExecutableFile(atPath: candidateURL.path) {
+                    return candidateURL
+                        .resolvingSymlinksInPath()
+                        .standardizedFileURL
+                }
+            }
+        }
+        if let processExecutableURL = currentProcessExecutableURL(),
+           processExecutableURL.lastPathComponent == executablePath {
+            return processExecutableURL
+        }
+        return URL(fileURLWithPath: executablePath)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+    }
+
+    private static func currentProcessExecutableURL() -> URL? {
+        var size = UInt32(PATH_MAX)
+        var buffer = [CChar](repeating: 0, count: Int(size))
+        while true {
+            let status = buffer.withUnsafeMutableBufferPointer { pointer in
+                _NSGetExecutablePath(pointer.baseAddress, &size)
+            }
+            if status == 0 {
+                let path = buffer.withUnsafeBufferPointer { pointer -> String in
+                    guard let base = pointer.baseAddress else { return "" }
+                    return String(cString: base)
+                }
+                guard !path.isEmpty else { return nil }
+                return URL(fileURLWithPath: path)
+                    .resolvingSymlinksInPath()
+                    .standardizedFileURL
+            }
+            guard status == -1, Int(size) > buffer.count else {
+                return nil
+            }
+            buffer = [CChar](repeating: 0, count: Int(size))
+        }
     }
 
     var resolvedToolsDirectory: URL? { toolsDirectory }

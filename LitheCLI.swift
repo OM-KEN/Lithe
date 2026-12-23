@@ -5,7 +5,6 @@ import Foundation
 enum LitheCLI {
     static func main() {
         let arguments = Array(CommandLine.arguments.dropFirst())
-        let executablePath = CommandLine.arguments.first ?? "lithe"
         guard let command = arguments.first else {
             printMainHelp(to: stdout)
             exit(0)
@@ -33,10 +32,10 @@ enum LitheCLI {
                 writeStderr("未知参数：\(rest.joined(separator: " "))\n")
                 exit(2)
             }
-            let server = LitheMCPServer(executablePath: executablePath)
+            let server = LitheMCPServer()
             exit(server.run())
         case "version":
-            exit(runVersion(rest, executablePath: executablePath))
+            exit(runVersion(rest))
         default:
             writeStderr("未知子命令：\(command)\n使用 lithe --help 查看可用命令。\n")
             exit(2)
@@ -138,7 +137,7 @@ enum LitheCLI {
         }
     }
 
-    private static func runVersion(_ args: [String], executablePath: String) -> Int32 {
+    private static func runVersion(_ args: [String]) -> Int32 {
         if args.contains("--help") || args.contains("-h") {
             printSubcommandHelp("version", to: stdout)
             return 0
@@ -152,13 +151,13 @@ enum LitheCLI {
                 return 2
             }
         }
-        let report = HeadlessCompression.versionReport(executablePath: executablePath)
+        let report = HeadlessCompression.versionReport()
         if json {
             do {
                 let data = try HeadlessCompression.encodeJSON(report, prettyPrinted: true)
                 writeStdout(data)
                 writeStdout(Data("\n".utf8))
-                return 0
+                return report.allToolsAvailable ? 0 : 1
             } catch {
                 writeStderr("错误：\(error.localizedDescription)\n")
                 return 1
@@ -181,7 +180,7 @@ enum LitheCLI {
             lines.append("内置 Skill：\(skill)")
         }
         writeStdout(lines.joined(separator: "\n") + "\n")
-        return 0
+        return report.allToolsAvailable ? 0 : 1
     }
 
     private static func parseCompressArguments(

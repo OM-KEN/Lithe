@@ -246,6 +246,76 @@ for res in responses[4]["structuredContent"]["results"]:
     assert os.path.isfile(res["outputPath"]), res
 assert sha256(opaque_png) == opaque_hash and sha256(alpha_png) == alpha_hash, "originals modified by mcp"
 
+# 6. bare PATH symlink resolution from a different cwd without LITHE_TOOLS_DIR
+import plistlib
+import shutil
+
+fake_contents = os.path.join(smoke_dir, "Fake.app", "Contents")
+fake_helpers = os.path.join(fake_contents, "Helpers")
+fake_resources = os.path.join(fake_contents, "Resources")
+fake_ai = os.path.join(fake_resources, "AI")
+path_bin = os.path.join(smoke_dir, "bin")
+other_cwd = os.path.join(smoke_dir, "other-cwd")
+path_out_dir = os.path.join(smoke_dir, "path-out")
+for d in (fake_helpers, fake_ai, path_bin, other_cwd, path_out_dir):
+    os.makedirs(d, exist_ok=True)
+fake_lithe = os.path.join(fake_helpers, "lithe")
+shutil.copy2(cli_bin, fake_lithe)
+os.chmod(fake_lithe, 0o755)
+tools_dir = os.environ["LITHE_TOOLS_DIR"]
+fake_tools = os.path.join(fake_resources, "Tools")
+os.symlink(tools_dir, fake_tools)
+ai_setup = os.path.join(fake_ai, "ai-setup.md")
+skill_md = os.path.join(fake_ai, "SKILL.md")
+with open(ai_setup, "w") as f:
+    f.write("# setup\n")
+with open(skill_md, "w") as f:
+    f.write("# skill\n")
+with open(os.path.join(fake_contents, "Info.plist"), "wb") as f:
+    plistlib.dump({"CFBundleShortVersionString": "9.9.9"}, f)
+os.symlink(fake_lithe, os.path.join(path_bin, "lithe"))
+
+clean_env = {k: v for k, v in os.environ.items() if k != "LITHE_TOOLS_DIR"}
+clean_env["PATH"] = path_bin + os.pathsep + clean_env.get("PATH", "")
+
+proc = subprocess.run(["lithe", "version", "--json"], cwd=other_cwd, env=clean_env, capture_output=True, text=True)
+assert proc.returncode == 0, f"bare PATH version failed exit={proc.returncode} stdout={proc.stdout} stderr={proc.stderr}"
+path_version = json.loads(proc.stdout)
+assert path_version["allToolsAvailable"] is True, path_version
+assert path_version["version"] == "9.9.9", path_version
+assert os.path.samefile(path_version["executablePath"], fake_lithe) and path_version["executablePath"].endswith("/Fake.app/Contents/Helpers/lithe"), path_version
+assert os.path.samefile(path_version["toolsDirectory"], fake_tools) and path_version["toolsDirectory"].endswith("/Fake.app/Contents/Resources/Tools"), path_version
+assert os.path.samefile(path_version["aiSetupPath"], ai_setup) and path_version["aiSetupPath"].endswith("/Fake.app/Contents/Resources/AI/ai-setup.md"), path_version
+assert os.path.samefile(path_version["skillPath"], skill_md) and path_version["skillPath"].endswith("/Fake.app/Contents/Resources/AI/SKILL.md"), path_version
+
+proc = subprocess.run(["lithe", "compress", opaque_png, "--out-dir", path_out_dir, "--json"], cwd=other_cwd, env=clean_env, capture_output=True, text=True)
+assert proc.returncode == 0, f"bare PATH compress failed exit={proc.returncode} stdout={proc.stdout} stderr={proc.stderr}"
+path_compress = json.loads(proc.stdout)
+assert path_compress["summary"]["failed"] == 0 and path_compress["summary"]["compressed"] == 1, path_compress
+assert os.path.isfile(path_compress["results"][0]["outputPath"]), path_compress
+
+# 7. missing/broken tools returns exit code 1 with full JSON diagnostics
+standalone_dir = os.path.join(smoke_dir, "standalone")
+os.makedirs(standalone_dir, exist_ok=True)
+standalone_lithe = os.path.join(standalone_dir, "lithe")
+shutil.copy2(cli_bin, standalone_lithe)
+os.chmod(standalone_lithe, 0o755)
+broken_env = {k: v for k, v in os.environ.items() if k != "LITHE_TOOLS_DIR"}
+proc = subprocess.run([standalone_lithe, "version", "--json"], cwd=other_cwd, env=broken_env, capture_output=True, text=True)
+assert proc.returncode == 1, f"expected exit 1 for standalone missing tools, got {proc.returncode}: {proc.stdout}"
+broken_report = json.loads(proc.stdout)
+assert broken_report["allToolsAvailable"] is False, broken_report
+assert all(not t["available"] for t in broken_report["tools"]), broken_report
+
+empty_tools_dir = os.path.join(smoke_dir, "empty-tools")
+os.makedirs(empty_tools_dir, exist_ok=True)
+empty_env = dict(clean_env)
+empty_env["LITHE_TOOLS_DIR"] = empty_tools_dir
+proc = subprocess.run(["lithe", "version", "--json"], cwd=other_cwd, env=empty_env, capture_output=True, text=True)
+assert proc.returncode == 1, f"expected exit 1 for empty LITHE_TOOLS_DIR, got {proc.returncode}: {proc.stdout}"
+empty_report = json.loads(proc.stdout)
+assert empty_report["allToolsAvailable"] is False, empty_report
+
 after_sessions = list_sessions()
 leaked = after_sessions - before_sessions
 assert not leaked, f"leaked CLI temp session dirs: {leaked}"

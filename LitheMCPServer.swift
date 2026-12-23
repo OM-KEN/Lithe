@@ -18,7 +18,7 @@ final class LitheMCPServer: @unchecked Sendable {
     When reviewRecommended is true, share the original and output file paths for manual review; do not launch Lithe GUI.
     """
 
-    private let executablePath: String
+    private let executablePath: String?
     private let toolsDirectory: URL?
     private let sessionBaseDirectory: URL?
     private let outputLock = NSLock()
@@ -33,7 +33,7 @@ final class LitheMCPServer: @unchecked Sendable {
     private let requestGroup = DispatchGroup()
 
     init(
-        executablePath: String = CommandLine.arguments.first ?? "",
+        executablePath: String? = nil,
         toolsDirectory: URL? = nil,
         sessionBaseDirectory: URL? = nil
     ) {

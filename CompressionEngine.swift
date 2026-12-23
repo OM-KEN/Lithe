@@ -25,6 +25,8 @@ enum CompressionEngineError: LocalizedError {
 }
 
 struct DecodedImage: @unchecked Sendable {
+    static let standardSRGBICCData: Data? = CGColorSpace(name: CGColorSpace.sRGB)?.copyICCData() as Data?
+
     let image: CGImage
     let format: LitheImageFormat
     let hasTransparency: Bool
@@ -37,6 +39,16 @@ struct DecodedImage: @unchecked Sendable {
 
     var pixelSize: ImagePixelSize {
         ImagePixelSize(width: image.width, height: image.height)
+    }
+
+    var isStandardSRGB: Bool {
+        if image.colorSpace?.name == CGColorSpace.sRGB {
+            return true
+        }
+        if let iccProfile, let standardData = Self.standardSRGBICCData {
+            return iccProfile == standardData
+        }
+        return false
     }
 }
 
@@ -245,19 +257,29 @@ enum PNGRenderingMetadataRestorer {
     }
 
     private static let signature = Data([137, 80, 78, 71, 13, 10, 26, 10])
-    private static let renderingChunkTypes: Set<String> = ["iCCP", "pHYs"]
 
-    static func restore(from sourceURL: URL, to outputURL: URL) throws {
+    static func restore(
+        from sourceURL: URL,
+        to outputURL: URL,
+        preserveICCP: Bool = true
+    ) throws {
         let source = try Data(contentsOf: sourceURL, options: .mappedIfSafe)
         let output = try Data(contentsOf: outputURL, options: .mappedIfSafe)
         let sourceChunks = try chunks(in: source)
-        let renderingChunks = sourceChunks.filter { renderingChunkTypes.contains($0.type) }
+        let typesToRestore: Set<String> = preserveICCP ? ["iCCP", "pHYs"] : ["pHYs"]
+        let renderingChunks = sourceChunks.filter { typesToRestore.contains($0.type) }
         guard !renderingChunks.isEmpty else { return }
+
+        let restoringICCP = preserveICCP && renderingChunks.contains { $0.type == "iCCP" }
+        var typesToStrip = Set(renderingChunks.map(\.type))
+        if restoringICCP {
+            typesToStrip.insert("sRGB")
+        }
 
         let outputChunks = try chunks(in: output)
         var restored = Data(signature)
         for chunk in outputChunks {
-            guard !renderingChunkTypes.contains(chunk.type) else { continue }
+            guard !typesToStrip.contains(chunk.type) else { continue }
             restored.append(output[chunk.range])
             if chunk.type == "IHDR" {
                 for renderingChunk in renderingChunks {
@@ -893,6 +915,7 @@ final class CompressionEngine: @unchecked Sendable {
                 candidates.append(try makePNGPaletteCandidate(
                     decoded: decoded,
                     normalizedInput: normalizedInput,
+                    metadataSourceURL: snapshotURL,
                     itemID: itemID,
                     generation: generation,
                     maximumColors: maximumColors,
@@ -1013,6 +1036,7 @@ final class CompressionEngine: @unchecked Sendable {
             do {
                 candidates.append(try makeLosslessPNGCandidate(
                     decoded: decoded,
+                    metadataSourceURL: sourceURL,
                     itemID: itemID,
                     generation: generation,
                     quality: quality,
@@ -1095,10 +1119,13 @@ final class CompressionEngine: @unchecked Sendable {
                 switch format {
                 case .png:
                     usedBundledTool = try encodePNGWithBundledToolsIfAvailable(
+                        decoded: decoded,
                         sourceURL: toolInputURL,
+                        metadataSourceURL: sourceURL,
                         outputURL: outputURL,
                         maximumColors: PNGPaletteCandidatePolicy.initialMaximumColors,
                         requireOxiPNG: false,
+                        preserveICCP: !decoded.isStandardSRGB,
                         operation: operation
                     )
                 case .jpeg:
@@ -1131,6 +1158,7 @@ final class CompressionEngine: @unchecked Sendable {
             try throwIfCancelled(operation)
             try encodeImageIOFallback(
                 decoded: decoded,
+                metadataSourceURL: sourceURL,
                 format: format,
                 quality: quality,
                 outputURL: outputURL,
@@ -1156,6 +1184,7 @@ final class CompressionEngine: @unchecked Sendable {
             guard usedBundledTool else { throw error }
             try encodeImageIOFallback(
                 decoded: decoded,
+                metadataSourceURL: sourceURL,
                 format: format,
                 quality: quality,
                 outputURL: outputURL,
@@ -1175,6 +1204,7 @@ final class CompressionEngine: @unchecked Sendable {
     private func makePNGPaletteCandidate(
         decoded: DecodedImage,
         normalizedInput: URL,
+        metadataSourceURL: URL,
         itemID: UUID,
         generation: Int,
         maximumColors: Int,
@@ -1189,10 +1219,13 @@ final class CompressionEngine: @unchecked Sendable {
             variant: "palette-\(maximumColors)"
         )
         let encoded = try encodePNGWithBundledToolsIfAvailable(
+            decoded: decoded,
             sourceURL: normalizedInput,
+            metadataSourceURL: metadataSourceURL,
             outputURL: outputURL,
             maximumColors: maximumColors,
             requireOxiPNG: true,
+            preserveICCP: !decoded.isStandardSRGB,
             operation: operation
         )
         guard encoded else {
@@ -1230,9 +1263,19 @@ final class CompressionEngine: @unchecked Sendable {
         guard candidateDecoded.sourceOrientation == 1 else {
             throw CompressionEngineError.validationFailed("输出方向未规范化")
         }
-        if decoded.hasEmbeddedICCProfile,
-           !candidateDecoded.hasEmbeddedICCProfile || candidateDecoded.iccProfile == nil {
-            throw CompressionEngineError.validationFailed("ICC 色彩配置丢失")
+        if decoded.hasEmbeddedICCProfile {
+            if decoded.isStandardSRGB {
+                let preservesEmbeddedProfile = candidateDecoded.hasEmbeddedICCProfile
+                    && candidateDecoded.iccProfile != nil
+                guard preservesEmbeddedProfile || candidateDecoded.isStandardSRGB else {
+                    throw CompressionEngineError.validationFailed("ICC 色彩配置丢失")
+                }
+            } else {
+                guard candidateDecoded.hasEmbeddedICCProfile,
+                      candidateDecoded.iccProfile != nil else {
+                    throw CompressionEngineError.validationFailed("ICC 色彩配置丢失")
+                }
+            }
         }
         if let sourceDPI = decoded.dpiWidth,
            candidateDecoded.dpiWidth.map({ abs(sourceDPI - $0) > 0.5 }) != false {
@@ -1331,6 +1374,7 @@ final class CompressionEngine: @unchecked Sendable {
 
     private func encodeImageIOFallback(
         decoded: DecodedImage,
+        metadataSourceURL: URL,
         format: LitheImageFormat,
         quality: CompressionQuality,
         outputURL: URL,
@@ -1342,32 +1386,45 @@ final class CompressionEngine: @unchecked Sendable {
             quality: quality.level.parameters.jpegQuality,
             to: outputURL
         )
-        guard format == .png,
-              let oxipng = toolRunner.bundledTool(named: "oxipng") else { return }
-        do {
-            _ = try toolRunner.run(executableURL: oxipng, arguments: [
-                "-o", "4", "-a", "--strip", "safe", outputURL.path,
-            ], cancellationCheck: { self.isCancelled(operation) })
-        } catch let error as ToolRunnerError {
-            if case .cancelled = error { throw error }
-            try ImageEncoder.encode(
-                decoded,
-                format: .png,
-                quality: 1,
-                to: outputURL
-            )
-        } catch {
-            try ImageEncoder.encode(
-                decoded,
-                format: .png,
-                quality: 1,
-                to: outputURL
+        if format == .png,
+           let oxipng = toolRunner.bundledTool(named: "oxipng") {
+            do {
+                _ = try toolRunner.run(executableURL: oxipng, arguments: [
+                    "-o", "4", "-a", "--strip", "safe", outputURL.path,
+                ], cancellationCheck: { self.isCancelled(operation) })
+            } catch let error as ToolRunnerError {
+                if case .cancelled = error { throw error }
+                try ImageEncoder.encode(
+                    decoded,
+                    format: .png,
+                    quality: 1,
+                    to: outputURL
+                )
+            } catch {
+                try ImageEncoder.encode(
+                    decoded,
+                    format: .png,
+                    quality: 1,
+                    to: outputURL
+                )
+            }
+        }
+        if format == .png,
+           decoded.format == .png,
+           decoded.hasEmbeddedICCProfile,
+           !decoded.isStandardSRGB,
+           !EmbeddedICCProfileDetector.containsProfile(at: outputURL, format: .png) {
+            try PNGRenderingMetadataRestorer.restore(
+                from: metadataSourceURL,
+                to: outputURL,
+                preserveICCP: true
             )
         }
     }
 
     private func makeLosslessPNGCandidate(
         decoded: DecodedImage,
+        metadataSourceURL: URL,
         itemID: UUID,
         generation: Int,
         quality: CompressionQuality,
@@ -1382,6 +1439,7 @@ final class CompressionEngine: @unchecked Sendable {
         let operation = OperationKey(itemID: itemID, generation: generation)
         try encodeImageIOFallback(
             decoded: decoded,
+            metadataSourceURL: metadataSourceURL,
             format: .png,
             quality: quality,
             outputURL: outputURL,
@@ -1474,10 +1532,13 @@ final class CompressionEngine: @unchecked Sendable {
     }
 
     private func encodePNGWithBundledToolsIfAvailable(
+        decoded: DecodedImage,
         sourceURL: URL,
+        metadataSourceURL: URL,
         outputURL: URL,
         maximumColors: Int,
         requireOxiPNG: Bool,
+        preserveICCP: Bool,
         operation: OperationKey
     ) throws -> Bool {
         guard let pngquant = toolRunner.bundledTool(named: "pngquant") else { return false }
@@ -1498,7 +1559,12 @@ final class CompressionEngine: @unchecked Sendable {
                 try? FileManager.default.removeItem(at: outputURL)
                 return false
             }
-            try PNGRenderingMetadataRestorer.restore(from: sourceURL, to: outputURL)
+            let effectiveMetadataSource = decoded.format == .png ? metadataSourceURL : sourceURL
+            try PNGRenderingMetadataRestorer.restore(
+                from: effectiveMetadataSource,
+                to: outputURL,
+                preserveICCP: preserveICCP
+            )
             return true
         } catch let error as ToolRunnerError {
             if case .cancelled = error { throw error }

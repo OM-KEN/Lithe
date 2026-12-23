@@ -84,6 +84,8 @@ struct CoreTests {
         resizeReminderThreeTriggerMatrixAndPresetPersistenceWork()
         try imageResizeCompressionPreservesMetadataAndSnapshot()
         try headlessToolDirectoryResolvesHelperBundleRelativeToSymlink()
+        try headlessToolDirectoryResolvesBareCommandViaPATH()
+        try embeddedStandardSRGBICCPPNGCompressesAndResizesAcrossOpaqueAndTransparent()
         try headlessInspectReportsMetadataAndTransparency()
         try headlessCompressMatchesGUIPolicyDecisionForSameParameters()
         try headlessCompressDefaultsToNonDestructiveOutput()
@@ -3099,7 +3101,7 @@ struct CoreTests {
         return image
     }
 
-    private static func makePhotoLikeOpaqueImage() -> CGImage {
+    private static func makePhotoLikeOpaqueImage(colorSpace: CGColorSpace? = nil) -> CGImage {
         let width = 512
         let height = 384
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
@@ -3124,7 +3126,7 @@ struct CoreTests {
                 bitsPerComponent: 8,
                 bitsPerPixel: 32,
                 bytesPerRow: width * 4,
-                space: CGColorSpaceCreateDeviceRGB(),
+                space: colorSpace ?? CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                 provider: provider,
                 decode: nil,
@@ -3221,6 +3223,401 @@ struct CoreTests {
                 && versionReport.skillPath?.hasSuffix("/Contents/Resources/AI/SKILL.md") == true,
             "versionReport reads Info.plist version, all bundled tools, and AI docs via symlink"
         )
+    }
+
+    private static func headlessToolDirectoryResolvesBareCommandViaPATH() throws {
+        let base = try makeTempDir("HeadlessPATH")
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let contents = base.appendingPathComponent("Fake.app/Contents", isDirectory: true)
+        let helpers = contents.appendingPathComponent("Helpers", isDirectory: true)
+        let tools = contents.appendingPathComponent("Resources/Tools", isDirectory: true)
+        let aiDir = contents.appendingPathComponent("Resources/AI", isDirectory: true)
+        let binDir = base.appendingPathComponent("bin", isDirectory: true)
+        let dirWithFolderNamedLithe = base.appendingPathComponent("shadow-dir", isDirectory: true)
+        let folderNamedLithe = dirWithFolderNamedLithe.appendingPathComponent("lithe", isDirectory: true)
+        let otherCWD = base.appendingPathComponent("other-cwd", isDirectory: true)
+        for dir in [helpers, tools, aiDir, binDir, folderNamedLithe, otherCWD] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let helperURL = helpers.appendingPathComponent("lithe")
+        try writeExecutableScript("#!/bin/sh\nexit 0\n", to: helperURL)
+        for tool in HeadlessCompression.requiredToolNames {
+            try writeExecutableScript("#!/bin/sh\nexit 0\n", to: tools.appendingPathComponent(tool))
+        }
+        let expectedAISetup = aiDir.appendingPathComponent("ai-setup.md")
+        let expectedSkill = aiDir.appendingPathComponent("SKILL.md")
+        try Data("# setup\n".utf8).write(to: expectedAISetup)
+        try Data("# skill\n".utf8).write(to: expectedSkill)
+        let plist: [String: Any] = ["CFBundleShortVersionString": "9.8.7"]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contents.appendingPathComponent("Info.plist"))
+
+        let symlinkURL = binDir.appendingPathComponent("lithe")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: helperURL)
+
+        let originalCWD = FileManager.default.currentDirectoryPath
+        expect(FileManager.default.changeCurrentDirectoryPath(otherCWD.path), "switched cwd to other-cwd")
+        defer { _ = FileManager.default.changeCurrentDirectoryPath(originalCWD) }
+
+        let env = ["PATH": "\(dirWithFolderNamedLithe.path):\(binDir.path)"]
+        let resolvedExec = ToolRunner.resolveCLIExecutableURL(executablePath: "lithe", environment: env)
+        expect(
+            resolvedExec?.path == helperURL.resolvingSymlinksInPath().standardizedFileURL.path,
+            "bare command name resolves via PATH symlink and skips directory named lithe"
+        )
+        let resolvedTools = ToolRunner.defaultCLIToolsDirectory(executablePath: "lithe", environment: env)
+        expect(
+            resolvedTools?.path == tools.resolvingSymlinksInPath().standardizedFileURL.path,
+            "bare command name resolves bundle Resources/Tools from another cwd"
+        )
+        expect(
+            ToolRunner.resolveCLIExecutableURL(executablePath: "", environment: env) == nil,
+            "empty explicit executablePath returns nil"
+        )
+
+        let report = HeadlessCompression.versionReport(executablePath: "lithe", environment: env)
+        expect(
+            report.version == "9.8.7"
+                && report.allToolsAvailable
+                && report.executablePath == helperURL.resolvingSymlinksInPath().standardizedFileURL.path
+                && report.toolsDirectory == tools.resolvingSymlinksInPath().standardizedFileURL.path
+                && report.aiSetupPath == expectedAISetup.resolvingSymlinksInPath().standardizedFileURL.path
+                && report.skillPath == expectedSkill.resolvingSymlinksInPath().standardizedFileURL.path,
+            "versionReport resolves bare PATH invocation to simulated .app bundle"
+        )
+
+        // Empty PATH entry resolves to "." (otherCWD).
+        let cwdExecutable = otherCWD.appendingPathComponent("lithe")
+        try writeExecutableScript("#!/bin/sh\nexit 0\n", to: cwdExecutable)
+        let emptyEntryResolved = ToolRunner.resolveCLIExecutableURL(
+            executablePath: "lithe",
+            environment: ["PATH": ":\(binDir.path)"]
+        )
+        expect(
+            emptyEntryResolved?.path == cwdExecutable.resolvingSymlinksInPath().standardizedFileURL.path,
+            "empty PATH entry resolves bare command against current working directory"
+        )
+    }
+
+    private static func embeddedStandardSRGBICCPPNGCompressesAndResizesAcrossOpaqueAndTransparent() throws {
+        let base = try makeTempDir("StandardSRGBICCP")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = try SessionFileStore(baseDirectory: base)
+        defer { store.cleanup() }
+        let tools = vendoredToolsURL()
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: tools))
+
+        guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+              let sRGBICC = sRGB.copyICCData() as Data?,
+              let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) else {
+            expect(false, "sRGB and Display P3 color spaces are available")
+            return
+        }
+
+        let opaqueURL = base.appendingPathComponent("opaque-srgb-iccp.png")
+        let transparentURL = base.appendingPathComponent("transparent-srgb-iccp.png")
+        let displayP3URL = base.appendingPathComponent("display-p3-opaque.png")
+        let displayP3AlphaURL = base.appendingPathComponent("display-p3-alpha.png")
+        try makeTestPNGWithEmbeddedICCP(
+            at: opaqueURL,
+            image: makePhotoLikeOpaqueImage(),
+            iccData: sRGBICC,
+            dpi: 144
+        )
+        try makeTestPNGWithEmbeddedICCP(
+            at: transparentURL,
+            image: makePatternImage(transparent: true, colorSpace: sRGB),
+            iccData: sRGBICC,
+            dpi: 144
+        )
+        try makeTestPNG(
+            at: displayP3URL,
+            transparent: false,
+            frameCount: 1,
+            colorSpace: displayP3,
+            dpi: 144,
+            image: makePhotoLikeOpaqueImage(colorSpace: displayP3)
+        )
+        try makeTestPNG(
+            at: displayP3AlphaURL,
+            transparent: true,
+            frameCount: 1,
+            colorSpace: displayP3,
+            dpi: 144
+        )
+
+        let opaqueChunks = try pngChunkTypes(at: opaqueURL)
+        let transparentChunks = try pngChunkTypes(at: transparentURL)
+        expect(
+            opaqueChunks.contains("iCCP") && !opaqueChunks.contains("sRGB"),
+            "opaque fixture has embedded sRGB iCCP and no sRGB chunk"
+        )
+        expect(
+            transparentChunks.contains("iCCP") && !transparentChunks.contains("sRGB"),
+            "transparent fixture has embedded sRGB iCCP and no sRGB chunk"
+        )
+        let decodedOpaque = try ImageDecoder.decode(opaqueURL)
+        let decodedTransparent = try ImageDecoder.decode(transparentURL)
+        expect(
+            decodedOpaque.hasEmbeddedICCProfile && decodedOpaque.isStandardSRGB,
+            "opaque sRGB-iCCP PNG is recognized as standard sRGB with embedded ICC"
+        )
+        expect(
+            decodedTransparent.hasEmbeddedICCProfile && decodedTransparent.isStandardSRGB,
+            "transparent sRGB-iCCP PNG is recognized as standard sRGB with embedded ICC"
+        )
+
+        // Opaque: normal compression and 50% resize both auto-convert to JPEG cleanly.
+        for (label, resize) in [("normal", Optional<ResizeOption>.none), ("resize50", .percentage(50))] {
+            let itemID = UUID()
+            let snapshot = try store.createSnapshot(sourceURL: opaqueURL, itemID: itemID)
+            let result = try engine.compress(
+                snapshotURL: snapshot,
+                itemID: itemID,
+                generation: 1,
+                preset: .balanced,
+                resize: resize,
+                fileStore: store
+            )
+            expect(
+                result.selectedFormat == .jpeg && result.selectedCandidate != nil,
+                "opaque sRGB-iCCP PNG (\(label)) auto-converts to JPEG without ICC failure "
+                    + "(failures=\(result.candidateFailureMessage ?? "none"))"
+            )
+            if let pngOut = result.pngCandidate?.url {
+                let chunks = try pngChunkTypes(at: pngOut)
+                expect(
+                    !(chunks.contains("iCCP") && chunks.contains("sRGB")),
+                    "opaque PNG candidate (\(label)) never has both iCCP and sRGB chunks"
+                )
+                _ = try ImageDecoder.decode(pngOut)
+            }
+            if let jpegOut = result.jpegCandidate?.url {
+                let decodedJPEG = try ImageDecoder.decode(jpegOut)
+                let expectedSize = resize == nil
+                    ? ImagePixelSize(width: 512, height: 384)
+                    : ImagePixelSize(width: 256, height: 192)
+                expect(
+                    decodedJPEG.format == .jpeg && decodedJPEG.pixelSize == expectedSize,
+                    "opaque sRGB-iCCP JPEG output (\(label)) decodes at expected size"
+                )
+            }
+        }
+
+        // Transparent: normal compression and 50% resize keep PNG + transparency + valid chunks.
+        for (label, resize) in [("normal", Optional<ResizeOption>.none), ("resize50", .percentage(50))] {
+            let itemID = UUID()
+            let snapshot = try store.createSnapshot(sourceURL: transparentURL, itemID: itemID)
+            let result = try engine.compress(
+                snapshotURL: snapshot,
+                itemID: itemID,
+                generation: 1,
+                preset: .balanced,
+                resize: resize,
+                fileStore: store
+            )
+            guard let selected = result.selectedCandidate, result.selectedFormat == .png else {
+                expect(
+                    false,
+                    "transparent sRGB-iCCP PNG (\(label)) succeeds as PNG "
+                        + "(failures=\(result.candidateFailureMessage ?? "none"))"
+                )
+                return
+            }
+            let chunks = try pngChunkTypes(at: selected.url)
+            expect(
+                !(chunks.contains("iCCP") && chunks.contains("sRGB")),
+                "transparent PNG output (\(label)) never has both iCCP and sRGB chunks"
+            )
+            let decodedOut = try ImageDecoder.decode(selected.url)
+            let expectedSize = resize == nil
+                ? ImagePixelSize(width: 512, height: 384)
+                : ImagePixelSize(width: 256, height: 192)
+            expect(
+                decodedOut.format == .png
+                    && decodedOut.pixelSize == expectedSize
+                    && decodedOut.hasTransparency
+                    && abs((decodedOut.dpiWidth ?? 0) - 144) < 0.5,
+                "transparent sRGB-iCCP PNG output (\(label)) preserves size, alpha, and DPI"
+            )
+        }
+
+        // Restorer strips existing sRGB chunk when restoring iCCP (never both).
+        let sRGBChunkedTarget = base.appendingPathComponent("with-srgb-chunk.png")
+        try makeTestPNG(at: sRGBChunkedTarget, transparent: false, frameCount: 1, colorSpace: sRGB)
+        try ensureSRGBChunk(at: sRGBChunkedTarget)
+        let targetChunksBefore = try pngChunkTypes(at: sRGBChunkedTarget)
+        expect(targetChunksBefore.contains("sRGB"), "restorer test target contains sRGB chunk")
+        try PNGRenderingMetadataRestorer.restore(from: opaqueURL, to: sRGBChunkedTarget, preserveICCP: true)
+        let restoredChunks = try pngChunkTypes(at: sRGBChunkedTarget)
+        expect(
+            restoredChunks.contains("iCCP") && !restoredChunks.contains("sRGB"),
+            "PNGRenderingMetadataRestorer strips sRGB chunk when restoring iCCP"
+        )
+
+        // Wide-gamut Display P3 still strictly retains embedded iCCP / APP2 ICC_PROFILE.
+        let p3ID = UUID()
+        let p3Snapshot = try store.createSnapshot(sourceURL: displayP3URL, itemID: p3ID)
+        let p3Result = try engine.compress(
+            snapshotURL: p3Snapshot,
+            itemID: p3ID,
+            generation: 1,
+            preset: .balanced,
+            resize: .percentage(50),
+            fileStore: store
+        )
+        if let p3JPEG = p3Result.jpegCandidate?.url {
+            expect(
+                EmbeddedICCProfileDetector.containsProfile(at: p3JPEG, format: .jpeg),
+                "resized Display P3 JPEG strictly retains embedded APP2 ICC_PROFILE"
+            )
+        } else {
+            expect(false, "resized Display P3 produces JPEG candidate")
+        }
+        if let p3PNG = p3Result.pngCandidate?.url {
+            let chunks = try pngChunkTypes(at: p3PNG)
+            expect(
+                chunks.contains("iCCP") && !chunks.contains("sRGB"),
+                "resized Display P3 PNG strictly retains iCCP without sRGB"
+            )
+        }
+
+        // ImageIO-only fallback path (no pngquant/oxipng) also preserves Display P3 iCCP.
+        let emptyTools = base.appendingPathComponent("empty-tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyTools, withIntermediateDirectories: true)
+        let fallbackEngine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: emptyTools))
+        let p3AlphaID = UUID()
+        let p3AlphaSnapshot = try store.createSnapshot(sourceURL: displayP3AlphaURL, itemID: p3AlphaID)
+        let p3AlphaFallback = try fallbackEngine.compress(
+            snapshotURL: p3AlphaSnapshot,
+            itemID: p3AlphaID,
+            generation: 1,
+            preset: .balanced,
+            resize: .percentage(50),
+            fileStore: store
+        )
+        guard let fallbackPNG = p3AlphaFallback.selectedCandidate?.url else {
+            expect(false, "Display P3 ImageIO fallback produces PNG output")
+            return
+        }
+        let fallbackChunks = try pngChunkTypes(at: fallbackPNG)
+        expect(
+            fallbackChunks.contains("iCCP") && !fallbackChunks.contains("sRGB"),
+            "Display P3 ImageIO fallback retains iCCP without sRGB"
+        )
+    }
+
+    private static func makeTestPNGWithEmbeddedICCP(
+        at url: URL,
+        image: CGImage,
+        iccData: Data,
+        dpi: Double? = nil
+    ) throws {
+        try makeTestPNG(at: url, transparent: false, frameCount: 1, dpi: dpi, image: image)
+        var iccpPayload = Data("ICC Profile\0".utf8)
+        iccpPayload.append(0) // zlib deflate method
+        iccpPayload.append(try zlibWrapDeflate(iccData))
+        let raw = try Data(contentsOf: url)
+        let sig = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        var rebuilt = sig
+        var offset = sig.count
+        while offset + 12 <= raw.count {
+            let length = raw[offset ..< offset + 4].reduce(0) { ($0 << 8) | Int($1) }
+            let end = offset + 12 + length
+            let type = String(data: raw[(offset + 4) ..< (offset + 8)], encoding: .ascii) ?? ""
+            if type != "iCCP" && type != "sRGB" && type != "gAMA" && type != "cHRM" {
+                rebuilt.append(raw[offset ..< end])
+                if type == "IHDR" {
+                    rebuilt.append(makePNGChunk(type: "iCCP", payload: iccpPayload))
+                }
+            }
+            offset = end
+            if type == "IEND" { break }
+        }
+        try rebuilt.write(to: url, options: .atomic)
+    }
+
+    private static func ensureSRGBChunk(at url: URL) throws {
+        let raw = try Data(contentsOf: url)
+        if try pngChunkTypes(at: url).contains("sRGB") { return }
+        let sig = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        var rebuilt = sig
+        var offset = sig.count
+        while offset + 12 <= raw.count {
+            let length = raw[offset ..< offset + 4].reduce(0) { ($0 << 8) | Int($1) }
+            let end = offset + 12 + length
+            let type = String(data: raw[(offset + 4) ..< (offset + 8)], encoding: .ascii) ?? ""
+            if type != "iCCP" {
+                rebuilt.append(raw[offset ..< end])
+                if type == "IHDR" {
+                    rebuilt.append(makePNGChunk(type: "sRGB", payload: Data([0])))
+                }
+            }
+            offset = end
+            if type == "IEND" { break }
+        }
+        try rebuilt.write(to: url, options: .atomic)
+    }
+
+    private static func zlibWrapDeflate(_ input: Data) throws -> Data {
+        let rawDeflate = try (input as NSData).compressed(using: .zlib) as Data
+        var wrapped = Data([0x78, 0x9C])
+        wrapped.append(rawDeflate)
+        var s1: UInt32 = 1
+        var s2: UInt32 = 0
+        for byte in input {
+            s1 = (s1 + UInt32(byte)) % 65_521
+            s2 = (s2 + s1) % 65_521
+        }
+        let adler = (s2 << 16) | s1
+        var adlerBE = adler.bigEndian
+        withUnsafeBytes(of: &adlerBE) { wrapped.append(contentsOf: $0) }
+        return wrapped
+    }
+
+    private static func makePNGChunk(type: String, payload: Data) -> Data {
+        let typeData = Data(type.utf8)
+        var lengthBE = UInt32(payload.count).bigEndian
+        var chunk = Data()
+        withUnsafeBytes(of: &lengthBE) { chunk.append(contentsOf: $0) }
+        chunk.append(typeData)
+        chunk.append(payload)
+        var crcData = Data()
+        crcData.append(typeData)
+        crcData.append(payload)
+        var crc: UInt32 = 0xFFFF_FFFF
+        for byte in crcData {
+            crc ^= UInt32(byte)
+            for _ in 0 ..< 8 {
+                crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
+            }
+        }
+        var crcBE = (crc ^ 0xFFFF_FFFF).bigEndian
+        withUnsafeBytes(of: &crcBE) { chunk.append(contentsOf: $0) }
+        return chunk
+    }
+
+    private static func pngChunkTypes(at url: URL) throws -> [String] {
+        let data = try Data(contentsOf: url)
+        let sig = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        guard data.prefix(sig.count) == sig else {
+            throw CompressionEngineError.validationFailed("PNG 签名无效")
+        }
+        var types: [String] = []
+        var offset = sig.count
+        while offset + 12 <= data.count {
+            let length = data[offset ..< offset + 4].reduce(0) { ($0 << 8) | Int($1) }
+            let end = offset + 12 + length
+            guard end <= data.count,
+                  let type = String(data: data[(offset + 4) ..< (offset + 8)], encoding: .ascii) else {
+                break
+            }
+            types.append(type)
+            offset = end
+            if type == "IEND" { break }
+        }
+        return types
     }
 
     private static func headlessInspectReportsMetadataAndTransparency() throws {
