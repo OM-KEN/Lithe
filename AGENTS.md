@@ -7,7 +7,7 @@
 - 原图快照不可变。绝不覆盖原件或未经核实的用户修改。清理废弃会话前核对 Lithe 创建的标记，不按目录名猜测归属。
 - 压缩逻辑放在 `CompressionEngine.swift`，与窗口、Finder 和剪贴板解耦。外部工具统一由 `ToolRunner.swift` 通过可执行文件 URL 和参数数组调用。
 - `SessionCoordinator.swift` 和 `SessionModel.swift` 管理会话，`FileLifecycle.swift` 管理快照、候选结果和原子替换。保留取消和代次校验，旧任务不能发布结果或覆盖当前进度。
-- 启动和设置入口见 `LitheApp.swift`，结果与对比界面见 `ResultUI.swift`、`InspectorUI.swift`。新增源码、着色器或资源时核对 `build.sh` 的编译与拷贝步骤。
+- 启动入口见 `LitheApp.swift`，设置窗口与页签见 `SettingsView.swift`，结果与对比界面见 `ResultUI.swift`、`InspectorUI.swift`。新增源码、着色器或资源时核对 `build.sh` 的编译与拷贝步骤。
 
 ## 按影响验证
 
