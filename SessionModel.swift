@@ -29,6 +29,13 @@ enum LitheDefaults {
     static let autoCloseInterval = "autoCloseInterval"
     static let fixedOutputDirectory = "fixedOutputDirectory"
     static let inspectorSidebarWidth = "inspectorSidebarWidth"
+    static let resizeReminderWidthEnabled = "resizeReminderWidthEnabled"
+    static let resizeReminderWidthPixels = "resizeReminderWidthPixels"
+    static let resizeReminderHeightEnabled = "resizeReminderHeightEnabled"
+    static let resizeReminderHeightPixels = "resizeReminderHeightPixels"
+    static let resizeReminderFileSizeEnabled = "resizeReminderFileSizeEnabled"
+    static let resizeReminderFileSizeMB = "resizeReminderFileSizeMB"
+    static let resizeQuickPresetsData = "resizeQuickPresetsData"
 
     static func register() {
         UserDefaults.standard.register(defaults: [
@@ -36,7 +43,62 @@ enum LitheDefaults {
             autoTrashOriginals: false,
             autoCloseInterval: 10.0,
             inspectorSidebarWidth: Double(InspectorSidebarWidthPolicy.defaultWidth),
+            resizeReminderWidthEnabled: true,
+            resizeReminderWidthPixels: ResizeReminderPreferences.defaultWidthThresholdPixels,
+            resizeReminderHeightEnabled: true,
+            resizeReminderHeightPixels: ResizeReminderPreferences.defaultHeightThresholdPixels,
+            resizeReminderFileSizeEnabled: true,
+            resizeReminderFileSizeMB: ResizeReminderPreferences.defaultFileSizeThresholdMB,
         ])
+    }
+
+    static func resizeReminderPreferences(
+        from defaults: UserDefaults = .standard
+    ) -> ResizeReminderPreferences {
+        let widthEnabled = defaults.object(forKey: resizeReminderWidthEnabled) as? Bool ?? true
+        let widthValue = defaults.object(forKey: resizeReminderWidthPixels) as? Int
+            ?? ResizeReminderPreferences.defaultWidthThresholdPixels
+        let heightEnabled = defaults.object(forKey: resizeReminderHeightEnabled) as? Bool ?? true
+        let heightValue = defaults.object(forKey: resizeReminderHeightPixels) as? Int
+            ?? ResizeReminderPreferences.defaultHeightThresholdPixels
+        let sizeEnabled = defaults.object(forKey: resizeReminderFileSizeEnabled) as? Bool ?? true
+        let sizeValue = (defaults.object(forKey: resizeReminderFileSizeMB) as? NSNumber)?.doubleValue
+            ?? ResizeReminderPreferences.defaultFileSizeThresholdMB
+        return ResizeReminderPreferences(
+            widthEnabled: widthEnabled,
+            widthThresholdPixels: ResizeReminderPreferences.clampedDimension(widthValue),
+            heightEnabled: heightEnabled,
+            heightThresholdPixels: ResizeReminderPreferences.clampedDimension(heightValue),
+            fileSizeEnabled: sizeEnabled,
+            fileSizeThresholdMB: ResizeReminderPreferences.clampedFileSizeMB(sizeValue)
+        )
+    }
+
+    static func decodeResizePresets(from data: Data) -> [ResizePresetItem] {
+        guard !data.isEmpty,
+              let decoded = try? JSONDecoder().decode([ResizePresetItem].self, from: data) else {
+            return ResizePresetItem.defaults
+        }
+        return ResizePresetItem.normalized(decoded)
+    }
+
+    static func encodeResizePresets(_ presets: [ResizePresetItem]) -> Data {
+        let normalized = ResizePresetItem.normalized(presets)
+        return (try? JSONEncoder().encode(normalized)) ?? Data()
+    }
+
+    static func loadResizePresets(from defaults: UserDefaults = .standard) -> [ResizePresetItem] {
+        guard let data = defaults.data(forKey: resizeQuickPresetsData) else {
+            return ResizePresetItem.defaults
+        }
+        return decodeResizePresets(from: data)
+    }
+
+    static func saveResizePresets(
+        _ presets: [ResizePresetItem],
+        to defaults: UserDefaults = .standard
+    ) {
+        defaults.set(encodeResizePresets(presets), forKey: resizeQuickPresetsData)
     }
 }
 
@@ -76,6 +138,7 @@ enum SessionActivity: Hashable {
     case settings
     case systemPanel
     case menu
+    case resizePopover
     case trashing
     case undoing
     case hovering
@@ -269,6 +332,9 @@ final class SessionItem: Identifiable {
     var inputFormat: LitheImageFormat?
     var hasTransparency = false
     var originalByteCount: Int64 = 0
+    var originalPixelSize: ImagePixelSize?
+    var outputPixelSize: ImagePixelSize?
+    var appliedResize: ResizeOption?
     var pngCandidates: [CompressionCandidate] = []
     var selectedPNGCandidateID: UUID?
     var pngPreparationState: PNGCandidatePreparationState = .idle
@@ -344,6 +410,17 @@ final class SessionItem: Identifiable {
 
     var canInspect: Bool {
         snapshotURL != nil && (!pngCandidates.isEmpty || jpegCandidate != nil)
+    }
+
+    var isResized: Bool { appliedResize != nil }
+
+    var displayedPixelSize: ImagePixelSize? { outputPixelSize ?? originalPixelSize }
+
+    var canResize: Bool {
+        snapshotURL != nil
+            && originalPixelSize != nil
+            && !isRecompressing
+            && (status == .ready || status == .noBenefit)
     }
 
     var canRemoveRecord: Bool {

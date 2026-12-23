@@ -33,6 +33,151 @@ struct DecodedImage: @unchecked Sendable {
     let dpiHeight: Double?
     let iccProfile: Data?
     let hasEmbeddedICCProfile: Bool
+    let sourceJPEGSubsampling: JPEGChromaSubsampling?
+
+    var pixelSize: ImagePixelSize {
+        ImagePixelSize(width: image.width, height: image.height)
+    }
+}
+
+struct ImageHeaderInfo: Equatable, Sendable {
+    let pixelSize: ImagePixelSize
+    let byteCount: Int64
+}
+
+enum ImageHeaderInspector {
+    static func inspect(_ url: URL) -> ImageHeaderInfo? {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let fileSize = values.fileSize,
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let rawWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let rawHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              rawWidth > 0, rawHeight > 0 else {
+            return nil
+        }
+        let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
+        let swapsDimensions = (5 ... 8).contains(orientation)
+        let pixelSize = ImagePixelSize(
+            width: swapsDimensions ? rawHeight : rawWidth,
+            height: swapsDimensions ? rawWidth : rawHeight
+        )
+        return ImageHeaderInfo(pixelSize: pixelSize, byteCount: Int64(fileSize))
+    }
+}
+
+enum JPEGChromaSubsamplingDetector {
+    static func detect(at url: URL) -> JPEGChromaSubsampling? {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return detect(in: data)
+    }
+
+    static func detect(in data: Data) -> JPEGChromaSubsampling? {
+        guard data.count >= 4, data[0] == 0xFF, data[1] == 0xD8 else { return nil }
+        var offset = 2
+        while offset + 4 <= data.count {
+            while offset < data.count, data[offset] == 0xFF { offset += 1 }
+            guard offset < data.count else { return nil }
+            let marker = data[offset]
+            offset += 1
+            if marker == 0xD9 || marker == 0xDA { return nil }
+            if marker == 0x01 || (0xD0 ... 0xD7).contains(marker) { continue }
+            guard offset + 2 <= data.count else { return nil }
+            let length = (Int(data[offset]) << 8) | Int(data[offset + 1])
+            guard length >= 2, offset + length <= data.count else { return nil }
+            if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
+                let payloadStart = offset + 2
+                guard payloadStart + 6 <= offset + length else { return nil }
+                let componentCount = Int(data[payloadStart + 5])
+                guard componentCount == 3, payloadStart + 15 <= offset + length else { return nil }
+                let s0 = data[payloadStart + 7]
+                let s1 = data[payloadStart + 10]
+                let s2 = data[payloadStart + 13]
+                let h0 = s0 >> 4
+                let v0 = s0 & 0x0F
+                let h1 = s1 >> 4
+                let v1 = s1 & 0x0F
+                let h2 = s2 >> 4
+                let v2 = s2 & 0x0F
+                if h0 == 2 && v0 == 2 && h1 == 1 && v1 == 1 && h2 == 1 && v2 == 1 {
+                    return .subsample420
+                }
+                if h0 == 1 && v0 == 1 && h1 == 1 && v1 == 1 && h2 == 1 && v2 == 1 {
+                    return .subsample444
+                }
+                return nil
+            }
+            offset += length
+        }
+        return nil
+    }
+}
+
+enum ImageResizer {
+    static func resize(_ decoded: DecodedImage, to targetSize: ImagePixelSize) throws -> DecodedImage {
+        guard targetSize.isValid else {
+            throw CompressionEngineError.validationFailed("目标尺寸无效")
+        }
+        if decoded.image.width == targetSize.width, decoded.image.height == targetSize.height {
+            return decoded
+        }
+        let sourceSpace = decoded.image.colorSpace?.model == .indexed
+            ? decoded.image.colorSpace?.baseColorSpace
+            : decoded.image.colorSpace
+        let preferredSpace: CGColorSpace
+        if let sourceSpace, sourceSpace.model == .rgb {
+            preferredSpace = sourceSpace
+        } else {
+            preferredSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }
+        let alphaInfo: CGImageAlphaInfo = decoded.hasTransparency
+            ? .premultipliedLast
+            : .noneSkipLast
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.union(
+            CGBitmapInfo(rawValue: alphaInfo.rawValue)
+        ).rawValue
+        let context = CGContext(
+            data: nil,
+            width: targetSize.width,
+            height: targetSize.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: preferredSpace,
+            bitmapInfo: bitmapInfo
+        ) ?? CGContext(
+            data: nil,
+            width: targetSize.width,
+            height: targetSize.height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo
+        )
+        guard let context else {
+            throw CompressionEngineError.validationFailed("无法创建缩放画布")
+        }
+        context.interpolationQuality = .high
+        context.clear(CGRect(x: 0, y: 0, width: targetSize.width, height: targetSize.height))
+        context.draw(
+            decoded.image,
+            in: CGRect(x: 0, y: 0, width: targetSize.width, height: targetSize.height)
+        )
+        guard let resizedImage = context.makeImage() else {
+            throw CompressionEngineError.validationFailed("图片缩放失败")
+        }
+        return DecodedImage(
+            image: resizedImage,
+            format: decoded.format,
+            hasTransparency: decoded.hasTransparency && ImageDecoder.containsTransparentPixel(resizedImage),
+            sourceOrientation: 1,
+            dpiWidth: decoded.dpiWidth,
+            dpiHeight: decoded.dpiHeight,
+            iccProfile: resizedImage.colorSpace?.copyICCData() as Data? ?? decoded.iccProfile,
+            hasEmbeddedICCProfile: decoded.hasEmbeddedICCProfile,
+            sourceJPEGSubsampling: decoded.sourceJPEGSubsampling
+        )
+    }
 }
 
 enum EmbeddedICCProfileDetector {
@@ -192,7 +337,8 @@ enum ImageDecoder {
             dpiWidth: dpiWidth,
             dpiHeight: dpiHeight,
             iccProfile: normalized.colorSpace?.copyICCData() as Data?,
-            hasEmbeddedICCProfile: EmbeddedICCProfileDetector.containsProfile(at: url, format: format)
+            hasEmbeddedICCProfile: EmbeddedICCProfileDetector.containsProfile(at: url, format: format),
+            sourceJPEGSubsampling: format == .jpeg ? JPEGChromaSubsamplingDetector.detect(at: url) : nil
         )
     }
 
@@ -206,7 +352,7 @@ enum ImageDecoder {
         return context.createCGImage(ciImage, from: ciImage.extent) ?? image
     }
 
-    private static func containsTransparentPixel(_ image: CGImage) -> Bool {
+    static func containsTransparentPixel(_ image: CGImage) -> Bool {
         switch image.alphaInfo {
         case .none, .noneSkipFirst, .noneSkipLast:
             return false
@@ -469,13 +615,19 @@ final class CompressionEngine: @unchecked Sendable {
         itemID: UUID,
         generation: Int,
         preset: QualityPreset,
+        resize: ResizeOption? = nil,
         fileStore: SessionFileStore
     ) throws -> CompressionResult {
         let operation = OperationKey(itemID: itemID, generation: generation)
         beginOperation(operation)
         defer { endOperation(operation) }
         try throwIfCancelled(operation)
-        let decoded = try ImageDecoder.decode(snapshotURL)
+        let rawDecoded = try ImageDecoder.decode(snapshotURL)
+        let originalPixelSize = rawDecoded.pixelSize
+        let targetPixelSize = resize?.targetSize(for: originalPixelSize)
+        let isResized = targetPixelSize != nil
+        let decoded = try targetPixelSize.map { try ImageResizer.resize(rawDecoded, to: $0) } ?? rawDecoded
+        let appliedResize: ResizeOption? = isResized ? resize : nil
         let originalBytes = try fileSize(snapshotURL)
         let quality = CompressionQuality.preset(preset)
         let candidateFormats: [LitheImageFormat] = decoded.format == .jpeg
@@ -487,6 +639,7 @@ final class CompressionEngine: @unchecked Sendable {
             itemID: itemID,
             operation: operation,
             candidateFormats: candidateFormats,
+            isResized: isResized,
             fileStore: fileStore
         )
         var pngCandidates: [CompressionCandidate] = []
@@ -514,9 +667,10 @@ final class CompressionEngine: @unchecked Sendable {
                 candidateFailures.append("JPEG：\(error.localizedDescription)")
             }
             try throwIfCancelled(operation)
-            if candidates.first.map({
-                !isAcceptable($0, originalBytes: originalBytes, preset: preset)
-            }) ?? true {
+            if !isResized,
+               candidates.first.map({
+                   !isAcceptable($0, originalBytes: originalBytes, preset: preset)
+               }) ?? true {
                 do {
                     if let lossless = try makeLosslessJPEGCandidate(
                         decoded: decoded,
@@ -550,6 +704,7 @@ final class CompressionEngine: @unchecked Sendable {
                     toolInputURL: toolInputURL,
                     originalBytes: originalBytes,
                     preset: preset,
+                    isResized: isResized,
                     fileStore: fileStore
                 )
                 pngCandidates = pngBranch.candidates
@@ -574,6 +729,7 @@ final class CompressionEngine: @unchecked Sendable {
                             toolInputURL: toolInputURL,
                             originalBytes: originalBytes,
                             preset: preset,
+                            isResized: isResized,
                             fileStore: fileStore
                         )
                     })
@@ -620,7 +776,8 @@ final class CompressionEngine: @unchecked Sendable {
             originalBytes: originalBytes,
             preset: preset,
             png: pngCandidate.map { CandidateFacts(format: .png, byteCount: $0.byteCount, ssim: $0.ssim) },
-            jpeg: jpegCandidate.map { CandidateFacts(format: .jpeg, byteCount: $0.byteCount, ssim: $0.ssim) }
+            jpeg: jpegCandidate.map { CandidateFacts(format: .jpeg, byteCount: $0.byteCount, ssim: $0.ssim) },
+            isResized: isResized
         )
         let selectedFormat: LitheImageFormat?
         let review: Bool
@@ -637,6 +794,8 @@ final class CompressionEngine: @unchecked Sendable {
             inputFormat: decoded.format,
             hasTransparency: decoded.hasTransparency,
             originalByteCount: originalBytes,
+            originalPixelSize: originalPixelSize,
+            appliedResize: appliedResize,
             pngCandidates: pngCandidates,
             selectedPNGCandidateID: selectedPNGCandidateID,
             jpegCandidate: jpegCandidate,
@@ -654,13 +813,17 @@ final class CompressionEngine: @unchecked Sendable {
         generation: Int,
         format: LitheImageFormat,
         quality: CompressionQuality,
+        resize: ResizeOption? = nil,
         fileStore: SessionFileStore
     ) throws -> CompressionCandidate {
         let operation = OperationKey(itemID: itemID, generation: generation)
         beginOperation(operation)
         defer { endOperation(operation) }
         try throwIfCancelled(operation)
-        let decoded = try ImageDecoder.decode(snapshotURL)
+        let rawDecoded = try ImageDecoder.decode(snapshotURL)
+        let targetPixelSize = resize?.targetSize(for: rawDecoded.pixelSize)
+        let isResized = targetPixelSize != nil
+        let decoded = try targetPixelSize.map { try ImageResizer.resize(rawDecoded, to: $0) } ?? rawDecoded
         if format == .jpeg, decoded.hasTransparency {
             throw CompressionEngineError.validationFailed("透明图片不能转为 JPEG")
         }
@@ -670,6 +833,7 @@ final class CompressionEngine: @unchecked Sendable {
             itemID: itemID,
             operation: operation,
             candidateFormats: [format],
+            isResized: isResized,
             fileStore: fileStore
         )
         return try makeCandidate(
@@ -689,6 +853,7 @@ final class CompressionEngine: @unchecked Sendable {
         itemID: UUID,
         generation: Int,
         existingCandidates: [CompressionCandidate],
+        resize: ResizeOption? = nil,
         fileStore: SessionFileStore
     ) throws -> [CompressionCandidate] {
         let operation = OperationKey(itemID: itemID, generation: generation)
@@ -696,10 +861,13 @@ final class CompressionEngine: @unchecked Sendable {
         defer { endOperation(operation) }
         try throwIfCancelled(operation)
 
-        let decoded = try ImageDecoder.decode(snapshotURL)
-        guard decoded.format == .png else {
+        let rawDecoded = try ImageDecoder.decode(snapshotURL)
+        guard rawDecoded.format == .png else {
             throw CompressionEngineError.validationFailed("只有 PNG 可以准备调色板候选")
         }
+        let targetPixelSize = resize?.targetSize(for: rawDecoded.pixelSize)
+        let isResized = targetPixelSize != nil
+        let decoded = try targetPixelSize.map { try ImageResizer.resize(rawDecoded, to: $0) } ?? rawDecoded
         let existingMaximumColors = Set(existingCandidates.compactMap(\.pngPaletteMaximumColors))
         let preparationOrder = PNGPaletteCandidatePolicy.additionalPreparationOrder
             + [PNGPaletteCandidatePolicy.initialMaximumColors]
@@ -712,6 +880,7 @@ final class CompressionEngine: @unchecked Sendable {
             itemID: itemID,
             operation: operation,
             candidateFormats: [.png],
+            isResized: isResized,
             fileStore: fileStore
         ) else {
             throw CompressionEngineError.validationFailed("缺少规范化工具输入")
@@ -812,6 +981,7 @@ final class CompressionEngine: @unchecked Sendable {
         toolInputURL: URL?,
         originalBytes: Int64,
         preset: QualityPreset,
+        isResized: Bool,
         fileStore: SessionFileStore
     ) throws -> CandidateBranchResult {
         let operation = OperationKey(itemID: itemID, generation: generation)
@@ -834,9 +1004,12 @@ final class CompressionEngine: @unchecked Sendable {
             failures.append("PNG：\(error.localizedDescription)")
         }
         try throwIfCancelled(operation)
-        if candidates.first.map({
-            !isAcceptable($0, originalBytes: originalBytes, preset: preset)
-        }) ?? true {
+        let needsLosslessFallback = candidates.first.map { candidate in
+            isResized
+                ? candidate.ssim < preset.minimumSSIM
+                : !isAcceptable(candidate, originalBytes: originalBytes, preset: preset)
+        } ?? true
+        if needsLosslessFallback {
             do {
                 candidates.append(try makeLosslessPNGCandidate(
                     decoded: decoded,
@@ -930,6 +1103,7 @@ final class CompressionEngine: @unchecked Sendable {
                     )
                 case .jpeg:
                     usedBundledTool = try encodeJPEGWithBundledToolIfAvailable(
+                        decoded: decoded,
                         sourceURL: toolInputURL,
                         outputURL: outputURL,
                         quality: quality,
@@ -1079,7 +1253,8 @@ final class CompressionEngine: @unchecked Sendable {
             ssim: score,
             quality: quality,
             backend: backend,
-            pngPaletteMaximumColors: pngPaletteMaximumColors
+            pngPaletteMaximumColors: pngPaletteMaximumColors,
+            pixelSize: candidateDecoded.pixelSize
         )
     }
 
@@ -1089,6 +1264,7 @@ final class CompressionEngine: @unchecked Sendable {
         itemID: UUID,
         operation: OperationKey,
         candidateFormats: [LitheImageFormat],
+        isResized: Bool = false,
         fileStore: SessionFileStore
     ) throws -> URL? {
         let needsBundledToolInput = candidateFormats.contains { format in
@@ -1102,7 +1278,7 @@ final class CompressionEngine: @unchecked Sendable {
         guard needsBundledToolInput else { return nil }
         do {
             try throwIfCancelled(operation)
-            if decoded.format == .png, decoded.sourceOrientation == 1 {
+            if !isResized, decoded.format == .png, decoded.sourceOrientation == 1 {
                 return sourceURL
             }
 
@@ -1170,7 +1346,7 @@ final class CompressionEngine: @unchecked Sendable {
               let oxipng = toolRunner.bundledTool(named: "oxipng") else { return }
         do {
             _ = try toolRunner.run(executableURL: oxipng, arguments: [
-                "-o", "2", "--strip", "safe", outputURL.path,
+                "-o", "4", "-a", "--strip", "safe", outputURL.path,
             ], cancellationCheck: { self.isCancelled(operation) })
         } catch let error as ToolRunnerError {
             if case .cancelled = error { throw error }
@@ -1308,6 +1484,7 @@ final class CompressionEngine: @unchecked Sendable {
         do {
             _ = try toolRunner.run(executableURL: pngquant, arguments: [
                 "--force",
+                "--speed", "3",
                 "--quality", "0-100",
                 "\(maximumColors)",
                 "--output", outputURL.path,
@@ -1315,7 +1492,7 @@ final class CompressionEngine: @unchecked Sendable {
             ], cancellationCheck: { self.isCancelled(operation) })
             if let oxipng = toolRunner.bundledTool(named: "oxipng") {
                 _ = try toolRunner.run(executableURL: oxipng, arguments: [
-                    "-o", "2", "--strip", "safe", outputURL.path,
+                    "-o", "3", "-a", "--strip", "safe", outputURL.path,
                 ], cancellationCheck: { self.isCancelled(operation) })
             } else if requireOxiPNG {
                 try? FileManager.default.removeItem(at: outputURL)
@@ -1334,6 +1511,7 @@ final class CompressionEngine: @unchecked Sendable {
     }
 
     private func encodeJPEGWithBundledToolIfAvailable(
+        decoded: DecodedImage,
         sourceURL: URL,
         outputURL: URL,
         quality: CompressionQuality,
@@ -1343,8 +1521,16 @@ final class CompressionEngine: @unchecked Sendable {
         do {
             try? FileManager.default.removeItem(at: outputURL)
             let qualityValue = quality.level.parameters.jpegQualityPercent
+            let subsampling = JPEGSubsamplingPolicy.resolved(
+                inputFormat: decoded.format,
+                sourceSubsampling: decoded.sourceJPEGSubsampling,
+                level: quality.level
+            )
             _ = try toolRunner.run(executableURL: cjpegli, arguments: [
-                sourceURL.path, outputURL.path, "--quality=\(qualityValue)",
+                sourceURL.path,
+                outputURL.path,
+                "--quality=\(qualityValue)",
+                "--chroma_subsampling=\(subsampling.rawValue)",
             ], cancellationCheck: { self.isCancelled(operation) })
             return true
         } catch let error as ToolRunnerError {

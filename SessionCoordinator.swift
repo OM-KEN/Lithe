@@ -267,6 +267,9 @@ final class SessionCoordinator: @unchecked Sendable {
             item.inputFormat = result.inputFormat
             item.hasTransparency = result.hasTransparency
             item.originalByteCount = result.originalByteCount
+            item.originalPixelSize = result.originalPixelSize
+            item.outputPixelSize = result.selectedCandidate?.pixelSize ?? result.originalPixelSize
+            item.appliedResize = result.appliedResize
             item.pngCandidates = result.pngCandidates
             item.selectedPNGCandidateID = result.selectedPNGCandidateID
             item.pngPreparationState = .idle
@@ -304,6 +307,9 @@ final class SessionCoordinator: @unchecked Sendable {
             item.inputFormat = result.inputFormat
             item.hasTransparency = result.hasTransparency
             item.originalByteCount = result.originalByteCount
+            item.originalPixelSize = result.originalPixelSize
+            item.outputPixelSize = result.originalPixelSize
+            item.appliedResize = nil
             item.pngCandidates = result.pngCandidates
             item.selectedPNGCandidateID = result.selectedPNGCandidateID
             item.pngPreparationState = .idle
@@ -338,6 +344,7 @@ final class SessionCoordinator: @unchecked Sendable {
             },
             revealItem: { [weak self] id in self?.revealImageRecord(id) },
             copyItem: { [weak self] id in self?.copyImageRecord(id) },
+            resizeItem: { [weak self] id, option in self?.resizeItem(itemID: id, option: option) },
             zip: { [weak self] in self?.createZip() },
             trashAllOriginals: { [weak self] in self?.trashAllEligibleOriginals() },
             undoBannerAction: { [weak self] action in self?.performBannerUndo(action) },
@@ -375,6 +382,9 @@ final class SessionCoordinator: @unchecked Sendable {
             },
             animationActivity: { [weak self] active in self?.setActivity(.compressionAnimation, active: active) },
             menuActivity: { [weak self] active in self?.setActivity(.menu, active: active) },
+            resizePopoverActivity: { [weak self] active in
+                self?.setActivity(.resizePopover, active: active)
+            },
             panelMoved: { [weak self] in self?.resetAutoCloseTimer() },
             refreshOutputPresence: { [weak self] in self?.model.refreshOutputPresence() },
             removeImageRecord: { [weak self] id in self?.removeImageRecord(id) },
@@ -429,6 +439,10 @@ final class SessionCoordinator: @unchecked Sendable {
             selectItem: { [weak self] itemID in self?.selectInspectorItem(itemID) },
             selectCandidate: { [weak self] format in self?.publishExistingCandidate(format: format) },
             recompress: { [weak self] quality in self?.recompressCurrentItem(quality: quality) },
+            resize: { [weak self] option in
+                guard let self, let id = self.model.inspectorItemID else { return }
+                self.resizeItem(itemID: id, option: option)
+            },
             preparePNGPaletteCandidates: { [weak self] in self?.preparePNGPaletteCandidates() },
             selectPNGCandidate: { [weak self] candidateID in
                 self?.publishPNGCandidate(candidateID: candidateID)
@@ -506,6 +520,7 @@ final class SessionCoordinator: @unchecked Sendable {
         let preparationGeneration = item.beginPNGPreparation()
         let existingCandidates = item.pngCandidates
         let originalByteCount = item.originalByteCount
+        let appliedResize = item.appliedResize
         item.pngPreparationState = .preparing
         autoCloseTimer?.invalidate()
 
@@ -517,6 +532,7 @@ final class SessionCoordinator: @unchecked Sendable {
                     itemID: itemID,
                     generation: preparationGeneration,
                     existingCandidates: existingCandidates,
+                    resize: appliedResize,
                     fileStore: self.fileStore
                 )
                 DispatchQueue.main.async {
@@ -570,7 +586,8 @@ final class SessionCoordinator: @unchecked Sendable {
         let candidates = PNGPaletteCandidatePolicy.effectiveCandidates(
             existingCandidates + generatedCandidates,
             originalByteCount: originalByteCount,
-            preserving: item.selectedFormat == .png ? item.selectedPNGCandidateID : nil
+            preserving: item.selectedFormat == .png ? item.selectedPNGCandidateID : nil,
+            isResized: item.isResized
         )
         if !candidates.isEmpty {
             item.pngCandidates = candidates
@@ -622,6 +639,8 @@ final class SessionCoordinator: @unchecked Sendable {
         let sourceURL = item.sourceURL
         let currentURL = item.publishedURL
         let currentFingerprint = item.publishedFingerprint
+        let appliedResize = item.appliedResize
+        let isResized = item.isResized
         let destination = fixedDestinationDirectory()
 
         worker.async { [weak self] in
@@ -638,15 +657,20 @@ final class SessionCoordinator: @unchecked Sendable {
                     generation: generation,
                     format: format,
                     quality: quality,
+                    resize: appliedResize,
                     fileStore: self.fileStore
                 )
                 guard !self.cancellationState.isCancelled else {
                     self.finishStaleRecompression(itemID: id, generation: generation)
                     return
                 }
-                try self.validateRecompressedCandidate(candidate, originalBytes: DispatchQueue.main.sync {
-                    MainActor.assumeIsolated { self.model.item(id: id)?.originalByteCount ?? 0 }
-                })
+                try self.validateRecompressedCandidate(
+                    candidate,
+                    originalBytes: DispatchQueue.main.sync {
+                        MainActor.assumeIsolated { self.model.item(id: id)?.originalByteCount ?? 0 }
+                    },
+                    isResized: isResized
+                )
                 guard let publication = try self.generationGate.commitIfCurrent(
                     itemID: id,
                     generation: generation,
@@ -722,6 +746,7 @@ final class SessionCoordinator: @unchecked Sendable {
         let currentURL = item.publishedURL
         let currentFingerprint = item.publishedFingerprint
         let originalBytes = item.originalByteCount
+        let isResized = item.isResized
         let destination = fixedDestinationDirectory()
 
         worker.async { [weak self] in
@@ -732,7 +757,11 @@ final class SessionCoordinator: @unchecked Sendable {
                 return
             }
             do {
-                try self.validateManuallySelectedCandidate(candidate, originalBytes: originalBytes)
+                try self.validateManuallySelectedCandidate(
+                    candidate,
+                    originalBytes: originalBytes,
+                    isResized: isResized
+                )
                 guard let publication = try self.generationGate.commitIfCurrent(
                     itemID: id,
                     generation: generation,
@@ -779,11 +808,13 @@ final class SessionCoordinator: @unchecked Sendable {
 
     private nonisolated func validateRecompressedCandidate(
         _ candidate: CompressionCandidate,
-        originalBytes: Int64
+        originalBytes: Int64,
+        isResized: Bool
     ) throws {
         guard ExplicitRecompressionPolicy.accepts(
             originalBytes: originalBytes,
-            resultBytes: candidate.byteCount
+            resultBytes: candidate.byteCount,
+            isResized: isResized
         ) else {
             throw CompressionEngineError.validationFailed("重新压缩结果并未小于原图")
         }
@@ -791,14 +822,258 @@ final class SessionCoordinator: @unchecked Sendable {
 
     private nonisolated func validateManuallySelectedCandidate(
         _ candidate: CompressionCandidate,
-        originalBytes: Int64
+        originalBytes: Int64,
+        isResized: Bool
     ) throws {
         guard ExplicitRecompressionPolicy.accepts(
             originalBytes: originalBytes,
-            resultBytes: candidate.byteCount
+            resultBytes: candidate.byteCount,
+            isResized: isResized
         ) else {
             throw CompressionEngineError.validationFailed("所选结果并未小于原图")
         }
+    }
+
+    private func resizeItem(itemID id: UUID, option: ResizeOption?) {
+        guard !model.isClosing,
+              let item = model.item(id: id),
+              let snapshot = item.snapshotURL,
+              let originalSize = item.originalPixelSize else { return }
+        if let option {
+            guard option.targetSize(for: originalSize) != nil else { return }
+        } else {
+            guard item.isResized else { return }
+        }
+
+        cancelPNGPreparation(itemID: id)
+        compressionEngine.cancel(itemID: id)
+        let generation = generationGate.begin(itemID: id)
+        guard generation >= 0 else { return }
+        item.generation = generation
+        item.isRecompressing = true
+        item.generationFailureMessage = nil
+        activeRecompressionCount += 1
+        model.activities.insert(.recompressing)
+        autoCloseTimer?.invalidate()
+
+        let sourceURL = item.sourceURL
+        let currentURL = item.publishedURL
+        let currentFingerprint = item.publishedFingerprint
+        let preset = item.selectedCandidate?.quality.preset ?? .balanced
+        let destination = fixedDestinationDirectory()
+
+        worker.async { [weak self] in
+            guard let self else { return }
+            guard !self.cancellationState.isCancelled,
+                  self.generationGate.isCurrent(itemID: id, generation: generation) else {
+                self.finishStaleRecompression(itemID: id, generation: generation)
+                return
+            }
+            do {
+                let result = try self.compressionEngine.compress(
+                    snapshotURL: snapshot,
+                    itemID: id,
+                    generation: generation,
+                    preset: preset,
+                    resize: option,
+                    fileStore: self.fileStore
+                )
+                guard !self.cancellationState.isCancelled else {
+                    self.finishStaleRecompression(itemID: id, generation: generation)
+                    return
+                }
+                if let selected = result.selectedCandidate {
+                    guard let publication = try self.generationGate.commitIfCurrent(
+                        itemID: id,
+                        generation: generation,
+                        { () -> (URL, PublishedFingerprint, preservedOldOutput: Bool) in
+                            if currentURL != nil {
+                                return try self.fileStore.republish(
+                                    candidateURL: selected.url,
+                                    sourceURL: sourceURL,
+                                    format: selected.format,
+                                    currentPublishedURL: currentURL,
+                                    currentFingerprint: currentFingerprint,
+                                    fixedDestinationDirectory: destination
+                                )
+                            }
+                            let published = try self.fileStore.publishInitial(
+                                candidateURL: selected.url,
+                                sourceURL: sourceURL,
+                                format: selected.format,
+                                fixedDestinationDirectory: destination
+                            )
+                            return (published.0, published.1, preservedOldOutput: false)
+                        }
+                    ) else {
+                        self.finishStaleRecompression(itemID: id, generation: generation)
+                        return
+                    }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self.finishResizeRecompression(
+                                itemID: id,
+                                generation: generation,
+                                result: result,
+                                publication: publication,
+                                error: nil
+                            )
+                        }
+                    }
+                } else {
+                    var preservedOldOutput = false
+                    guard let removalOutcome = self.generationGate.commitIfCurrent(
+                        itemID: id,
+                        generation: generation,
+                        { () -> PublishedArtifactRemovalOutcome? in
+                            guard let currentURL, let currentFingerprint else { return nil }
+                            return self.fileStore.removePublishedArtifactIfUnmodified(
+                                currentURL,
+                                expectedFingerprint: currentFingerprint
+                            )
+                        }
+                    ) else {
+                        self.finishStaleRecompression(itemID: id, generation: generation)
+                        return
+                    }
+                    if removalOutcome == .preservedChanged {
+                        preservedOldOutput = true
+                    }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            self.finishResizeNoBenefit(
+                                itemID: id,
+                                generation: generation,
+                                result: result,
+                                preservedOldOutput: preservedOldOutput
+                            )
+                        }
+                    }
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.finishResizeRecompression(
+                            itemID: id,
+                            generation: generation,
+                            result: nil,
+                            publication: nil,
+                            error: error
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishResizeRecompression(
+        itemID: UUID,
+        generation: Int,
+        result: CompressionResult?,
+        publication: (URL, PublishedFingerprint, preservedOldOutput: Bool)?,
+        error: Error?
+    ) {
+        defer {
+            activeRecompressionCount = max(0, activeRecompressionCount - 1)
+            if activeRecompressionCount == 0 { model.activities.remove(.recompressing) }
+            resetAutoCloseTimer()
+        }
+        guard let item = model.item(id: itemID), item.generation == generation else { return }
+        item.isRecompressing = false
+        if let error {
+            if !Self.isCompressionCancellation(error) {
+                item.generationFailureMessage = error.localizedDescription
+                model.bannerMessage = error.localizedDescription
+                model.bannerUndoAction = nil
+            }
+            return
+        }
+        guard let result, let publication else { return }
+        item.inputFormat = result.inputFormat
+        item.hasTransparency = result.hasTransparency
+        item.originalByteCount = result.originalByteCount
+        item.originalPixelSize = result.originalPixelSize ?? item.originalPixelSize
+        item.appliedResize = result.appliedResize
+        item.outputPixelSize = result.selectedCandidate?.pixelSize ?? item.originalPixelSize
+        item.pngCandidates = result.pngCandidates
+        item.selectedPNGCandidateID = result.selectedPNGCandidateID
+        item.pngPreparationState = .idle
+        item.jpegCandidate = result.jpegCandidate
+        item.selectedFormat = result.selectedFormat
+        item.reviewRecommended = result.reviewRecommended
+        item.publishedURL = publication.0
+        item.publishedFingerprint = publication.1
+        item.preservedOldOutput = publication.preservedOldOutput
+        item.generationFailureMessage = result.candidateFailureMessage
+        item.status = .ready
+        if let thumbSource = result.selectedCandidate?.url ?? item.snapshotURL {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let image = ImageThumbnailLoader.makeThumbnail(for: thumbSource) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let current = self?.model.item(id: itemID),
+                              current.generation == generation else { return }
+                        current.thumbnail = image
+                    }
+                }
+            }
+        }
+        if publication.preservedOldOutput {
+            model.bannerMessage = "旧输出已被修改，因此已保留"
+            model.bannerUndoAction = nil
+        }
+        refreshClipboardAfterInspectorChange()
+        showPanel()
+    }
+
+    private func finishResizeNoBenefit(
+        itemID: UUID,
+        generation: Int,
+        result: CompressionResult,
+        preservedOldOutput: Bool
+    ) {
+        defer {
+            activeRecompressionCount = max(0, activeRecompressionCount - 1)
+            if activeRecompressionCount == 0 { model.activities.remove(.recompressing) }
+            resetAutoCloseTimer()
+        }
+        guard let item = model.item(id: itemID), item.generation == generation else { return }
+        item.isRecompressing = false
+        item.inputFormat = result.inputFormat
+        item.hasTransparency = result.hasTransparency
+        item.originalByteCount = result.originalByteCount
+        item.originalPixelSize = result.originalPixelSize ?? item.originalPixelSize
+        item.appliedResize = nil
+        item.outputPixelSize = item.originalPixelSize
+        item.pngCandidates = result.pngCandidates
+        item.selectedPNGCandidateID = result.selectedPNGCandidateID
+        item.pngPreparationState = .idle
+        item.jpegCandidate = result.jpegCandidate
+        item.selectedFormat = nil
+        item.reviewRecommended = false
+        item.publishedURL = nil
+        item.publishedFingerprint = nil
+        item.preservedOldOutput = preservedOldOutput
+        item.generationFailureMessage = result.candidateFailureMessage
+        item.status = .noBenefit
+        if let snapshot = item.snapshotURL {
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let image = ImageThumbnailLoader.makeThumbnail(for: snapshot) else { return }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let current = self?.model.item(id: itemID),
+                              current.generation == generation else { return }
+                        current.thumbnail = image
+                    }
+                }
+            }
+        }
+        if preservedOldOutput {
+            model.bannerMessage = "旧输出已被修改，因此已保留"
+            model.bannerUndoAction = nil
+        }
+        refreshClipboardAfterInspectorChange()
+        showPanel()
     }
 
     private nonisolated func finishStaleRecompression(itemID: UUID, generation: Int) {
@@ -847,12 +1122,14 @@ final class SessionCoordinator: @unchecked Sendable {
             item.jpegCandidate = candidate
         }
         item.selectedFormat = candidate.format
+        item.outputPixelSize = candidate.pixelSize ?? item.outputPixelSize
         item.publishedURL = publication.0
         item.publishedFingerprint = publication.1
         item.preservedOldOutput = publication.preservedOldOutput
         item.generationFailureMessage = nil
         item.reviewRecommended = candidate.isBelowReferenceQuality
-        item.thumbnail = NSImage(contentsOf: candidate.url)
+        item.thumbnail = ImageThumbnailLoader.makeThumbnail(for: candidate.url)
+            ?? NSImage(contentsOf: candidate.url)
         item.status = .ready
         if publication.preservedOldOutput {
             model.bannerMessage = "旧输出已被修改，因此已保留"

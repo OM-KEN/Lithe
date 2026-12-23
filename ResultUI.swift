@@ -10,6 +10,7 @@ struct ResultActions {
     let reveal: () -> Void
     let revealItem: (UUID) -> Void
     let copyItem: (UUID) -> Void
+    let resizeItem: (UUID, ResizeOption?) -> Void
     let zip: () -> Void
     let trashAllOriginals: () -> Void
     let undoBannerAction: (BannerUndoAction) -> Void
@@ -24,6 +25,7 @@ struct ResultActions {
     let hoverActivity: (Bool) -> Void
     let animationActivity: (Bool) -> Void
     let menuActivity: (Bool) -> Void
+    let resizePopoverActivity: (Bool) -> Void
     let panelMoved: () -> Void
     let refreshOutputPresence: () -> Void
     let removeImageRecord: (UUID) -> Void
@@ -367,7 +369,36 @@ struct ResultView: View {
     @State private var compressionAnimation = CompressionAnimationPresentation()
     @State private var panelSize = ResultPanelController.contentSize
     @State private var pointerPosition: CGPoint?
+    @AppStorage(LitheDefaults.resizeReminderWidthEnabled)
+    private var reminderWidthEnabled = true
+    @AppStorage(LitheDefaults.resizeReminderWidthPixels)
+    private var reminderWidthPixels = ResizeReminderPreferences.defaultWidthThresholdPixels
+    @AppStorage(LitheDefaults.resizeReminderHeightEnabled)
+    private var reminderHeightEnabled = true
+    @AppStorage(LitheDefaults.resizeReminderHeightPixels)
+    private var reminderHeightPixels = ResizeReminderPreferences.defaultHeightThresholdPixels
+    @AppStorage(LitheDefaults.resizeReminderFileSizeEnabled)
+    private var reminderFileSizeEnabled = true
+    @AppStorage(LitheDefaults.resizeReminderFileSizeMB)
+    private var reminderFileSizeMB = ResizeReminderPreferences.defaultFileSizeThresholdMB
+    @AppStorage(LitheDefaults.resizeQuickPresetsData)
+    private var resizePresetsData = Data()
     static let cardCornerRadius: CGFloat = 32
+
+    private var reminderPreferences: ResizeReminderPreferences {
+        ResizeReminderPreferences(
+            widthEnabled: reminderWidthEnabled,
+            widthThresholdPixels: reminderWidthPixels,
+            heightEnabled: reminderHeightEnabled,
+            heightThresholdPixels: reminderHeightPixels,
+            fileSizeEnabled: reminderFileSizeEnabled,
+            fileSizeThresholdMB: reminderFileSizeMB
+        )
+    }
+
+    private var resizePresets: [ResizePresetItem] {
+        LitheDefaults.decodeResizePresets(from: resizePresetsData)
+    }
 
     private var totalCardCount: Int {
         model.items.count + model.zipItems.count
@@ -405,10 +436,20 @@ struct ResultView: View {
                                 canInspect: item.canInspect && !isProcessing,
                                 canReveal: accessible,
                                 canCopy: accessible,
+                                canResize: item.canResize && !isProcessing,
+                                showDimensionReminder: ResizeReminderPolicy.shouldShowDimensionReminder(
+                                    pixelSize: item.displayedPixelSize,
+                                    resultBytes: item.resultByteCount,
+                                    isResized: item.isResized,
+                                    preferences: reminderPreferences
+                                ),
+                                resizePresets: resizePresets,
                                 onSelect: { actions.select(item.id, $0) },
                                 onInspect: { actions.inspectItem(item.id) },
                                 onReveal: { actions.revealItem(item.id) },
                                 onCopy: { actions.copyItem(item.id) },
+                                onResize: { actions.resizeItem(item.id, $0) },
+                                onResizePopoverActivity: actions.resizePopoverActivity,
                                 onPrepareDrag: { actions.prepareImageDrag(item.id, $0) },
                                 onDragActivity: actions.dragActivity,
                                 onRemove: { actions.removeImageRecord(item.id) }
@@ -732,29 +773,74 @@ private struct ResultImageCard: View {
     let canInspect: Bool
     let canReveal: Bool
     let canCopy: Bool
+    let canResize: Bool
+    let showDimensionReminder: Bool
+    let resizePresets: [ResizePresetItem]
     let onSelect: (NSEvent.ModifierFlags) -> Void
     let onInspect: () -> Void
     let onReveal: () -> Void
     let onCopy: () -> Void
+    let onResize: (ResizeOption?) -> Void
+    let onResizePopoverActivity: (Bool) -> Void
     let onPrepareDrag: (NSEvent.ModifierFlags) -> [ImageDragItem]
     let onDragActivity: (Bool) -> Void
     let onRemove: () -> Void
+
+    @State private var isHovered = false
+    @State private var isResizeButtonHovered = false
+    @State private var isResizePopoverPresented = false
+    @State private var isCustomResizePopoverPresented = false
+    @State private var isTransitioningToCustomPopover = false
+    @State private var customKind: ResizePresetKind = .percentage
+    @State private var customValueText = "50"
+
+    private var isAnyResizePopoverActive: Bool {
+        isResizePopoverPresented || isCustomResizePopoverPresented || isTransitioningToCustomPopover
+    }
+
+    private var showHoverState: Bool {
+        isHovered || isResizeButtonHovered || isAnyResizePopoverActive
+    }
+
+    private var hasCompletedMetrics: Bool {
+        item.status == .ready || item.status == .noBenefit
+    }
+
+    private var showsTopOverlay: Bool {
+        hasCompletedMetrics
+            && item.displayedPixelSize != nil
+            && (showHoverState || item.isResized || showDimensionReminder)
+    }
+
+    private var showsBottomOverlay: Bool {
+        hasCompletedMetrics && (item.reductionPercent != nil || item.resultByteCount != nil)
+    }
 
     var body: some View {
         VStack(spacing: 5) {
             ZStack {
                 thumbnail
+                if showsTopOverlay {
+                    cardEdgeBackdrop(edge: .top, height: 38)
+                        .allowsHitTesting(false)
+                }
+                if showsBottomOverlay {
+                    cardEdgeBackdrop(edge: .bottom, height: 38)
+                        .allowsHitTesting(false)
+                }
                 specialStatus
+                    .allowsHitTesting(false)
             }
             .frame(width: 96, height: 96)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .bottom) {
+                bottomMetricsOverlay
+                    .allowsHitTesting(false)
+            }
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .stroke(isSelected ? Color.accentColor : .primary.opacity(0.10), lineWidth: isSelected ? 2 : 0.7)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                reductionBadge
-                    .padding(5)
+                    .allowsHitTesting(false)
             }
             .overlay {
                 ImageCardDragSource(
@@ -762,16 +848,65 @@ private struct ResultImageCard: View {
                     canReveal: canReveal,
                     canCopy: canCopy,
                     canRemove: item.canRemoveRecord,
+                    canResize: canResize,
+                    originalPixelSize: item.originalPixelSize,
+                    appliedResize: item.appliedResize,
+                    resizePresets: resizePresets,
                     previewImage: item.thumbnail,
                     onSelect: onSelect,
                     onInspect: onInspect,
                     onReveal: onReveal,
                     onCopy: onCopy,
+                    onResize: onResize,
+                    onOpenCustomResize: { openCustomResizePopover() },
+                    onHoverChanged: { isHovered = $0 },
                     onPrepareDrag: onPrepareDrag,
                     onDragActivity: onDragActivity,
                     onRemove: onRemove
                 )
             }
+            .overlay(alignment: .top) {
+                topDimensionOverlay
+                    .frame(maxWidth: .infinity, minHeight: 24, alignment: .top)
+                    .popover(isPresented: $isResizePopoverPresented, arrowEdge: .bottom) {
+                        if let originalSize = item.originalPixelSize {
+                            ResizePopoverView(
+                                presets: resizePresets,
+                                originalSize: originalSize,
+                                appliedResize: item.appliedResize,
+                                isRecompressing: item.isRecompressing,
+                                onSelect: { option in
+                                    isResizePopoverPresented = false
+                                    onResize(option)
+                                },
+                                onRequestCustom: {
+                                    transitionToCustomResizePopover()
+                                }
+                            )
+                        }
+                    }
+                    .background {
+                        Color.clear
+                            .popover(isPresented: $isCustomResizePopoverPresented, arrowEdge: .bottom) {
+                                if let originalSize = item.originalPixelSize {
+                                    CustomResizePopoverView(
+                                        originalSize: originalSize,
+                                        currentSize: item.displayedPixelSize ?? originalSize,
+                                        isRecompressing: item.isRecompressing,
+                                        customResizeKind: $customKind,
+                                        customResizeInput: $customValueText,
+                                        onApply: { option in
+                                            isCustomResizePopoverPresented = false
+                                            onResize(option)
+                                        }
+                                    )
+                                }
+                            }
+                    }
+            }
+            .frame(width: 96, height: 96)
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .animation(.easeOut(duration: 0.14), value: showHoverState)
 
             Text(item.publishedURL?.lastPathComponent ?? item.sourceURL.lastPathComponent)
                 .font(.system(size: 11.5))
@@ -781,47 +916,203 @@ private struct ResultImageCard: View {
                 .help(item.publishedURL?.lastPathComponent ?? item.sourceURL.lastPathComponent)
         }
         .frame(width: 96)
+        .onChange(of: isAnyResizePopoverActive) { _, active in
+            onResizePopoverActivity(active)
+        }
+        .onChange(of: isCustomResizePopoverPresented) { _, presented in
+            if presented {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows
+                    .first(where: { $0 is LitheResultPanel })?
+                    .makeKeyAndOrderFront(nil)
+            }
+        }
+        .onDisappear {
+            isHovered = false
+            isResizeButtonHovered = false
+            isTransitioningToCustomPopover = false
+            if isResizePopoverPresented || isCustomResizePopoverPresented {
+                isResizePopoverPresented = false
+                isCustomResizePopoverPresented = false
+                onResizePopoverActivity(false)
+            }
+        }
+    }
+
+    private func cardEdgeBackdrop(edge: VerticalEdge, height: CGFloat) -> some View {
+        let startPoint: UnitPoint = edge == .top ? .top : .bottom
+        let endPoint: UnitPoint = edge == .top ? .bottom : .top
+        let alignment: Alignment = edge == .top ? .top : .bottom
+        return ZStack(alignment: alignment) {
+            if let image = item.thumbnail {
+                Color.clear
+                    .frame(width: 96, height: 96)
+                    .overlay {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    }
+                    .clipped()
+                    .blur(radius: 7, opaque: true)
+                    .drawingGroup()
+                    .mask(alignment: alignment) {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black, location: 0.0),
+                                .init(color: .black.opacity(0.92), location: 0.48),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            startPoint: startPoint,
+                            endPoint: endPoint
+                        )
+                        .frame(height: height)
+                    }
+            }
+
+            LinearGradient(
+                stops: [
+                    .init(color: .black.opacity(0.42), location: 0.0),
+                    .init(color: .black.opacity(0.22), location: 0.48),
+                    .init(color: .black.opacity(0.06), location: 0.78),
+                    .init(color: .clear, location: 1.0),
+                ],
+                startPoint: startPoint,
+                endPoint: endPoint
+            )
+            .frame(height: height)
+        }
+        .frame(width: 96, height: 96)
     }
 
     @ViewBuilder
-    private var reductionBadge: some View {
-        if let percent = item.reductionPercent,
-           item.status == .ready || item.status == .noBenefit {
-            let displayedPercent = max(0, percent)
-            Text(displayedPercent > 0 ? "−\(displayedPercent)%" : "0%")
-                .font(.system(size: 11.5, weight: .semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-                .fixedSize()
-                .foregroundStyle(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2.5)
-                .background(.ultraThinMaterial, in: Capsule())
-                .background(.black.opacity(0.36), in: Capsule())
-                .environment(\.colorScheme, .dark)
-                .overlay {
-                    Capsule()
-                        .stroke(.white.opacity(0.22), lineWidth: 0.5)
+    private var topDimensionOverlay: some View {
+        if showsTopOverlay, let size = item.displayedPixelSize {
+            HStack(alignment: .center, spacing: 4) {
+                Text(size.compactDisplayText)
+                    .font(.system(size: 10.5, weight: item.isResized ? .semibold : .medium))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.74)
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45), radius: 2, y: 0.5)
+                    .allowsHitTesting(false)
+
+                if (showHoverState || item.isResized), canResize, item.originalPixelSize != nil {
+                    Button {
+                        isResizePopoverPresented = true
+                    } label: {
+                        Image(systemName: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 20, height: 20)
+                            .background {
+                                Circle()
+                                    .fill(
+                                        isAnyResizePopoverActive || item.isResized
+                                            ? Color.accentColor
+                                            : isResizeButtonHovered
+                                                ? Color.white.opacity(0.38)
+                                                : Color.white.opacity(0.24)
+                                    )
+                            }
+                            .overlay {
+                                Circle()
+                                    .stroke(.white.opacity(isResizeButtonHovered ? 0.58 : 0.40), lineWidth: 0.6)
+                            }
+                            .shadow(color: .black.opacity(0.30), radius: 2, y: 1)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { isResizeButtonHovered = $0 }
+                    .help("调整尺寸")
+                    .accessibilityLabel("调整尺寸")
                 }
-                .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
-                .accessibilityLabel("压缩后减少 \(displayedPercent)%")
-                .allowsHitTesting(false)
+            }
+            .padding(.horizontal, 5)
+            .frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20)
+            .padding(.top, 5)
+        }
+    }
+
+    @ViewBuilder
+    private var bottomMetricsOverlay: some View {
+        if showsBottomOverlay {
+            Group {
+                if showHoverState, let resultBytes = item.resultByteCount {
+                    Text(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))
+                        .accessibilityLabel("压缩后大小 \(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))")
+                } else if let percent = item.reductionPercent {
+                    let displayedPercent = max(0, percent)
+                    Text(displayedPercent > 0 ? "−\(displayedPercent)%" : "0%")
+                        .accessibilityLabel("压缩后减少 \(displayedPercent)%")
+                }
+            }
+            .font(.system(size: 11.5, weight: .semibold))
+            .monospacedDigit()
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .foregroundStyle(.white)
+            .shadow(color: .black.opacity(0.42), radius: 1.5, y: 0.5)
+            .padding(.horizontal, 6)
+            .padding(.bottom, 4.5)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func synchronizeCustomResizeDefaults() {
+        guard let originalSize = item.originalPixelSize else { return }
+        if let applied = item.appliedResize {
+            switch applied {
+            case let .percentage(percent):
+                customKind = .percentage
+                customValueText = "\(percent)"
+            case let .maxWidth(width):
+                customKind = .maxWidth
+                customValueText = "\(width)"
+            case let .maxHeight(height):
+                customKind = .maxHeight
+                customValueText = "\(height)"
+            case let .maxLongEdge(edge):
+                customKind = originalSize.width >= originalSize.height ? .maxWidth : .maxHeight
+                customValueText = "\(edge)"
+            }
+        } else {
+            customKind = .percentage
+            customValueText = "50"
+        }
+    }
+
+    private func openCustomResizePopover() {
+        synchronizeCustomResizeDefaults()
+        isResizePopoverPresented = false
+        isCustomResizePopoverPresented = true
+    }
+
+    private func transitionToCustomResizePopover() {
+        synchronizeCustomResizeDefaults()
+        isTransitioningToCustomPopover = true
+        isResizePopoverPresented = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            isCustomResizePopoverPresented = true
+            isTransitioningToCustomPopover = false
         }
     }
 
     @ViewBuilder
     private var thumbnail: some View {
         if let image = item.thumbnail {
-            ZStack {
-                Rectangle()
-                    .fill(.primary.opacity(0.04))
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFill()
-            }
+            Color.primary.opacity(0.04)
+                .frame(width: 96, height: 96)
+                .overlay {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                }
+                .clipped()
         } else {
             Rectangle()
                 .fill(.quaternary)
+                .frame(width: 96, height: 96)
                 .overlay { Image(systemName: "photo") }
         }
     }
@@ -832,7 +1123,9 @@ private struct ResultImageCard: View {
         case .snapshotting, .queued, .processing:
             statusPill(symbol: nil, text: "处理中", progress: true)
         case .noBenefit:
-            if item.generationFailureMessage != nil {
+            if item.isRecompressing {
+                statusPill(symbol: nil, text: "处理中", progress: true)
+            } else if item.generationFailureMessage != nil {
                 statusPill(symbol: "exclamationmark.triangle", text: "生成失败")
             } else {
                 statusPill(symbol: "minus.circle", text: "无需压缩")
@@ -1002,11 +1295,18 @@ private struct ImageCardDragSource: NSViewRepresentable {
     let canReveal: Bool
     let canCopy: Bool
     let canRemove: Bool
+    let canResize: Bool
+    let originalPixelSize: ImagePixelSize?
+    let appliedResize: ResizeOption?
+    let resizePresets: [ResizePresetItem]
     let previewImage: NSImage?
     let onSelect: (NSEvent.ModifierFlags) -> Void
     let onInspect: () -> Void
     let onReveal: () -> Void
     let onCopy: () -> Void
+    let onResize: (ResizeOption?) -> Void
+    let onOpenCustomResize: () -> Void
+    let onHoverChanged: (Bool) -> Void
     let onPrepareDrag: (NSEvent.ModifierFlags) -> [ImageDragItem]
     let onDragActivity: (Bool) -> Void
     let onRemove: () -> Void
@@ -1020,27 +1320,41 @@ private struct ImageCardDragSource: NSViewRepresentable {
         view.canReveal = canReveal
         view.canCopy = canCopy
         view.canRemove = canRemove
+        view.canResize = canResize
+        view.originalPixelSize = originalPixelSize
+        view.appliedResize = appliedResize
+        view.resizePresets = resizePresets
         view.previewImage = previewImage
         view.onSelect = onSelect
         view.onInspect = onInspect
         view.onReveal = onReveal
         view.onCopy = onCopy
+        view.onResize = onResize
+        view.onOpenCustomResize = onOpenCustomResize
+        view.onHoverChanged = onHoverChanged
         view.onPrepareDrag = onPrepareDrag
         view.onDragActivity = onDragActivity
         view.onRemove = onRemove
     }
 }
 
-private final class ImageCardDragSourceView: NSView, NSDraggingSource {
+final class ImageCardDragSourceView: NSView, NSDraggingSource {
     var canInspect = false
     var canReveal = false
     var canCopy = false
     var canRemove = false
+    var canResize = false
+    var originalPixelSize: ImagePixelSize?
+    var appliedResize: ResizeOption?
+    var resizePresets: [ResizePresetItem] = []
     var previewImage: NSImage?
     var onSelect: ((NSEvent.ModifierFlags) -> Void)?
     var onInspect: (() -> Void)?
     var onReveal: (() -> Void)?
     var onCopy: (() -> Void)?
+    var onResize: ((ResizeOption?) -> Void)?
+    var onOpenCustomResize: (() -> Void)?
+    var onHoverChanged: ((Bool) -> Void)?
     var onPrepareDrag: ((NSEvent.ModifierFlags) -> [ImageDragItem])?
     var onDragActivity: ((Bool) -> Void)?
     var onRemove: (() -> Void)?
@@ -1048,9 +1362,40 @@ private final class ImageCardDragSourceView: NSView, NSDraggingSource {
     private var mouseDownModifiers: NSEvent.ModifierFlags = []
     private var didBeginDrag = false
     private var activeOperation: ImageFileDragOperation?
+    private var hoverTrackingArea: NSTrackingArea?
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            onHoverChanged?(false)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
+    }
 
     override func mouseDown(with event: NSEvent) {
         mouseDownPoint = convert(event.locationInWindow, from: nil)
@@ -1123,6 +1468,54 @@ private final class ImageCardDragSourceView: NSView, NSDraggingSource {
             menu.addItem(item)
             addedPrimary = true
         }
+        if canResize, let originalSize = originalPixelSize {
+            let submenu = NSMenu()
+            for preset in resizePresets {
+                let target = preset.option.targetSize(for: originalSize)
+                let title = target.map { "\(preset.label) · \($0.compactDisplayText)" }
+                    ?? "\(preset.label) · 大于原尺寸"
+                let optionItem = NSMenuItem(
+                    title: title,
+                    action: target != nil ? #selector(applyResizePreset(_:)) : nil,
+                    keyEquivalent: ""
+                )
+                optionItem.representedObject = preset.option
+                optionItem.target = self
+                optionItem.isEnabled = target != nil
+                if appliedResize == preset.option {
+                    optionItem.state = .on
+                }
+                submenu.addItem(optionItem)
+            }
+            if appliedResize != nil {
+                submenu.addItem(.separator())
+                let restoreItem = NSMenuItem(
+                    title: "恢复原尺寸 · \(originalSize.compactDisplayText)",
+                    action: #selector(restoreOriginalSize),
+                    keyEquivalent: ""
+                )
+                restoreItem.target = self
+                submenu.addItem(restoreItem)
+            }
+            submenu.addItem(.separator())
+            let customItem = NSMenuItem(
+                title: "自定义…",
+                action: #selector(openCustomResize),
+                keyEquivalent: ""
+            )
+            customItem.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
+            customItem.target = self
+            submenu.addItem(customItem)
+
+            let resizeMenuItem = NSMenuItem(title: "调整尺寸", action: nil, keyEquivalent: "")
+            resizeMenuItem.image = NSImage(
+                systemSymbolName: "arrow.down.right.and.arrow.up.left",
+                accessibilityDescription: nil
+            )
+            resizeMenuItem.submenu = submenu
+            menu.addItem(resizeMenuItem)
+            addedPrimary = true
+        }
         if canRemove {
             if addedPrimary { menu.addItem(.separator()) }
             let item = NSMenuItem(
@@ -1147,6 +1540,19 @@ private final class ImageCardDragSourceView: NSView, NSDraggingSource {
 
     @objc private func copyRecord() {
         onCopy?()
+    }
+
+    @objc private func applyResizePreset(_ sender: NSMenuItem) {
+        guard let option = sender.representedObject as? ResizeOption else { return }
+        onResize?(option)
+    }
+
+    @objc private func restoreOriginalSize() {
+        onResize?(nil)
+    }
+
+    @objc private func openCustomResize() {
+        onOpenCustomResize?()
     }
 
     @objc private func removeRecord() {

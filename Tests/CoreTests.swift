@@ -80,6 +80,9 @@ struct CoreTests {
         try toolRunnerCancellationReapsConcurrentChildren()
         toolRunnerTimesOutAndReaps()
         try zipServiceCreatesArchive()
+        try jpegSubsamplingPolicyAndDetectorFollowPhaseOneStrategy()
+        resizeReminderThreeTriggerMatrixAndPresetPersistenceWork()
+        try imageResizeCompressionPreservesMetadataAndSnapshot()
         print("CoreTests: PASS")
     }
 
@@ -338,12 +341,12 @@ struct CoreTests {
     private static func advancedQualityMappingAndPoliciesAreExact() {
         let expected = [
             QualityEncodingParameters(jpegQualityPercent: 68, referenceSSIM: 0.78),
-            QualityEncodingParameters(jpegQualityPercent: 76, referenceSSIM: 0.80),
-            QualityEncodingParameters(jpegQualityPercent: 80, referenceSSIM: 0.83),
-            QualityEncodingParameters(jpegQualityPercent: 84, referenceSSIM: 0.85),
-            QualityEncodingParameters(jpegQualityPercent: 87, referenceSSIM: 0.88),
-            QualityEncodingParameters(jpegQualityPercent: 90, referenceSSIM: 0.90),
-            QualityEncodingParameters(jpegQualityPercent: 92, referenceSSIM: 0.93),
+            QualityEncodingParameters(jpegQualityPercent: 72, referenceSSIM: 0.80),
+            QualityEncodingParameters(jpegQualityPercent: 76, referenceSSIM: 0.83),
+            QualityEncodingParameters(jpegQualityPercent: 80, referenceSSIM: 0.85),
+            QualityEncodingParameters(jpegQualityPercent: 83, referenceSSIM: 0.88),
+            QualityEncodingParameters(jpegQualityPercent: 86, referenceSSIM: 0.90),
+            QualityEncodingParameters(jpegQualityPercent: 90, referenceSSIM: 0.93),
             QualityEncodingParameters(jpegQualityPercent: 94, referenceSSIM: 0.95),
             QualityEncodingParameters(jpegQualityPercent: 95, referenceSSIM: 0.97),
             QualityEncodingParameters(jpegQualityPercent: 96, referenceSSIM: 0.98),
@@ -884,6 +887,7 @@ struct CoreTests {
             canvas.viewportGroup = group
             canvas.update(
                 url: imageURL,
+                displaySize: nil,
                 background: .transparent,
                 isSelected: false,
                 onSelect: { }
@@ -981,6 +985,7 @@ struct CoreTests {
             selectItem: { model.inspectorItemID = $0 },
             selectCandidate: { _ in },
             recompress: { _ in },
+            resize: { _ in },
             preparePNGPaletteCandidates: { },
             selectPNGCandidate: { _ in }
         )
@@ -2337,6 +2342,436 @@ struct CoreTests {
         expect(
             !FileManager.default.fileExists(atPath: extracted.appendingPathComponent("__MACOSX").path),
             "ZIP omits resource-fork metadata directories"
+        )
+    }
+
+    private static func jpegSubsamplingPolicyAndDetectorFollowPhaseOneStrategy() throws {
+        expect(
+            JPEGSubsamplingPolicy.resolved(
+                inputFormat: .jpeg,
+                sourceSubsampling: .subsample420,
+                level: .ten
+            ) == .subsample420,
+            "4:2:0 JPEG sources keep 4:2:0 even at maximum quality to avoid chroma bloat"
+        )
+        expect(
+            JPEGSubsamplingPolicy.resolved(
+                inputFormat: .jpeg,
+                sourceSubsampling: .subsample444,
+                level: .six
+            ) == .subsample420,
+            "4:4:4 JPEG sources use 4:2:0 at balanced quality"
+        )
+        expect(
+            JPEGSubsamplingPolicy.resolved(
+                inputFormat: .jpeg,
+                sourceSubsampling: .subsample444,
+                level: .eight
+            ) == .subsample444,
+            "4:4:4 JPEG sources preserve 4:4:4 at clearer quality"
+        )
+        expect(
+            JPEGSubsamplingPolicy.resolved(
+                inputFormat: .png,
+                sourceSubsampling: nil,
+                level: .four
+            ) == .subsample420,
+            "opaque PNG to JPEG uses 4:2:0 at smaller preset"
+        )
+        expect(
+            JPEGSubsamplingPolicy.resolved(
+                inputFormat: .png,
+                sourceSubsampling: nil,
+                level: .six
+            ) == .subsample444,
+            "opaque PNG to JPEG preserves 4:4:4 at balanced preset to protect colored text"
+        )
+
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheSubsampling-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = base.appendingPathComponent("Tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: false)
+        let vendoredTools = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/bin", isDirectory: true)
+
+        let cjpegliArgsLog = base.appendingPathComponent("cjpegli-args")
+        let pngquantArgsLog = base.appendingPathComponent("pngquant-args")
+        let oxipngArgsLog = base.appendingPathComponent("oxipng-args")
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            printf '%s\\n' "$@" >> '\(cjpegliArgsLog.path)'
+            printf -- '---\\n' >> '\(cjpegliArgsLog.path)'
+            exec '\(vendoredTools.appendingPathComponent("cjpegli").path)' "$@"
+            """,
+            to: tools.appendingPathComponent("cjpegli")
+        )
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            printf '%s\\n' "$@" >> '\(pngquantArgsLog.path)'
+            exec '\(vendoredTools.appendingPathComponent("pngquant").path)' "$@"
+            """,
+            to: tools.appendingPathComponent("pngquant")
+        )
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            printf '%s\\n' "$@" >> '\(oxipngArgsLog.path)'
+            exec '\(vendoredTools.appendingPathComponent("oxipng").path)' "$@"
+            """,
+            to: tools.appendingPathComponent("oxipng")
+        )
+        try FileManager.default.createSymbolicLink(
+            at: tools.appendingPathComponent("jpegtran"),
+            withDestinationURL: vendoredTools.appendingPathComponent("jpegtran")
+        )
+
+        let pngSource = base.appendingPathComponent("opaque.png")
+        try makeTestPNG(at: pngSource, transparent: false, frameCount: 1)
+        let store = try SessionFileStore(baseDirectory: base)
+        defer { store.cleanup() }
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: tools))
+
+        let pngID = UUID()
+        let pngSnapshot = try store.createSnapshot(sourceURL: pngSource, itemID: pngID)
+        let pngResult = try engine.compress(
+            snapshotURL: pngSnapshot,
+            itemID: pngID,
+            generation: 1,
+            preset: .balanced,
+            fileStore: store
+        )
+        guard let pngDerivedJPEG = pngResult.jpegCandidate?.url else {
+            expect(false, "opaque PNG produces a Jpegli candidate")
+            return
+        }
+        expect(
+            JPEGChromaSubsamplingDetector.detect(at: pngDerivedJPEG) == .subsample444,
+            "balanced opaque PNG to JPEG emits real 4:4:4 output"
+        )
+        let pngquantArgs = try String(contentsOf: pngquantArgsLog, encoding: .utf8)
+        expect(pngquantArgs.contains("--speed\n3\n"), "pngquant runs with speed 3")
+        let oxipngArgs = try String(contentsOf: oxipngArgsLog, encoding: .utf8)
+        expect(oxipngArgs.contains("-a\n"), "oxipng runs with alpha optimization")
+
+        let jpeg420URL = base.appendingPathComponent("input-420.jpg")
+        _ = try ToolRunner().run(
+            executableURL: vendoredTools.appendingPathComponent("cjpegli"),
+            arguments: [pngSource.path, jpeg420URL.path, "--quality=96", "--chroma_subsampling=420"]
+        )
+        expect(
+            JPEGChromaSubsamplingDetector.detect(at: jpeg420URL) == .subsample420,
+            "SOF detector identifies 4:2:0 JPEG files"
+        )
+        let jpegID = UUID()
+        let jpegSnapshot = try store.createSnapshot(sourceURL: jpeg420URL, itemID: jpegID)
+        let jpegResult = try engine.compress(
+            snapshotURL: jpegSnapshot,
+            itemID: jpegID,
+            generation: 1,
+            preset: .balanced,
+            fileStore: store
+        )
+        guard let outputJPEG = jpegResult.jpegCandidate?.url else {
+            expect(false, "4:2:0 JPEG produces a compressed candidate")
+            return
+        }
+        expect(
+            JPEGChromaSubsamplingDetector.detect(at: outputJPEG) == .subsample420,
+            "4:2:0 JPEG remains 4:2:0 after balanced compression"
+        )
+        let cjpegliArgs = try String(contentsOf: cjpegliArgsLog, encoding: .utf8)
+        expect(
+            cjpegliArgs.contains("--quality=86") && cjpegliArgs.contains("--chroma_subsampling=420"),
+            "balanced JPEG runs Jpegli at quality 86 with 4:2:0 subsampling"
+        )
+    }
+
+    @MainActor
+    private static func resizeReminderThreeTriggerMatrixAndPresetPersistenceWork() {
+        let landscape = ImagePixelSize(width: 4_000, height: 2_000)
+        expect(
+            ResizeOption.percentage(50).targetSize(for: landscape)
+                == ImagePixelSize(width: 2_000, height: 1_000)
+                && ResizeOption.percentage(50).shortTitle == "50%",
+            "percentage scales proportionally and formats as N%"
+        )
+        expect(
+            ResizeOption.maxWidth(1_920).targetSize(for: landscape)
+                == ImagePixelSize(width: 1_920, height: 960)
+                && ResizeOption.maxWidth(1_920).shortTitle == "1920w",
+            "maxWidth preserves aspect ratio and formats as Nw"
+        )
+        expect(
+            ResizeOption.maxHeight(1_080).targetSize(for: landscape)
+                == ImagePixelSize(width: 2_160, height: 1_080)
+                && ResizeOption.maxHeight(1_080).shortTitle == "1080h",
+            "maxHeight preserves aspect ratio and formats as Nh"
+        )
+        expect(
+            ResizeOption.maxWidth(4_000).targetSize(for: landscape) == nil
+                && ResizeOption.maxHeight(2_500).targetSize(for: landscape) == nil,
+            "resize options never upscale images"
+        )
+
+        let wideOnly = ResizeReminderPreferences(
+            widthEnabled: true,
+            widthThresholdPixels: 3_000,
+            heightEnabled: false,
+            heightThresholdPixels: 3_000,
+            fileSizeEnabled: false,
+            fileSizeThresholdMB: 2.0
+        )
+        expect(
+            ResizeReminderPolicy.shouldShowDimensionReminder(
+                pixelSize: ImagePixelSize(width: 3_200, height: 1_200),
+                resultBytes: 400_000,
+                isResized: false,
+                preferences: wideOnly
+            ),
+            "width-only trigger flags wide images"
+        )
+        expect(
+            !ResizeReminderPolicy.shouldShowDimensionReminder(
+                pixelSize: ImagePixelSize(width: 1_200, height: 3_800),
+                resultBytes: 5_000_000,
+                isResized: false,
+                preferences: wideOnly
+            ),
+            "width-only trigger ignores tall or large-file images below width threshold"
+        )
+
+        let tallOnly = ResizeReminderPreferences(
+            widthEnabled: false,
+            widthThresholdPixels: 3_000,
+            heightEnabled: true,
+            heightThresholdPixels: 2_500,
+            fileSizeEnabled: false,
+            fileSizeThresholdMB: 2.0
+        )
+        expect(
+            ResizeReminderPolicy.shouldShowDimensionReminder(
+                pixelSize: ImagePixelSize(width: 1_200, height: 2_600),
+                resultBytes: 300_000,
+                isResized: false,
+                preferences: tallOnly
+            ),
+            "height-only trigger flags tall images independently of width"
+        )
+
+        let sizeOnly = ResizeReminderPreferences(
+            widthEnabled: false,
+            widthThresholdPixels: 3_000,
+            heightEnabled: false,
+            heightThresholdPixels: 3_000,
+            fileSizeEnabled: true,
+            fileSizeThresholdMB: 1.5
+        )
+        expect(
+            ResizeReminderPolicy.shouldShowDimensionReminder(
+                pixelSize: ImagePixelSize(width: 1_600, height: 1_200),
+                resultBytes: 1_600_000,
+                isResized: false,
+                preferences: sizeOnly
+            ),
+            "file-size-only trigger flags heavy outputs regardless of pixel dimensions"
+        )
+        expect(
+            !ResizeReminderPolicy.shouldShowDimensionReminder(
+                pixelSize: ImagePixelSize(width: 1_600, height: 1_200),
+                resultBytes: 1_600_000,
+                isResized: true,
+                preferences: sizeOnly
+            ),
+            "already-resized images suppress the subtle warning badge in favor of the resized badge"
+        )
+
+        let noneEnabled = ResizeReminderPreferences(
+            widthEnabled: false,
+            widthThresholdPixels: 3_000,
+            heightEnabled: false,
+            heightThresholdPixels: 3_000,
+            fileSizeEnabled: false,
+            fileSizeThresholdMB: 2.0
+        )
+        expect(
+            !ResizeReminderPolicy.shouldShowDimensionReminder(
+                pixelSize: ImagePixelSize(width: 8_000, height: 8_000),
+                resultBytes: 20_000_000,
+                isResized: false,
+                preferences: noneEnabled
+            ),
+            "disabling all three triggers suppresses all subtle dimension badges"
+        )
+
+        let suiteName = "LitheResizeV2-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        expect(
+            LitheDefaults.loadResizePresets(from: defaults).map(\.label) == ["75%", "50%", "1920w", "1080h"],
+            "default quick resize presets match 75%, 50%, 1920w, 1080h"
+        )
+        let customOne = [ResizePresetItem(kind: .maxWidth, value: 1_280)]
+        LitheDefaults.saveResizePresets(customOne, to: defaults)
+        expect(
+            LitheDefaults.loadResizePresets(from: defaults).map(\.label) == ["1280w"],
+            "a single configured preset persists cleanly (minimum 1 preset excluding custom)"
+        )
+        let reordered = [
+            ResizePresetItem(kind: .maxHeight, value: 1_080),
+            ResizePresetItem(kind: .percentage, value: 50),
+            ResizePresetItem(kind: .maxWidth, value: 1_920),
+        ]
+        LitheDefaults.saveResizePresets(reordered, to: defaults)
+        expect(
+            LitheDefaults.loadResizePresets(from: defaults).map(\.label) == ["1080h", "50%", "1920w"],
+            "custom ordering of quick resize presets is preserved"
+        )
+        LitheDefaults.saveResizePresets([], to: defaults)
+        expect(
+            LitheDefaults.loadResizePresets(from: defaults).count == ResizePresetItem.defaults.count,
+            "empty preset list falls back safely to defaults"
+        )
+        let tooMany = (1...10).map { ResizePresetItem(kind: .percentage, value: $0 * 10) }
+        LitheDefaults.saveResizePresets(tooMany, to: defaults)
+        expect(
+            LitheDefaults.loadResizePresets(from: defaults).count == ResizePresetItem.maximumCount,
+            "preset list caps at maximum count of 6"
+        )
+        expect(
+            ExplicitRecompressionPolicy.accepts(originalBytes: 100, resultBytes: 120, isResized: true)
+                && !ExplicitRecompressionPolicy.accepts(originalBytes: 100, resultBytes: 120, isResized: false),
+            "explicit recompression accepts valid resized outputs while staying conservative for unresized outputs"
+        )
+
+        let model = SessionModel()
+        model.activities.insert(.resizePopover)
+        expect(
+            model.shouldPauseAutoClose && !model.isBusy,
+            "open custom resize popover pauses auto-close without blocking session actions"
+        )
+    }
+
+    private static func imageResizeCompressionPreservesMetadataAndSnapshot() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheResizeEngine-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let store = try SessionFileStore(baseDirectory: base)
+        defer { store.cleanup() }
+        let vendoredTools = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/bin", isDirectory: true)
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredTools))
+
+        guard let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) else {
+            expect(false, "Display P3 color space is available")
+            return
+        }
+        let pngURL = base.appendingPathComponent("p3-transparent.png")
+        try makeTestPNG(
+            at: pngURL,
+            transparent: true,
+            frameCount: 1,
+            colorSpace: displayP3,
+            dpi: 144
+        )
+        let pngHeader = ImageHeaderInspector.inspect(pngURL)
+        expect(
+            pngHeader?.pixelSize == ImagePixelSize(width: 512, height: 384),
+            "header inspector reads PNG dimensions without decoding"
+        )
+        let pngID = UUID()
+        let pngSnapshot = try store.createSnapshot(sourceURL: pngURL, itemID: pngID)
+        let snapshotBytesBefore = try Data(contentsOf: pngSnapshot)
+        let pngResult = try engine.compress(
+            snapshotURL: pngSnapshot,
+            itemID: pngID,
+            generation: 1,
+            preset: .balanced,
+            resize: .percentage(50),
+            fileStore: store
+        )
+        expect(
+            pngResult.originalPixelSize == ImagePixelSize(width: 512, height: 384)
+                && pngResult.appliedResize == .percentage(50)
+                && pngResult.selectedFormat == .png,
+            "resized transparent PNG records original size, applied resize, and selects PNG"
+        )
+        guard let resizedPNGURL = pngResult.selectedCandidate?.url else {
+            expect(false, "resized transparent PNG produces output")
+            return
+        }
+        let decodedResizedPNG = try ImageDecoder.decode(resizedPNGURL)
+        expect(
+            decodedResizedPNG.pixelSize == ImagePixelSize(width: 256, height: 192)
+                && decodedResizedPNG.hasTransparency
+                && decodedResizedPNG.hasEmbeddedICCProfile
+                && abs((decodedResizedPNG.dpiWidth ?? 0) - 144) < 0.5,
+            "resized transparent PNG preserves dimensions, transparency, Display P3 ICC, and DPI"
+        )
+        let snapshotBytesAfter = try Data(contentsOf: pngSnapshot)
+        expect(
+            snapshotBytesAfter == snapshotBytesBefore,
+            "resizing never mutates the immutable source snapshot"
+        )
+
+        let preparedPalettes = try engine.preparePNGPaletteCandidates(
+            snapshotURL: pngSnapshot,
+            itemID: pngID,
+            generation: 2,
+            existingCandidates: pngResult.pngCandidates,
+            resize: .percentage(50),
+            fileStore: store
+        )
+        expect(
+            preparedPalettes.allSatisfy { $0.pixelSize == ImagePixelSize(width: 256, height: 192) },
+            "dynamic PNG palette probes keep the active resized dimensions"
+        )
+
+        let orientedJPEG = base.appendingPathComponent("oriented.jpg")
+        try makeTestJPEG(at: orientedJPEG, dpi: 144, orientation: 6, quality: 0.95)
+        let jpegHeader = ImageHeaderInspector.inspect(orientedJPEG)
+        expect(
+            jpegHeader?.pixelSize == ImagePixelSize(width: 384, height: 512),
+            "header inspector accounts for EXIF orientation when reading dimensions"
+        )
+        let jpegID = UUID()
+        let jpegSnapshot = try store.createSnapshot(sourceURL: orientedJPEG, itemID: jpegID)
+        let jpegResult = try engine.compress(
+            snapshotURL: jpegSnapshot,
+            itemID: jpegID,
+            generation: 1,
+            preset: .balanced,
+            resize: .maxWidth(192),
+            fileStore: store
+        )
+        guard let resizedJPEGURL = jpegResult.selectedCandidate?.url else {
+            expect(false, "resized EXIF-oriented JPEG produces output")
+            return
+        }
+        let decodedResizedJPEG = try ImageDecoder.decode(resizedJPEGURL)
+        expect(
+            decodedResizedJPEG.pixelSize == ImagePixelSize(width: 192, height: 256)
+                && decodedResizedJPEG.sourceOrientation == 1
+                && abs((decodedResizedJPEG.dpiWidth ?? 0) - 144) < 0.5,
+            "resized EXIF-oriented JPEG normalizes orientation and outputs exact target dimensions"
+        )
+
+        let recompressedJPEG = try engine.recompress(
+            snapshotURL: jpegSnapshot,
+            itemID: jpegID,
+            generation: 2,
+            format: .jpeg,
+            quality: .preset(.smaller),
+            resize: .maxWidth(192),
+            fileStore: store
+        )
+        expect(
+            recompressedJPEG.pixelSize == ImagePixelSize(width: 192, height: 256),
+            "recompressing a resized JPEG preserves its resized dimensions"
         )
     }
 

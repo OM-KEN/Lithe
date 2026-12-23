@@ -1,7 +1,89 @@
 import AppKit
+import Observation
 import SwiftUI
+import UniformTypeIdentifiers
+
+enum LitheSettingsTab: String, CaseIterable, Identifiable {
+    case general
+    case resize
+    case about
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: "通用"
+        case .resize: "调整尺寸"
+        case .about: "关于"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .general: "gearshape"
+        case .resize: "arrow.down.right.and.arrow.up.left"
+        case .about: "info.circle"
+        }
+    }
+
+    var toolbarItemIdentifier: NSToolbarItem.Identifier {
+        NSToolbarItem.Identifier("com.lithe.settings.\(rawValue)")
+    }
+}
+
+@Observable
+@MainActor
+final class LitheSettingsNavigation {
+    var selectedTab: LitheSettingsTab = .general
+}
 
 struct LitheSettingsView: View {
+    var body: some View {
+        TabView {
+            LitheGeneralSettingsTab()
+                .tabItem {
+                    Label(LitheSettingsTab.general.title, systemImage: LitheSettingsTab.general.symbolName)
+                }
+                .tag(LitheSettingsTab.general)
+
+            LitheResizeSettingsTab()
+                .tabItem {
+                    Label(LitheSettingsTab.resize.title, systemImage: LitheSettingsTab.resize.symbolName)
+                }
+                .tag(LitheSettingsTab.resize)
+
+            LitheAboutSettingsTab()
+                .tabItem {
+                    Label(LitheSettingsTab.about.title, systemImage: LitheSettingsTab.about.symbolName)
+                }
+                .tag(LitheSettingsTab.about)
+        }
+        .frame(width: 460)
+    }
+}
+
+struct LitheSettingsWindowContentView: View {
+    let navigation: LitheSettingsNavigation
+    let onLayoutChange: () -> Void
+
+    var body: some View {
+        Group {
+            switch navigation.selectedTab {
+            case .general:
+                LitheGeneralSettingsTab(onLayoutChange: onLayoutChange)
+            case .resize:
+                LitheResizeSettingsTab(onLayoutChange: onLayoutChange)
+            case .about:
+                LitheAboutSettingsTab()
+            }
+        }
+        .frame(width: 460)
+    }
+}
+
+struct LitheGeneralSettingsTab: View {
+    var onLayoutChange: () -> Void = {}
+
     @AppStorage(LitheDefaults.autoCopyResults) private var autoCopyResults = true
     @AppStorage(LitheDefaults.autoTrashOriginals) private var autoTrashOriginals = false
     @AppStorage(LitheDefaults.autoTrashConfirmationSeen) private var confirmationSeen = false
@@ -82,8 +164,418 @@ struct LitheSettingsView: View {
                     }
                 }
             }
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: fixedOutputDirectory) { _, _ in
+            onLayoutChange()
+        }
+        .alert("自动移到废纸篓", isPresented: $showingTrashConfirmation) {
+            Button("取消", role: .cancel) { autoTrashOriginals = false }
+            Button("开启") {
+                confirmationSeen = true
+                autoTrashOriginals = true
+            }
+        } message: {
+            Text("压缩成功后，原图会移到系统废纸篓。你可以在结果窗口当前会话内撤销。")
+        }
+    }
 
-            Section("关于") {
+    private var outputDirectoryDisplayName: String {
+        let name = URL(fileURLWithPath: fixedOutputDirectory).lastPathComponent
+        return name.isEmpty ? fixedOutputDirectory : name
+    }
+
+    private var abbreviatedOutputDirectory: String {
+        (fixedOutputDirectory as NSString).abbreviatingWithTildeInPath
+    }
+
+    private func chooseOutputDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            fixedOutputDirectory = url.path
+        }
+    }
+}
+
+struct LitheResizeSettingsTab: View {
+    var onLayoutChange: () -> Void = {}
+
+    @AppStorage(LitheDefaults.resizeReminderWidthEnabled) private var reminderWidthEnabled = true
+    @AppStorage(LitheDefaults.resizeReminderWidthPixels)
+    private var reminderWidthPixels = ResizeReminderPreferences.defaultWidthThresholdPixels
+    @AppStorage(LitheDefaults.resizeReminderHeightEnabled) private var reminderHeightEnabled = true
+    @AppStorage(LitheDefaults.resizeReminderHeightPixels)
+    private var reminderHeightPixels = ResizeReminderPreferences.defaultHeightThresholdPixels
+    @AppStorage(LitheDefaults.resizeReminderFileSizeEnabled) private var reminderFileSizeEnabled = true
+    @AppStorage(LitheDefaults.resizeReminderFileSizeMB)
+    private var reminderFileSizeMB = ResizeReminderPreferences.defaultFileSizeThresholdMB
+    @AppStorage(LitheDefaults.resizeQuickPresetsData) private var resizePresetsData = Data()
+
+    @State private var widthThresholdText = ""
+    @State private var heightThresholdText = ""
+    @State private var fileSizeThresholdText = ""
+    @State private var presets: [ResizePresetItem] = ResizePresetItem.defaults
+    @State private var presetValueTexts: [UUID: String] = [:]
+    @State private var draggedPresetID: UUID?
+
+    var body: some View {
+        Form {
+            Section("尺寸提醒") {
+                HStack(spacing: 10) {
+                    Toggle("宽度 (w) ≥", isOn: $reminderWidthEnabled)
+                        .toggleStyle(.checkbox)
+                    Spacer()
+                    TextField("", text: $widthThresholdText, prompt: Text("3000"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .frame(width: 72)
+                        .disabled(!reminderWidthEnabled)
+                        .onChange(of: widthThresholdText) { _, newValue in
+                            if let parsed = Int(newValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+                               parsed >= ResizeReminderPreferences.minimumDimensionThresholdPixels,
+                               parsed <= ResizeReminderPreferences.maximumDimensionThresholdPixels {
+                                reminderWidthPixels = parsed
+                            }
+                        }
+                        .onSubmit { commitWidthThreshold() }
+                    Text("px")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, alignment: .leading)
+                        .opacity(reminderWidthEnabled ? 1 : 0.45)
+                }
+
+                HStack(spacing: 10) {
+                    Toggle("高度 (h) ≥", isOn: $reminderHeightEnabled)
+                        .toggleStyle(.checkbox)
+                    Spacer()
+                    TextField("", text: $heightThresholdText, prompt: Text("3000"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .frame(width: 72)
+                        .disabled(!reminderHeightEnabled)
+                        .onChange(of: heightThresholdText) { _, newValue in
+                            if let parsed = Int(newValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+                               parsed >= ResizeReminderPreferences.minimumDimensionThresholdPixels,
+                               parsed <= ResizeReminderPreferences.maximumDimensionThresholdPixels {
+                                reminderHeightPixels = parsed
+                            }
+                        }
+                        .onSubmit { commitHeightThreshold() }
+                    Text("px")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, alignment: .leading)
+                        .opacity(reminderHeightEnabled ? 1 : 0.45)
+                }
+
+                HStack(spacing: 10) {
+                    Toggle("文件体积 ≥", isOn: $reminderFileSizeEnabled)
+                        .toggleStyle(.checkbox)
+                    Spacer()
+                    TextField("", text: $fileSizeThresholdText, prompt: Text("2"))
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .frame(width: 72)
+                        .disabled(!reminderFileSizeEnabled)
+                        .onChange(of: fileSizeThresholdText) { _, newValue in
+                            if let parsed = Double(newValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+                               parsed >= ResizeReminderPreferences.minimumFileSizeThresholdMB,
+                               parsed <= ResizeReminderPreferences.maximumFileSizeThresholdMB {
+                                reminderFileSizeMB = ResizeReminderPreferences.clampedFileSizeMB(parsed)
+                            }
+                        }
+                        .onSubmit { commitFileSizeThreshold() }
+                    Text("MB")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, alignment: .leading)
+                        .opacity(reminderFileSizeEnabled ? 1 : 0.45)
+                }
+            }
+
+            Section("快捷选项") {
+                ForEach(Array(presets.enumerated()), id: \.element.id) { index, preset in
+                    HStack(spacing: 8) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 16, height: 22)
+                            .contentShape(Rectangle())
+                            .help("拖动调整顺序")
+                            .onDrag {
+                                draggedPresetID = preset.id
+                                return NSItemProvider(object: preset.id.uuidString as NSString)
+                            }
+
+                        Picker("", selection: Binding(
+                            get: { preset.kind },
+                            set: { updatePresetKind(id: preset.id, kind: $0) }
+                        )) {
+                            ForEach(ResizePresetKind.allCases, id: \.self) { kind in
+                                Text(kind.displayName).tag(kind)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                        .frame(width: 108, alignment: .leading)
+
+                        TextField(
+                            "",
+                            text: Binding(
+                                get: { presetValueTexts[preset.id] ?? "\(preset.value)" },
+                                set: { updatePresetValueText(id: preset.id, text: $0) }
+                            ),
+                            prompt: Text("\(preset.kind.defaultValue)")
+                        )
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .frame(width: 72)
+                        .onSubmit { commitPresetValue(id: preset.id) }
+
+                        Text(preset.kind.unitSymbol)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, alignment: .leading)
+
+                        Spacer()
+
+                        HStack(spacing: 4) {
+                            Button {
+                                movePreset(from: index, by: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .frame(width: 14, height: 16)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(index == 0)
+                            .help("上移")
+                            .accessibilityLabel("上移")
+
+                            Button {
+                                movePreset(from: index, by: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .frame(width: 14, height: 16)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(index >= presets.count - 1)
+                            .help("下移")
+                            .accessibilityLabel("下移")
+
+                            Button {
+                                removePreset(id: preset.id)
+                            } label: {
+                                Image(systemName: "minus")
+                                    .frame(width: 14, height: 16)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(presets.count <= ResizePresetItem.minimumCount)
+                            .help("删除选项")
+                            .accessibilityLabel("删除选项")
+                        }
+                    }
+                    .opacity(draggedPresetID == preset.id ? 0.55 : 1)
+                    .onDrop(
+                        of: [.plainText],
+                        delegate: ResizePresetDropDelegate(
+                            targetID: preset.id,
+                            presets: $presets,
+                            draggedID: $draggedPresetID,
+                            onReordered: { persistPresets() }
+                        )
+                    )
+                }
+
+                HStack {
+                    Button {
+                        addPreset()
+                    } label: {
+                        Label("添加选项", systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                    .disabled(presets.count >= ResizePresetItem.maximumCount)
+
+                    Spacer()
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear { loadEditableFields() }
+        .onDisappear { commitAllEditableFields() }
+        .onChange(of: presets.count) { _, _ in
+            onLayoutChange()
+        }
+    }
+
+    private func loadEditableFields() {
+        widthThresholdText = "\(ResizeReminderPreferences.clampedDimension(reminderWidthPixels))"
+        heightThresholdText = "\(ResizeReminderPreferences.clampedDimension(reminderHeightPixels))"
+        fileSizeThresholdText = Self.formatFileSizeMB(
+            ResizeReminderPreferences.clampedFileSizeMB(reminderFileSizeMB)
+        )
+        let loaded = LitheDefaults.decodeResizePresets(from: resizePresetsData)
+        presets = loaded
+        presetValueTexts = Dictionary(uniqueKeysWithValues: loaded.map { ($0.id, "\($0.value)") })
+    }
+
+    private func commitAllEditableFields() {
+        commitWidthThreshold()
+        commitHeightThreshold()
+        commitFileSizeThreshold()
+        for preset in presets {
+            commitPresetValue(id: preset.id)
+        }
+    }
+
+    private func commitWidthThreshold() {
+        let parsed = Int(widthThresholdText.trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? reminderWidthPixels
+        let clamped = ResizeReminderPreferences.clampedDimension(parsed)
+        reminderWidthPixels = clamped
+        widthThresholdText = "\(clamped)"
+    }
+
+    private func commitHeightThreshold() {
+        let parsed = Int(heightThresholdText.trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? reminderHeightPixels
+        let clamped = ResizeReminderPreferences.clampedDimension(parsed)
+        reminderHeightPixels = clamped
+        heightThresholdText = "\(clamped)"
+    }
+
+    private func commitFileSizeThreshold() {
+        let parsed = Double(fileSizeThresholdText.trimmingCharacters(in: .whitespacesAndNewlines))
+            ?? reminderFileSizeMB
+        let clamped = ResizeReminderPreferences.clampedFileSizeMB(parsed)
+        reminderFileSizeMB = clamped
+        fileSizeThresholdText = Self.formatFileSizeMB(clamped)
+    }
+
+    private func updatePresetKind(id: UUID, kind: ResizePresetKind) {
+        guard let index = presets.firstIndex(where: { $0.id == id }) else { return }
+        presets[index].kind = kind
+        presets[index].value = kind.defaultValue
+        presetValueTexts[id] = "\(kind.defaultValue)"
+        persistPresets()
+    }
+
+    private func updatePresetValueText(id: UUID, text: String) {
+        presetValueTexts[id] = text
+        guard let index = presets.firstIndex(where: { $0.id == id }),
+              let parsed = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        let clamped = presets[index].kind.clampedValue(parsed)
+        if clamped == parsed {
+            presets[index].value = clamped
+            persistPresets()
+        }
+    }
+
+    private func commitPresetValue(id: UUID) {
+        guard let index = presets.firstIndex(where: { $0.id == id }) else { return }
+        let raw = presetValueTexts[id] ?? "\(presets[index].value)"
+        let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? presets[index].value
+        let clamped = presets[index].kind.clampedValue(parsed)
+        presets[index].value = clamped
+        presetValueTexts[id] = "\(clamped)"
+        persistPresets()
+    }
+
+    private func addPreset() {
+        guard presets.count < ResizePresetItem.maximumCount else { return }
+        let suggestions: [(ResizePresetKind, Int)] = [
+            (.maxWidth, 1_280),
+            (.percentage, 25),
+            (.maxHeight, 720),
+            (.maxWidth, 2_560),
+            (.percentage, 60),
+            (.maxWidth, 800),
+        ]
+        let existingOptions = Set(presets.map(\.option))
+        let chosen = suggestions.first { kind, value in
+            !existingOptions.contains(ResizePresetItem(kind: kind, value: value).option)
+        } ?? (.maxWidth, 1_280)
+        let newItem = ResizePresetItem(kind: chosen.0, value: chosen.1)
+        presets.append(newItem)
+        presetValueTexts[newItem.id] = "\(newItem.value)"
+        persistPresets()
+    }
+
+    private func movePreset(from index: Int, by offset: Int) {
+        let destination = index + offset
+        guard presets.indices.contains(index),
+              presets.indices.contains(destination) else { return }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            let item = presets.remove(at: index)
+            presets.insert(item, at: destination)
+        }
+        persistPresets()
+    }
+
+    private func removePreset(id: UUID) {
+        guard presets.count > ResizePresetItem.minimumCount else { return }
+        presets.removeAll { $0.id == id }
+        presetValueTexts.removeValue(forKey: id)
+        persistPresets()
+    }
+
+    private func persistPresets() {
+        resizePresetsData = LitheDefaults.encodeResizePresets(presets)
+    }
+
+    private static func formatFileSizeMB(_ value: Double) -> String {
+        value.rounded() == value ? String(format: "%.0f", value) : String(format: "%.1f", value)
+    }
+}
+
+private struct ResizePresetDropDelegate: DropDelegate {
+    let targetID: UUID
+    @Binding var presets: [ResizePresetItem]
+    @Binding var draggedID: UUID?
+    let onReordered: () -> Void
+
+    func dropEntered(info: DropInfo) {
+        guard let draggedID,
+              draggedID != targetID,
+              let fromIndex = presets.firstIndex(where: { $0.id == draggedID }),
+              let toIndex = presets.firstIndex(where: { $0.id == targetID }) else { return }
+        withAnimation(.easeInOut(duration: 0.16)) {
+            presets.move(
+                fromOffsets: IndexSet(integer: fromIndex),
+                toOffset: toIndex > fromIndex ? toIndex + 1 : toIndex
+            )
+        }
+        onReordered()
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        draggedID = nil
+        return true
+    }
+}
+
+struct LitheAboutSettingsTab: View {
+    var body: some View {
+        Form {
+            Section {
                 LabeledContent("版本") {
                     Text(appVersion)
                         .foregroundStyle(.secondary)
@@ -105,43 +597,154 @@ struct LitheSettingsView: View {
         .formStyle(.grouped)
         .scrollDisabled(true)
         .fixedSize(horizontal: false, vertical: true)
-        .frame(width: 460)
-        .alert("自动移到废纸篓", isPresented: $showingTrashConfirmation) {
-            Button("取消", role: .cancel) { autoTrashOriginals = false }
-            Button("开启") {
-                confirmationSeen = true
-                autoTrashOriginals = true
-            }
-        } message: {
-            Text("压缩成功后，原图会移到系统废纸篓。你可以在结果窗口当前会话内撤销。")
-        }
     }
 
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
     }
 
-    private var outputDirectoryDisplayName: String {
-        let name = URL(fileURLWithPath: fixedOutputDirectory).lastPathComponent
-        return name.isEmpty ? fixedOutputDirectory : name
-    }
-
-    private var abbreviatedOutputDirectory: String {
-        (fixedOutputDirectory as NSString).abbreviatingWithTildeInPath
-    }
-
-    private func chooseOutputDirectory() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            fixedOutputDirectory = url.path
-        }
-    }
-
     private func openResource(name: String, fileExtension: String?) {
         guard let url = Bundle.main.url(forResource: name, withExtension: fileExtension) else { return }
         NSWorkspace.shared.open(url)
+    }
+}
+
+@MainActor
+final class LitheSettingsWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+    private let onClose: () -> Void
+    private let navigation = LitheSettingsNavigation()
+    private var hostingView: NSHostingView<LitheSettingsWindowContentView>!
+
+    init(onClose: @escaping () -> Void) {
+        self.onClose = onClose
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 460, height: 260)),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        super.init(window: window)
+
+        let hostingView = NSHostingView(
+            rootView: LitheSettingsWindowContentView(
+                navigation: navigation,
+                onLayoutChange: { [weak self] in
+                    self?.scheduleResizeToFit(animated: true)
+                }
+            )
+        )
+        hostingView.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        self.hostingView = hostingView
+
+        let container = NSView()
+        container.addSubview(hostingView)
+        window.contentView = container
+        if let layoutGuide = window.contentLayoutGuide as? NSLayoutGuide {
+            NSLayoutConstraint.activate([
+                hostingView.leadingAnchor.constraint(equalTo: layoutGuide.leadingAnchor),
+                hostingView.trailingAnchor.constraint(equalTo: layoutGuide.trailingAnchor),
+                hostingView.topAnchor.constraint(equalTo: layoutGuide.topAnchor),
+                hostingView.bottomAnchor.constraint(equalTo: layoutGuide.bottomAnchor),
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                hostingView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                hostingView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                hostingView.topAnchor.constraint(equalTo: container.topAnchor),
+                hostingView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            ])
+        }
+
+        let toolbar = NSToolbar(identifier: "com.lithe.settings.toolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconAndLabel
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        toolbar.selectedItemIdentifier = navigation.selectedTab.toolbarItemIdentifier
+
+        window.toolbarStyle = .preference
+        window.toolbar = toolbar
+        window.title = navigation.selectedTab.title
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
+        resizeWindowToFit(animated: false)
+        window.center()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func selectTab(_ tab: LitheSettingsTab, animated: Bool = true) {
+        guard navigation.selectedTab != tab else { return }
+        navigation.selectedTab = tab
+        window?.title = tab.title
+        window?.toolbar?.selectedItemIdentifier = tab.toolbarItemIdentifier
+        if animated {
+            scheduleResizeToFit(animated: true)
+        } else {
+            resizeWindowToFit(animated: false)
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) { onClose() }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        LitheSettingsTab.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        LitheSettingsTab.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    func toolbarSelectableItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        LitheSettingsTab.allCases.map(\.toolbarItemIdentifier)
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar,
+        itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        guard let tab = LitheSettingsTab.allCases.first(where: { $0.toolbarItemIdentifier == itemIdentifier }) else {
+            return nil
+        }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.label = tab.title
+        item.image = NSImage(systemSymbolName: tab.symbolName, accessibilityDescription: tab.title)
+        item.target = self
+        item.action = #selector(selectToolbarTab(_:))
+        return item
+    }
+
+    @objc private func selectToolbarTab(_ sender: NSToolbarItem) {
+        guard let tab = LitheSettingsTab.allCases.first(where: {
+            $0.toolbarItemIdentifier == sender.itemIdentifier
+        }) else { return }
+        selectTab(tab, animated: true)
+    }
+
+    private func scheduleResizeToFit(animated: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            self?.resizeWindowToFit(animated: animated)
+        }
+    }
+
+    func resizeWindowToFit(animated: Bool) {
+        guard let window, let hostingView else { return }
+        hostingView.invalidateIntrinsicContentSize()
+        hostingView.layoutSubtreeIfNeeded()
+        let fitting = hostingView.fittingSize
+        let contentSize = NSSize(
+            width: max(460, ceil(fitting.width)),
+            height: max(120, ceil(fitting.height))
+        )
+        let chromeHeight = window.frame.height - window.contentLayoutRect.height
+        let targetHeight = contentSize.height + chromeHeight
+        let targetWidth = max(460, contentSize.width)
+        var newFrame = window.frame
+        newFrame.origin.y += newFrame.size.height - targetHeight
+        newFrame.size = NSSize(width: targetWidth, height: targetHeight)
+        window.setFrame(newFrame, display: true, animate: animated)
     }
 }

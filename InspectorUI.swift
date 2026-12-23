@@ -38,6 +38,7 @@ struct InspectorActions {
     let selectItem: (UUID) -> Void
     let selectCandidate: (LitheImageFormat) -> Void
     let recompress: (CompressionQuality) -> Void
+    let resize: (ResizeOption?) -> Void
     let preparePNGPaletteCandidates: () -> Void
     let selectPNGCandidate: (UUID) -> Void
 }
@@ -153,6 +154,12 @@ struct InspectorView: View {
     @State private var isAdvancedExpanded = false
     @State private var isEditingAdvanced = false
     @State private var advancedDebounceTask: Task<Void, Never>?
+    @State private var isResizeExpanded = false
+    @State private var isCustomResizeExpanded = false
+    @State private var customResizeKind: ResizePresetKind = .percentage
+    @State private var customResizeInput = "50"
+    @AppStorage(LitheDefaults.resizeQuickPresetsData)
+    private var resizePresetsData = Data()
     @State private var pngCandidatePosition = 0.0
     @State private var isEditingPNGCandidate = false
     @State private var pngCandidateDebounceTask: Task<Void, Never>?
@@ -217,12 +224,18 @@ struct InspectorView: View {
         .onChange(of: item.id) { _, newID in
             model.markInspectorItemVisited(newID)
             isAdvancedExpanded = false
+            isResizeExpanded = false
+            isCustomResizeExpanded = false
             synchronizeQuality(from: item)
             synchronizePNGCandidate(from: item)
             pendingFormat = nil
             viewportGroup.resetToActualSize()
         }
         .onChange(of: item.selectedCandidate?.id) { _, _ in
+            synchronizeQuality(from: item)
+            synchronizePNGCandidate(from: item)
+        }
+        .onChange(of: item.appliedResize) { _, _ in
             synchronizeQuality(from: item)
             synchronizePNGCandidate(from: item)
         }
@@ -284,6 +297,15 @@ struct InspectorView: View {
                         )
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    if let appliedResize = entry.appliedResize {
+                        Spacer(minLength: 4)
+                        Text(appliedResize.shortTitle)
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
                 }
                 .tag(entry.id)
                 .id(entry.id)
@@ -415,6 +437,9 @@ struct InspectorView: View {
     ) -> String {
         let name = item.sourceURL.lastPathComponent
         var tags = [status.label]
+        if let appliedResize = item.appliedResize, let outputSize = item.outputPixelSize {
+            tags.append("已缩放 \(outputSize.compactDisplayText) (\(appliedResize.shortTitle))")
+        }
         if isVisited { tags.append("已查看") }
         return "\(name)（\(tags.joined(separator: " · "))）"
     }
@@ -538,13 +563,22 @@ struct InspectorView: View {
         let hasSnapshot = item.snapshotURL != nil
         let png = displayedPNGCandidate(item)
         let jpeg = item.jpegCandidate
+        let syncedDisplaySize = item.originalPixelSize.map {
+            NSSize(width: $0.width, height: $0.height)
+        }
+        let sourceDetail: String = if item.isResized, let originalSize = item.originalPixelSize {
+            "\(originalSize.compactDisplayText) · \(byteString(item.originalByteCount))"
+        } else {
+            byteString(item.originalByteCount)
+        }
         return HStack(spacing: 0) {
             if let snapshot = item.snapshotURL {
                 comparisonColumn(
                     role: .source,
                     title: "原图",
-                    detail: byteString(item.originalByteCount),
+                    detail: sourceDetail,
                     url: snapshot,
+                    displaySize: syncedDisplaySize,
                     format: nil,
                     isSelected: false,
                     isLoading: false,
@@ -559,8 +593,9 @@ struct InspectorView: View {
                 comparisonColumn(
                     role: .png,
                     title: "PNG",
-                    detail: candidateDetail(png, original: item.originalByteCount),
+                    detail: candidateDetail(png, original: item.originalByteCount, isResized: item.isResized),
                     url: png.url,
+                    displaySize: syncedDisplaySize,
                     format: .png,
                     isSelected: item.selectedFormat == .png,
                     isLoading: item.isRecompressing && loadingFormat == .png,
@@ -575,8 +610,9 @@ struct InspectorView: View {
                 comparisonColumn(
                     role: .jpeg,
                     title: "JPEG",
-                    detail: candidateDetail(jpeg, original: item.originalByteCount),
+                    detail: candidateDetail(jpeg, original: item.originalByteCount, isResized: item.isResized),
                     url: jpeg.url,
+                    displaySize: syncedDisplaySize,
                     format: .jpeg,
                     isSelected: item.selectedFormat == .jpeg,
                     isLoading: item.isRecompressing && loadingFormat == .jpeg,
@@ -605,6 +641,7 @@ struct InspectorView: View {
         title: String,
         detail: String,
         url: URL,
+        displaySize: NSSize?,
         format: LitheImageFormat?,
         isSelected: Bool,
         isLoading: Bool,
@@ -665,6 +702,7 @@ struct InspectorView: View {
 
             SynchronizedImageCanvas(
                 url: url,
+                displaySize: displaySize,
                 background: background,
                 isSelected: isSelected,
                 group: viewportGroup,
@@ -711,6 +749,10 @@ struct InspectorView: View {
                 pngControls(item)
             } else {
                 jpegControls(item)
+            }
+
+            if item.originalPixelSize != nil {
+                resizeControlButton(item)
             }
 
             if !item.isRecompressing, let message = item.generationFailureMessage {
@@ -844,6 +886,96 @@ struct InspectorView: View {
                 .help(message)
             Button("重试", action: actions.preparePNGPaletteCandidates)
                 .inspectorActionButtonStyle(prominent: false)
+        }
+    }
+
+    private var resizePresets: [ResizePresetItem] {
+        LitheDefaults.decodeResizePresets(from: resizePresetsData)
+    }
+
+    private func resizeControlButton(_ item: SessionItem) -> some View {
+        InspectorSegmentedActionButton(
+            title: item.appliedResize?.shortTitle ?? "调整尺寸",
+            symbolName: "arrow.down.right.and.arrow.up.left",
+            isSelected: item.isResized || isResizeExpanded || isCustomResizeExpanded
+        ) {
+            isAdvancedExpanded = false
+            if isCustomResizeExpanded {
+                isCustomResizeExpanded = false
+            } else {
+                isResizeExpanded.toggle()
+            }
+            if isResizeExpanded, let originalSize = item.originalPixelSize {
+                synchronizeCustomResizeInput(from: item, originalSize: originalSize)
+            }
+        }
+        .controlSize(.large)
+        .fixedSize()
+        .disabled(item.isRecompressing)
+        .help("调整图片尺寸并重新压缩")
+        .popover(isPresented: $isResizeExpanded, arrowEdge: .top) {
+            if let originalSize = item.originalPixelSize {
+                ResizePopoverView(
+                    presets: resizePresets,
+                    originalSize: originalSize,
+                    appliedResize: item.appliedResize,
+                    isRecompressing: item.isRecompressing,
+                    onSelect: { option in
+                        isResizeExpanded = false
+                        actions.resize(option)
+                    },
+                    onRequestCustom: {
+                        synchronizeCustomResizeInput(from: item, originalSize: originalSize)
+                        isResizeExpanded = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            isCustomResizeExpanded = true
+                        }
+                    }
+                )
+            }
+        }
+        .background {
+            Color.clear
+                .popover(isPresented: $isCustomResizeExpanded, arrowEdge: .top) {
+                    if let originalSize = item.originalPixelSize {
+                        CustomResizePopoverView(
+                            originalSize: originalSize,
+                            currentSize: item.displayedPixelSize ?? originalSize,
+                            isRecompressing: item.isRecompressing,
+                            customResizeKind: $customResizeKind,
+                            customResizeInput: $customResizeInput,
+                            onApply: { option in
+                                isCustomResizeExpanded = false
+                                actions.resize(option)
+                            }
+                        )
+                    }
+                }
+        }
+    }
+
+    private func synchronizeCustomResizeInput(
+        from item: SessionItem,
+        originalSize: ImagePixelSize
+    ) {
+        if let applied = item.appliedResize {
+            switch applied {
+            case let .percentage(percent):
+                customResizeKind = .percentage
+                customResizeInput = "\(percent)"
+            case let .maxWidth(width):
+                customResizeKind = .maxWidth
+                customResizeInput = "\(width)"
+            case let .maxHeight(height):
+                customResizeKind = .maxHeight
+                customResizeInput = "\(height)"
+            case let .maxLongEdge(edge):
+                customResizeKind = originalSize.width >= originalSize.height ? .maxWidth : .maxHeight
+                customResizeInput = "\(edge)"
+            }
+        } else {
+            customResizeKind = .percentage
+            customResizeInput = "50"
         }
     }
 
@@ -1030,14 +1162,19 @@ struct InspectorView: View {
         }
     }
 
-    private func candidateDetail(_ candidate: CompressionCandidate, original: Int64) -> String {
+    private func candidateDetail(
+        _ candidate: CompressionCandidate,
+        original: Int64,
+        isResized: Bool
+    ) -> String {
         let reduction = original > 0
             ? Int((Double(original - candidate.byteCount) / Double(original) * 100).rounded())
             : 0
+        let sizePrefix = isResized ? candidate.pixelSize.map { "\($0.compactDisplayText) · " } ?? "" : ""
         if candidate.format == .png {
-            return "\(byteString(candidate.byteCount)) · −\(max(0, reduction))% · 相似度 \(similarityString(candidate))"
+            return "\(sizePrefix)\(byteString(candidate.byteCount)) · −\(max(0, reduction))% · 相似度 \(similarityString(candidate))"
         }
-        return "\(byteString(candidate.byteCount)) · −\(max(0, reduction))% · \(candidate.quality.displayName)"
+        return "\(sizePrefix)\(byteString(candidate.byteCount)) · −\(max(0, reduction))% · \(candidate.quality.displayName)"
     }
 
     private func pngCandidateSummary(_ candidate: CompressionCandidate) -> String {
@@ -1192,6 +1329,249 @@ extension View {
     }
 }
 
+struct ResizePopoverView: View {
+    let presets: [ResizePresetItem]
+    let originalSize: ImagePixelSize
+    let appliedResize: ResizeOption?
+    let isRecompressing: Bool
+    let onSelect: (ResizeOption?) -> Void
+    let onRequestCustom: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(spacing: 6) {
+                ForEach(presets) { preset in
+                    let target = preset.option.targetSize(for: originalSize)
+                    let isSelected = appliedResize == preset.option
+                    Button {
+                        onSelect(preset.option)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(preset.label)
+                                .font(.system(size: 13, weight: .medium))
+                                .monospacedDigit()
+                            Spacer(minLength: 8)
+                            Text(target?.compactDisplayText ?? "大于原尺寸")
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundStyle(
+                                    isSelected
+                                        ? AnyShapeStyle(.white.opacity(0.90))
+                                        : AnyShapeStyle(.secondary)
+                                )
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(ResizePresetButtonStyle(isSelected: isSelected))
+                    .disabled(target == nil || isRecompressing)
+                }
+
+                if appliedResize != nil {
+                    Button {
+                        onSelect(nil)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text("原尺寸")
+                                .font(.system(size: 13, weight: .medium))
+                            Spacer(minLength: 8)
+                            Text(originalSize.compactDisplayText)
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(ResizePresetButtonStyle(isSelected: false))
+                    .disabled(isRecompressing)
+                }
+            }
+
+            Divider()
+
+            Button(action: onRequestCustom) {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("自定义…")
+                        .font(.system(size: 13, weight: .medium))
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity)
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(ResizePresetButtonStyle(isSelected: false))
+            .disabled(isRecompressing)
+        }
+        .controlSize(.regular)
+        .padding(12)
+        .frame(width: 248)
+    }
+}
+
+struct CustomResizePopoverView: View {
+    let originalSize: ImagePixelSize
+    let currentSize: ImagePixelSize
+    let isRecompressing: Bool
+    @Binding var customResizeKind: ResizePresetKind
+    @Binding var customResizeInput: String
+    let onApply: (ResizeOption) -> Void
+
+    @FocusState private var isCustomFieldFocused: Bool
+
+    private var parsedCustomValue: Int? {
+        guard let value = Int(customResizeInput.trimmingCharacters(in: .whitespacesAndNewlines)),
+              value > 0 else { return nil }
+        return value
+    }
+
+    private var validCustomOption: ResizeOption? {
+        guard let value = parsedCustomValue else { return nil }
+        let option: ResizeOption = switch customResizeKind {
+        case .percentage: .percentage(value)
+        case .maxWidth: .maxWidth(value)
+        case .maxHeight: .maxHeight(value)
+        }
+        return option.targetSize(for: originalSize) != nil ? option : nil
+    }
+
+    private var finalCustomSize: ImagePixelSize? {
+        validCustomOption?.targetSize(for: originalSize)
+    }
+
+    private var trimmedCustomInput: String {
+        customResizeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("自定义尺寸")
+                    .font(.system(size: 13, weight: .semibold))
+                    .fixedSize()
+                Spacer(minLength: 6)
+                HStack(spacing: 4) {
+                    Text(currentSize.compactDisplayText)
+                        .foregroundStyle(.secondary)
+                    Text("→")
+                        .foregroundStyle(.tertiary)
+                    if let finalCustomSize {
+                        Text(finalCustomSize.compactDisplayText)
+                            .fontWeight(.medium)
+                            .foregroundStyle(.primary)
+                    } else if parsedCustomValue != nil {
+                        Text("大于原尺寸")
+                            .foregroundStyle(.secondary)
+                    } else if !trimmedCustomInput.isEmpty {
+                        Text("无效数值")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("—")
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.84)
+            }
+
+            HStack(spacing: 8) {
+                Picker("", selection: Binding(
+                    get: { customResizeKind },
+                    set: { newKind in
+                        customResizeKind = newKind
+                        switch newKind {
+                        case .percentage:
+                            customResizeInput = "50"
+                        case .maxWidth:
+                            customResizeInput = "\(max(1, originalSize.width / 2))"
+                        case .maxHeight:
+                            customResizeInput = "\(max(1, originalSize.height / 2))"
+                        }
+                    }
+                )) {
+                    Text("%").tag(ResizePresetKind.percentage)
+                    Text("w").tag(ResizePresetKind.maxWidth)
+                    Text("h").tag(ResizePresetKind.maxHeight)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 96)
+
+                TextField(
+                    "",
+                    text: $customResizeInput,
+                    prompt: Text(customResizeKind == .percentage ? "50" : "1920")
+                )
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .focused($isCustomFieldFocused)
+                .onSubmit {
+                    guard let option = validCustomOption else { return }
+                    onApply(option)
+                }
+
+                Button("应用") {
+                    guard let option = validCustomOption else { return }
+                    onApply(option)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(validCustomOption == nil || isRecompressing)
+            }
+        }
+        .controlSize(.regular)
+        .padding(14)
+        .frame(width: 296)
+        .onAppear {
+            DispatchQueue.main.async {
+                isCustomFieldFocused = true
+            }
+        }
+    }
+}
+
+private struct ResizePresetButtonStyle: ButtonStyle {
+    let isSelected: Bool
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isSelected ? .white : .primary)
+            .background {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(backgroundColor(isPressed: configuration.isPressed))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        isSelected ? Color.clear : Color.primary.opacity(0.11),
+                        lineWidth: 0.7
+                    )
+            }
+            .opacity(isEnabled ? 1 : 0.44)
+    }
+
+    private func backgroundColor(isPressed: Bool) -> Color {
+        if isSelected {
+            return isPressed ? Color.accentColor.opacity(0.84) : Color.accentColor
+        }
+        return isPressed ? Color.primary.opacity(0.12) : Color.primary.opacity(0.055)
+    }
+}
+
 private struct InspectorSegmentedActionButton: NSViewRepresentable {
     let title: String
     let symbolName: String
@@ -1261,6 +1641,7 @@ struct ViewportState {
 
 struct SynchronizedImageCanvas: NSViewRepresentable {
     let url: URL
+    let displaySize: NSSize?
     let background: InspectorBackground
     let isSelected: Bool
     let group: SynchronizedViewportGroup
@@ -1269,14 +1650,26 @@ struct SynchronizedImageCanvas: NSViewRepresentable {
     func makeNSView(context: Context) -> InspectorCanvasView {
         let view = InspectorCanvasView()
         view.viewportGroup = group
-        view.update(url: url, background: background, isSelected: isSelected, onSelect: onSelect)
+        view.update(
+            url: url,
+            displaySize: displaySize,
+            background: background,
+            isSelected: isSelected,
+            onSelect: onSelect
+        )
         group.register(view)
         return view
     }
 
     func updateNSView(_ nsView: InspectorCanvasView, context: Context) {
         nsView.viewportGroup = group
-        nsView.update(url: url, background: background, isSelected: isSelected, onSelect: onSelect)
+        nsView.update(
+            url: url,
+            displaySize: displaySize,
+            background: background,
+            isSelected: isSelected,
+            onSelect: onSelect
+        )
     }
 
     static func dismantleNSView(_ nsView: InspectorCanvasView, coordinator: ()) {
@@ -1323,6 +1716,7 @@ final class InspectorCanvasView: NSView {
     private let clipView = InspectorCenteringClipView()
     private let imageView = InspectorImageDocumentView()
     private var observedURL: URL?
+    private var observedDisplaySize: NSSize?
     private var backgroundMode: InspectorBackground = .transparent {
         didSet { needsDisplay = true }
     }
@@ -1429,6 +1823,7 @@ final class InspectorCanvasView: NSView {
 
     func update(
         url: URL,
+        displaySize: NSSize?,
         background: InspectorBackground,
         isSelected: Bool,
         onSelect: @escaping () -> Void
@@ -1436,15 +1831,21 @@ final class InspectorCanvasView: NSView {
         backgroundMode = background
         imageView.isSelectedCandidate = isSelected
         imageView.onSelect = onSelect
-        guard observedURL != url else {
+        let urlChanged = observedURL != url
+        let sizeChanged = observedDisplaySize != displaySize
+        guard urlChanged || sizeChanged else {
             needsDisplay = true
             imageView.needsDisplay = true
             return
         }
         observedURL = url
+        observedDisplaySize = displaySize
         suppressViewportReporting = true
-        imageView.image = Self.pixelSizedImage(url)
-        imageView.frame = NSRect(origin: .zero, size: imageView.image?.size ?? .zero)
+        if urlChanged {
+            imageView.image = Self.pixelSizedImage(url)
+        }
+        let targetSize = displaySize ?? imageView.image?.size ?? .zero
+        imageView.frame = NSRect(origin: .zero, size: targetSize)
         suppressViewportReporting = false
         needsLayout = true
         DispatchQueue.main.async { [weak self] in

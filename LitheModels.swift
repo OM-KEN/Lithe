@@ -85,6 +85,253 @@ enum TrashDeduplication {
     }
 }
 
+enum JPEGChromaSubsampling: String, Codable, Equatable, Sendable {
+    case subsample420 = "420"
+    case subsample444 = "444"
+
+    var displayName: String {
+        switch self {
+        case .subsample420: "4:2:0"
+        case .subsample444: "4:4:4"
+        }
+    }
+}
+
+enum JPEGSubsamplingPolicy {
+    static func resolved(
+        inputFormat: LitheImageFormat,
+        sourceSubsampling: JPEGChromaSubsampling?,
+        level: QualityLevel
+    ) -> JPEGChromaSubsampling {
+        if inputFormat == .jpeg, sourceSubsampling == .subsample420 {
+            return .subsample420
+        }
+        switch level {
+        case .one, .two, .three, .four:
+            return .subsample420
+        case .five, .six, .seven:
+            return inputFormat == .png ? .subsample444 : .subsample420
+        case .eight, .nine, .ten:
+            return .subsample444
+        }
+    }
+}
+
+struct ImagePixelSize: Equatable, Hashable, Codable, Sendable {
+    let width: Int
+    let height: Int
+
+    var isValid: Bool { width > 0 && height > 0 }
+    var longestEdge: Int { max(width, height) }
+    var displayText: String { "\(width) × \(height)" }
+    var compactDisplayText: String { "\(width)×\(height)" }
+}
+
+enum ResizeOption: Equatable, Hashable, Codable, Sendable {
+    case percentage(Int)
+    case maxLongEdge(Int)
+    case maxWidth(Int)
+    case maxHeight(Int)
+
+    func targetSize(for original: ImagePixelSize) -> ImagePixelSize? {
+        guard original.isValid else { return nil }
+        let width: Int
+        let height: Int
+        switch self {
+        case let .percentage(percent):
+            guard (1 ... 99).contains(percent) else { return nil }
+            let scale = Double(percent) / 100.0
+            width = max(1, Int((Double(original.width) * scale).rounded()))
+            height = max(1, Int((Double(original.height) * scale).rounded()))
+        case let .maxLongEdge(limit):
+            guard limit >= 1, original.longestEdge > limit else { return nil }
+            let scale = Double(limit) / Double(original.longestEdge)
+            if original.width >= original.height {
+                width = limit
+                height = max(1, Int((Double(original.height) * scale).rounded()))
+            } else {
+                height = limit
+                width = max(1, Int((Double(original.width) * scale).rounded()))
+            }
+        case let .maxWidth(limit):
+            guard limit >= 1, original.width > limit else { return nil }
+            let scale = Double(limit) / Double(original.width)
+            width = limit
+            height = max(1, Int((Double(original.height) * scale).rounded()))
+        case let .maxHeight(limit):
+            guard limit >= 1, original.height > limit else { return nil }
+            let scale = Double(limit) / Double(original.height)
+            height = limit
+            width = max(1, Int((Double(original.width) * scale).rounded()))
+        }
+        guard width < original.width || height < original.height else { return nil }
+        return ImagePixelSize(width: width, height: height)
+    }
+
+    var shortTitle: String {
+        switch self {
+        case let .percentage(percent): "\(percent)%"
+        case let .maxLongEdge(limit): "长边 \(limit)"
+        case let .maxWidth(limit): "\(limit)w"
+        case let .maxHeight(limit): "\(limit)h"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case let .percentage(percent): "缩放至 \(percent)%"
+        case let .maxLongEdge(limit): "长边限制 \(limit)px"
+        case let .maxWidth(limit): "宽度限制 \(limit)px"
+        case let .maxHeight(limit): "高度限制 \(limit)px"
+        }
+    }
+}
+
+enum ResizePresetKind: String, Codable, CaseIterable, Sendable {
+    case percentage
+    case maxWidth
+    case maxHeight
+
+    var displayName: String {
+        switch self {
+        case .percentage: "百分比 (%)"
+        case .maxWidth: "宽度 (w)"
+        case .maxHeight: "高度 (h)"
+        }
+    }
+
+    var unitSymbol: String {
+        switch self {
+        case .percentage: "%"
+        case .maxWidth: "w"
+        case .maxHeight: "h"
+        }
+    }
+
+    var defaultValue: Int {
+        switch self {
+        case .percentage: 50
+        case .maxWidth: 1_920
+        case .maxHeight: 1_080
+        }
+    }
+
+    func clampedValue(_ value: Int) -> Int {
+        switch self {
+        case .percentage:
+            min(99, max(1, value))
+        case .maxWidth, .maxHeight:
+            min(20_000, max(1, value))
+        }
+    }
+}
+
+struct ResizePresetItem: Identifiable, Equatable, Hashable, Codable, Sendable {
+    static let minimumCount = 1
+    static let maximumCount = 6
+
+    let id: UUID
+    var kind: ResizePresetKind
+    var value: Int
+
+    init(id: UUID = UUID(), kind: ResizePresetKind, value: Int) {
+        self.id = id
+        self.kind = kind
+        self.value = kind.clampedValue(value)
+    }
+
+    var clampedValue: Int { kind.clampedValue(value) }
+
+    var option: ResizeOption {
+        switch kind {
+        case .percentage: .percentage(clampedValue)
+        case .maxWidth: .maxWidth(clampedValue)
+        case .maxHeight: .maxHeight(clampedValue)
+        }
+    }
+
+    var label: String { option.shortTitle }
+
+    static let defaults: [ResizePresetItem] = [
+        ResizePresetItem(kind: .percentage, value: 75),
+        ResizePresetItem(kind: .percentage, value: 50),
+        ResizePresetItem(kind: .maxWidth, value: 1_920),
+        ResizePresetItem(kind: .maxHeight, value: 1_080),
+    ]
+
+    static func normalized(_ items: [ResizePresetItem]) -> [ResizePresetItem] {
+        let clamped = items.prefix(maximumCount).map {
+            ResizePresetItem(id: $0.id, kind: $0.kind, value: $0.clampedValue)
+        }
+        return clamped.count >= minimumCount ? Array(clamped) : defaults
+    }
+}
+
+struct ResizeReminderPreferences: Equatable, Sendable {
+    static let defaultWidthThresholdPixels = 3_000
+    static let defaultHeightThresholdPixels = 3_000
+    static let defaultFileSizeThresholdMB = 2.0
+    static let minimumDimensionThresholdPixels = 100
+    static let maximumDimensionThresholdPixels = 20_000
+    static let minimumFileSizeThresholdMB = 0.1
+    static let maximumFileSizeThresholdMB = 500.0
+
+    let widthEnabled: Bool
+    let widthThresholdPixels: Int
+    let heightEnabled: Bool
+    let heightThresholdPixels: Int
+    let fileSizeEnabled: Bool
+    let fileSizeThresholdMB: Double
+
+    var fileSizeThresholdBytes: Int64 {
+        Int64((Self.clampedFileSizeMB(fileSizeThresholdMB) * 1_000_000).rounded())
+    }
+
+    static let `default` = ResizeReminderPreferences(
+        widthEnabled: true,
+        widthThresholdPixels: defaultWidthThresholdPixels,
+        heightEnabled: true,
+        heightThresholdPixels: defaultHeightThresholdPixels,
+        fileSizeEnabled: true,
+        fileSizeThresholdMB: defaultFileSizeThresholdMB
+    )
+
+    static func clampedDimension(_ value: Int) -> Int {
+        min(maximumDimensionThresholdPixels, max(minimumDimensionThresholdPixels, value))
+    }
+
+    static func clampedFileSizeMB(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultFileSizeThresholdMB }
+        let clamped = min(maximumFileSizeThresholdMB, max(minimumFileSizeThresholdMB, value))
+        return (clamped * 10).rounded() / 10
+    }
+}
+
+enum ResizeReminderPolicy {
+    static func shouldShowDimensionReminder(
+        pixelSize: ImagePixelSize?,
+        resultBytes: Int64?,
+        isResized: Bool,
+        preferences: ResizeReminderPreferences
+    ) -> Bool {
+        guard !isResized, let pixelSize, pixelSize.isValid else { return false }
+        if preferences.widthEnabled,
+           pixelSize.width >= ResizeReminderPreferences.clampedDimension(preferences.widthThresholdPixels) {
+            return true
+        }
+        if preferences.heightEnabled,
+           pixelSize.height >= ResizeReminderPreferences.clampedDimension(preferences.heightThresholdPixels) {
+            return true
+        }
+        if preferences.fileSizeEnabled,
+           let resultBytes,
+           resultBytes >= preferences.fileSizeThresholdBytes {
+            return true
+        }
+        return false
+    }
+}
+
 enum LitheImageFormat: String, Codable, CaseIterable, Sendable {
     case jpeg
     case png
@@ -121,12 +368,12 @@ enum QualityLevel: Int, Codable, CaseIterable, Sendable {
     var parameters: QualityEncodingParameters {
         switch self {
         case .one: .init(jpegQualityPercent: 68, referenceSSIM: 0.78)
-        case .two: .init(jpegQualityPercent: 76, referenceSSIM: 0.80)
-        case .three: .init(jpegQualityPercent: 80, referenceSSIM: 0.83)
-        case .four: .init(jpegQualityPercent: 84, referenceSSIM: 0.85)
-        case .five: .init(jpegQualityPercent: 87, referenceSSIM: 0.88)
-        case .six: .init(jpegQualityPercent: 90, referenceSSIM: 0.90)
-        case .seven: .init(jpegQualityPercent: 92, referenceSSIM: 0.93)
+        case .two: .init(jpegQualityPercent: 72, referenceSSIM: 0.80)
+        case .three: .init(jpegQualityPercent: 76, referenceSSIM: 0.83)
+        case .four: .init(jpegQualityPercent: 80, referenceSSIM: 0.85)
+        case .five: .init(jpegQualityPercent: 83, referenceSSIM: 0.88)
+        case .six: .init(jpegQualityPercent: 86, referenceSSIM: 0.90)
+        case .seven: .init(jpegQualityPercent: 90, referenceSSIM: 0.93)
         case .eight: .init(jpegQualityPercent: 94, referenceSSIM: 0.95)
         case .nine: .init(jpegQualityPercent: 95, referenceSSIM: 0.97)
         case .ten: .init(jpegQualityPercent: 96, referenceSSIM: 0.98)
@@ -219,6 +466,7 @@ struct CompressionCandidate: Identifiable, Sendable {
     let quality: CompressionQuality
     let backend: CompressionBackend
     let pngPaletteMaximumColors: Int?
+    let pixelSize: ImagePixelSize?
 
     var isBelowReferenceQuality: Bool {
         ssim < (format == .png
@@ -234,7 +482,8 @@ struct CompressionCandidate: Identifiable, Sendable {
         ssim: Double,
         quality: CompressionQuality,
         backend: CompressionBackend = .imageIO,
-        pngPaletteMaximumColors: Int? = nil
+        pngPaletteMaximumColors: Int? = nil,
+        pixelSize: ImagePixelSize? = nil
     ) {
         self.id = id
         self.format = format
@@ -244,6 +493,7 @@ struct CompressionCandidate: Identifiable, Sendable {
         self.quality = quality
         self.backend = backend
         self.pngPaletteMaximumColors = pngPaletteMaximumColors
+        self.pixelSize = pixelSize
     }
 
     init(
@@ -254,7 +504,8 @@ struct CompressionCandidate: Identifiable, Sendable {
         ssim: Double,
         preset: QualityPreset,
         backend: CompressionBackend = .imageIO,
-        pngPaletteMaximumColors: Int? = nil
+        pngPaletteMaximumColors: Int? = nil,
+        pixelSize: ImagePixelSize? = nil
     ) {
         self.init(
             id: id,
@@ -264,7 +515,8 @@ struct CompressionCandidate: Identifiable, Sendable {
             ssim: ssim,
             quality: .preset(preset),
             backend: backend,
-            pngPaletteMaximumColors: pngPaletteMaximumColors
+            pngPaletteMaximumColors: pngPaletteMaximumColors,
+            pixelSize: pixelSize
         )
     }
 }
@@ -308,8 +560,18 @@ enum CompressionPolicy {
         originalBytes: Int64,
         preset: QualityPreset,
         png: CandidateFacts?,
-        jpeg: CandidateFacts?
+        jpeg: CandidateFacts?,
+        isResized: Bool = false
     ) -> CompressionSelection {
+        if isResized {
+            return chooseResized(
+                inputFormat: inputFormat,
+                hasTransparency: hasTransparency,
+                preset: preset,
+                png: png,
+                jpeg: jpeg
+            )
+        }
         let acceptablePNG = png.flatMap {
             $0.ssim >= preset.minimumSSIM
                 && hasEffectiveSaving(originalBytes: originalBytes, resultBytes: $0.byteCount)
@@ -352,6 +614,51 @@ enum CompressionPolicy {
         }
         return .noBenefit
     }
+
+    private static func chooseResized(
+        inputFormat: LitheImageFormat,
+        hasTransparency: Bool,
+        preset: QualityPreset,
+        png: CandidateFacts?,
+        jpeg: CandidateFacts?
+    ) -> CompressionSelection {
+        if inputFormat == .jpeg {
+            guard let jpeg, jpeg.byteCount > 0 else { return .noBenefit }
+            return .candidate(
+                format: .jpeg,
+                reviewRecommended: jpeg.ssim < preset.minimumSSIM
+            )
+        }
+        if hasTransparency {
+            guard let png, png.byteCount > 0 else { return .noBenefit }
+            return .candidate(
+                format: .png,
+                reviewRecommended: png.ssim < preset.minimumSSIM
+            )
+        }
+        if let png, png.byteCount > 0 {
+            if let jpeg, jpeg.byteCount > 0 {
+                let jpegRatio = Double(jpeg.byteCount) / Double(max(1, png.byteCount))
+                if jpeg.ssim >= 0.95, jpegRatio <= 0.80 {
+                    return .candidate(format: .jpeg, reviewRecommended: false)
+                }
+                if jpeg.ssim >= 0.90, jpegRatio <= 0.90 {
+                    return .candidate(format: .png, reviewRecommended: true)
+                }
+            }
+            return .candidate(
+                format: .png,
+                reviewRecommended: png.ssim < preset.minimumSSIM
+            )
+        }
+        if let jpeg, jpeg.byteCount > 0 {
+            return .candidate(
+                format: .jpeg,
+                reviewRecommended: jpeg.ssim < preset.minimumSSIM
+            )
+        }
+        return .noBenefit
+    }
 }
 
 enum PNGPaletteCandidatePolicy {
@@ -363,12 +670,15 @@ enum PNGPaletteCandidatePolicy {
     static func effectiveCandidates(
         _ candidates: [CompressionCandidate],
         originalByteCount: Int64,
-        preserving preservedCandidateID: UUID?
+        preserving preservedCandidateID: UUID?,
+        isResized: Bool = false
     ) -> [CompressionCandidate] {
         func isEligible(_ candidate: CompressionCandidate) -> Bool {
             candidate.format == .png
                 && candidate.byteCount > 0
-                && (candidate.byteCount < originalByteCount || candidate.id == preservedCandidateID)
+                && (isResized
+                    || candidate.byteCount < originalByteCount
+                    || candidate.id == preservedCandidateID)
         }
 
         var paletteByMaximumColors: [Int: CompressionCandidate] = [:]
@@ -413,8 +723,15 @@ enum PNGPaletteCandidatePolicy {
 }
 
 enum ExplicitRecompressionPolicy {
-    static func accepts(originalBytes: Int64, resultBytes: Int64) -> Bool {
-        originalBytes > 0 && resultBytes > 0 && resultBytes < originalBytes
+    static func accepts(
+        originalBytes: Int64,
+        resultBytes: Int64,
+        isResized: Bool = false
+    ) -> Bool {
+        if isResized {
+            return resultBytes > 0
+        }
+        return originalBytes > 0 && resultBytes > 0 && resultBytes < originalBytes
     }
 }
 
@@ -422,12 +739,40 @@ struct CompressionResult: Sendable {
     let inputFormat: LitheImageFormat
     let hasTransparency: Bool
     let originalByteCount: Int64
+    let originalPixelSize: ImagePixelSize?
+    let appliedResize: ResizeOption?
     let pngCandidates: [CompressionCandidate]
     let selectedPNGCandidateID: UUID?
     let jpegCandidate: CompressionCandidate?
     let selectedFormat: LitheImageFormat?
     let reviewRecommended: Bool
     let candidateFailureMessage: String?
+
+    init(
+        inputFormat: LitheImageFormat,
+        hasTransparency: Bool,
+        originalByteCount: Int64,
+        originalPixelSize: ImagePixelSize? = nil,
+        appliedResize: ResizeOption? = nil,
+        pngCandidates: [CompressionCandidate],
+        selectedPNGCandidateID: UUID?,
+        jpegCandidate: CompressionCandidate?,
+        selectedFormat: LitheImageFormat?,
+        reviewRecommended: Bool,
+        candidateFailureMessage: String?
+    ) {
+        self.inputFormat = inputFormat
+        self.hasTransparency = hasTransparency
+        self.originalByteCount = originalByteCount
+        self.originalPixelSize = originalPixelSize
+        self.appliedResize = appliedResize
+        self.pngCandidates = pngCandidates
+        self.selectedPNGCandidateID = selectedPNGCandidateID
+        self.jpegCandidate = jpegCandidate
+        self.selectedFormat = selectedFormat
+        self.reviewRecommended = reviewRecommended
+        self.candidateFailureMessage = candidateFailureMessage
+    }
 
     var pngCandidate: CompressionCandidate? {
         guard let selectedPNGCandidateID else { return pngCandidates.last }

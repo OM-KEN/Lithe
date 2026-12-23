@@ -93,36 +93,3 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
         controller.showWindow(nil)
     }
 }
-
-@MainActor
-private final class LitheSettingsWindowController: NSWindowController, NSWindowDelegate {
-    private let onClose: () -> Void
-
-    init(onClose: @escaping () -> Void) {
-        self.onClose = onClose
-        let hostingView = NSHostingView(rootView: LitheSettingsView())
-        hostingView.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
-        let fitting = hostingView.fittingSize
-        let contentSize = NSSize(
-            width: max(460, fitting.width),
-            height: max(260, fitting.height)
-        )
-        let window = NSWindow(
-            contentRect: NSRect(origin: .zero, size: contentSize),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "Lithe 设置"
-        window.isReleasedWhenClosed = false
-        window.contentView = hostingView
-        super.init(window: window)
-        window.delegate = self
-        window.setContentSize(contentSize)
-        window.center()
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func windowWillClose(_ notification: Notification) { onClose() }
-}
