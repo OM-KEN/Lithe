@@ -4,7 +4,7 @@
 
 Lithe is a lightweight image compressor for macOS. It automatically compresses JPG and PNG files, while keeping detailed comparison tools available when you need them.
 
-[Download Lithe 1.3.0](https://github.com/OM-KEN/Lithe/releases/download/v1.3.0/Lithe-1.3.0.dmg) · Requires macOS 14 or later
+[Download Lithe 1.3.1](https://github.com/OM-KEN/Lithe/releases/download/v1.3.1/Lithe-1.3.1.dmg) · Requires macOS 14 or later
 
 ## Features
 
