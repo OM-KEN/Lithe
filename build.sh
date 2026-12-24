@@ -66,6 +66,10 @@ SOURCES=(
     ToolRunner.swift
     CompressionEngine.swift
     FinderExtensionManager.swift
+    AppUpdateModels.swift
+    AppUpdateService.swift
+    ImportantUpdateWindowController.swift
+    FeedbackSupport.swift
     SessionModel.swift
     CompressionAnimationState.swift
     CompressionAnimationView.swift

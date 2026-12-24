@@ -18,6 +18,7 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: SessionCoordinator?
     private var pendingURLs: [URL] = []
     private var settingsController: LitheSettingsWindowController?
+    private var importantUpdateController: ImportantUpdateWindowController?
     private var isCheckingFinderExtensionPrompt = false
     private var isPresentingFinderExtensionPrompt = false
     private var finderHandoffObserver: NSObjectProtocol?
@@ -37,10 +38,30 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         registerFinderHandoffObserver()
         do {
-            let coordinator = try SessionCoordinator(onOpenSettings: { [weak self] in
-                self?.showSettings()
-            })
+            let coordinator = try SessionCoordinator(
+                onOpenSettings: { [weak self] in
+                    self?.showSettings()
+                },
+                onOpenAbout: { [weak self] in
+                    self?.showSettings(tab: .about)
+                }
+            )
             self.coordinator = coordinator
+            let importantUpdateController = ImportantUpdateWindowController(onClose: { [weak self] in
+                guard let self else { return }
+                self.coordinator?.setImportantUpdateWindowOpen(false)
+                self.terminateIfIdle()
+            })
+            self.importantUpdateController = importantUpdateController
+            AppUpdateService.shared.installImportantUpdatePresenter { [weak self, weak importantUpdateController] release in
+                guard let self, let importantUpdateController else { return false }
+                let shown = importantUpdateController.show(release)
+                if shown {
+                    self.coordinator?.setImportantUpdateWindowOpen(true)
+                }
+                return shown
+            }
+            AppUpdateService.shared.startAutomaticChecks()
             if !pendingURLs.isEmpty {
                 coordinator.receive(urls: pendingURLs)
                 pendingURLs.removeAll()
@@ -135,27 +156,36 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func showSettings() {
+    private func showSettings(tab: LitheSettingsTab? = nil) {
         if let settingsController {
+            if let tab {
+                settingsController.selectTab(tab, animated: true)
+            }
             coordinator?.setSettingsWindowOpen(true)
             NSApp.activate(ignoringOtherApps: true)
             settingsController.window?.makeKeyAndOrderFront(nil)
             maybePromptForFinderExtension()
             return
         }
-        let controller = LitheSettingsWindowController { [weak self] in
+        let controller = LitheSettingsWindowController(initialTab: tab ?? .general) { [weak self] in
             guard let self else { return }
             self.settingsController = nil
             self.coordinator?.setSettingsWindowOpen(false)
-            if self.coordinator?.hasActiveSession != true {
-                NSApp.terminate(nil)
-            }
+            self.terminateIfIdle()
         }
         settingsController = controller
         coordinator?.setSettingsWindowOpen(true)
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
         maybePromptForFinderExtension()
+    }
+
+    private func terminateIfIdle() {
+        if settingsController == nil,
+           importantUpdateController?.isWindowVisible != true,
+           coordinator?.hasActiveSession != true {
+            NSApp.terminate(nil)
+        }
     }
 
     private func maybePromptForFinderExtension() {

@@ -51,6 +51,7 @@ enum LitheDefaults {
             resizeReminderFileSizeEnabled: true,
             resizeReminderFileSizeMB: ResizeReminderPreferences.defaultFileSizeThresholdMB,
             finderExtensionPromptSeen: false,
+            AppUpdateService.automaticRemindersKey: true,
         ])
     }
 
@@ -138,6 +139,7 @@ enum SessionActivity: Hashable {
     case dragging
     case inspector
     case settings
+    case updatePrompt
     case systemPanel
     case menu
     case resizePopover

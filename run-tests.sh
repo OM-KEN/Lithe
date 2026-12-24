@@ -57,6 +57,10 @@ swiftc -parse-as-library \
     ToolRunner.swift \
     CompressionEngine.swift \
     FinderExtensionManager.swift \
+    AppUpdateModels.swift \
+    AppUpdateService.swift \
+    ImportantUpdateWindowController.swift \
+    FeedbackSupport.swift \
     HeadlessCompression.swift \
     LitheMCPServer.swift \
     SessionModel.swift \

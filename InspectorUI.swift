@@ -1728,11 +1728,14 @@ final class InspectorCanvasView: NSView {
     private var boundsObserver: NSObjectProtocol?
     private var magnifyObserver: NSObjectProtocol?
 
+    override var wantsUpdateLayer: Bool { true }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         clipsToBounds = true
         layer?.masksToBounds = true
+        scrollView.wantsLayer = true
         scrollView.clipsToBounds = true
         clipView.clipsToBounds = true
         clipView.drawsBackground = false
@@ -1806,7 +1809,15 @@ final class InspectorCanvasView: NSView {
         super.layout()
         suppressViewportReporting = false
         guard lastViewportSize != bounds.size else { return }
+        let wasEmpty = lastViewportSize == .zero
         lastViewportSize = bounds.size
+        if wasEmpty, bounds.width > 0, bounds.height > 0 {
+            if let viewportGroup {
+                viewportGroup.reapply(to: self)
+            } else {
+                constrainViewport()
+            }
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             if let viewportGroup = self.viewportGroup {
@@ -1817,8 +1828,16 @@ final class InspectorCanvasView: NSView {
         }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        drawBackground(dirtyRect)
+    override func updateLayer() {
+        guard let layer else { return }
+        switch backgroundMode {
+        case .transparent:
+            layer.backgroundColor = nil
+        case .black:
+            layer.backgroundColor = NSColor.black.cgColor
+        case .white:
+            layer.backgroundColor = NSColor.white.cgColor
+        }
     }
 
     func update(
@@ -1842,9 +1861,9 @@ final class InspectorCanvasView: NSView {
         observedDisplaySize = displaySize
         suppressViewportReporting = true
         if urlChanged {
-            imageView.image = Self.pixelSizedImage(url)
+            imageView.cgImage = Self.decodedCGImage(url)
         }
-        let targetSize = displaySize ?? imageView.image?.size ?? .zero
+        let targetSize = displaySize ?? imageView.imagePixelSize ?? .zero
         imageView.frame = NSRect(origin: .zero, size: targetSize)
         suppressViewportReporting = false
         needsLayout = true
@@ -1891,17 +1910,18 @@ final class InspectorCanvasView: NSView {
         }
         scrollView.layoutSubtreeIfNeeded()
         var proposed = clipView.bounds
+        guard proposed.width > 0, proposed.height > 0 else { return }
         proposed.origin = NSPoint(
             x: imageView.bounds.width * min(1, max(0, state.centerX)) - proposed.width / 2,
             y: imageView.bounds.height * min(1, max(0, state.centerY)) - proposed.height / 2
         )
         let constrained = clipView.constrainBoundsRect(proposed)
-        clipView.scroll(to: constrained.origin)
+        clipView.scroll(to: alignedScrollOrigin(for: constrained))
         scrollView.reflectScrolledClipView(clipView)
     }
 
     private func zoom(with event: NSEvent) {
-        guard imageView.image != nil,
+        guard imageView.cgImage != nil,
               event.momentumPhase.isEmpty,
               event.scrollingDeltaY != 0 else { return }
         let boundedDelta = min(20, max(-20, event.scrollingDeltaY))
@@ -1976,36 +1996,62 @@ final class InspectorCanvasView: NSView {
     }
 
     private func constrainViewport() {
+        guard clipView.bounds.width > 0, clipView.bounds.height > 0 else { return }
         let constrained = clipView.constrainBoundsRect(clipView.bounds)
-        guard constrained.origin != clipView.bounds.origin else { return }
-        clipView.scroll(to: constrained.origin)
+        let aligned = alignedScrollOrigin(for: constrained)
+        guard aligned != clipView.bounds.origin else { return }
+        clipView.scroll(to: aligned)
         scrollView.reflectScrolledClipView(clipView)
     }
 
-    private func drawBackground(_ rect: NSRect) {
-        switch backgroundMode {
-        case .transparent:
-            NSGraphicsContext.current?.cgContext.clear(rect)
-        case .black:
-            NSColor.black.setFill()
-            rect.fill()
-        case .white:
-            NSColor.white.setFill()
-            rect.fill()
+    private func alignedScrollOrigin(for constrained: NSRect) -> NSPoint {
+        guard let backingScale = window?.backingScaleFactor,
+              backingScale > 0,
+              scrollView.magnification > 0 else {
+            return constrained.origin
         }
+        let pixelStep = backingScale * scrollView.magnification
+        let document = imageView.frame
+        func align(
+            _ value: CGFloat,
+            documentMin: CGFloat,
+            documentMax: CGFloat,
+            viewportLength: CGFloat
+        ) -> CGFloat {
+            let rounded = (value * pixelStep).rounded() / pixelStep
+            if documentMax - documentMin <= viewportLength {
+                return rounded
+            }
+            return min(max(rounded, documentMin), documentMax - viewportLength)
+        }
+        return NSPoint(
+            x: align(
+                constrained.origin.x,
+                documentMin: document.minX,
+                documentMax: document.maxX,
+                viewportLength: constrained.width
+            ),
+            y: align(
+                constrained.origin.y,
+                documentMin: document.minY,
+                documentMax: document.maxY,
+                viewportLength: constrained.height
+            )
+        )
     }
 
-    private static func pixelSizedImage(_ url: URL) -> NSImage? {
-        guard let cgImage = try? ImageDecoder.decode(url).image else { return nil }
-        return NSImage(
-            cgImage: cgImage,
-            size: NSSize(width: cgImage.width, height: cgImage.height)
-        )
+    private static func decodedCGImage(_ url: URL) -> CGImage? {
+        try? ImageDecoder.decode(url).image
     }
 }
 
 final class InspectorImageDocumentView: NSView {
-    var image: NSImage? { didSet { needsDisplay = true } }
+    var cgImage: CGImage? {
+        didSet { needsDisplay = true }
+    }
+    var imagePixelSize: NSSize? {
+        cgImage.map { NSSize(width: $0.width, height: $0.height) }
+    }
     var isSelectedCandidate = false
     var onSelect: (() -> Void)?
     var onPanBegan: ((NSEvent) -> Void)?
@@ -2015,17 +2061,30 @@ final class InspectorImageDocumentView: NSView {
     private var didDrag = false
 
     override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
 
-    override func draw(_ dirtyRect: NSRect) {
-        NSGraphicsContext.current?.cgContext.clear(dirtyRect)
-        image?.draw(
-            in: bounds,
-            from: .zero,
-            operation: .sourceOver,
-            fraction: 1,
-            respectFlipped: true,
-            hints: [.interpolation: NSImageInterpolation.high]
-        )
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        layer.contents = cgImage
+        layer.contentsGravity = .resize
+        layer.contentsScale = window?.backingScaleFactor ?? 2
+        layer.minificationFilter = .trilinear
+        layer.magnificationFilter = .linear
+        layer.isOpaque = false
+        layer.backgroundColor = nil
+        layer.allowsEdgeAntialiasing = false
     }
 
     override func mouseDown(with event: NSEvent) {

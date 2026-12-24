@@ -74,7 +74,7 @@ struct LitheSettingsWindowContentView: View {
             case .resize:
                 LitheResizeSettingsTab(onLayoutChange: onLayoutChange)
             case .about:
-                LitheAboutSettingsTab()
+                LitheAboutSettingsTab(onLayoutChange: onLayoutChange)
             }
         }
         .frame(width: 460)
@@ -428,7 +428,7 @@ struct LitheResizeSettingsTab: View {
 
     var body: some View {
         Form {
-            Section("尺寸提醒") {
+            Section {
                 HStack(spacing: 10) {
                     Toggle("宽度 (w) ≥", isOn: $reminderWidthEnabled)
                         .toggleStyle(.checkbox)
@@ -503,6 +503,13 @@ struct LitheResizeSettingsTab: View {
                         .frame(width: 24, alignment: .leading)
                         .opacity(reminderFileSizeEnabled ? 1 : 0.45)
                 }
+            } header: {
+                Text("尺寸提醒")
+            } footer: {
+                Text("满足任一条件时，在图片上直接显示尺寸，提醒你按需缩小。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("快捷选项") {
@@ -776,39 +783,222 @@ private struct ResizePresetDropDelegate: DropDelegate {
 }
 
 struct LitheAboutSettingsTab: View {
+    var onLayoutChange: () -> Void = {}
+
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage(AppUpdateService.automaticRemindersKey)
+    private var automaticUpdateRemindersEnabled = true
+    @ObservedObject private var updateService = AppUpdateService.shared
+    @State private var showFeedbackOptions = false
+    @State private var feedbackOpenErrorMessage: String?
+
     var body: some View {
-        Form {
-            Section {
-                LabeledContent("版本") {
-                    Text(appVersion)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
+        VStack(spacing: 0) {
+            HStack(spacing: 16) {
+                aboutAppIcon
+                    .frame(width: 64, height: 64)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Lithe")
+                        .font(.title2.weight(.semibold))
+                    HStack(spacing: 4) {
+                        Text("版本")
+                        Text(verbatim: LitheAppVersion.currentString)
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(.secondary)
                 }
-                LabeledContent("文档") {
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.top, 20)
+            .padding(.bottom, 4)
+
+            Form {
+                Section("软件更新") {
                     HStack(spacing: 8) {
-                        Button("查看许可证") { openResource(name: "LICENSE", fileExtension: nil) }
-                        Button("第三方声明") {
-                            openResource(name: "THIRD_PARTY_NOTICES", fileExtension: "md")
+                        Image(systemName: updateStatusSymbol)
+                            .foregroundStyle(updateStatusColor)
+                        Text(updateStatusText)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(updateService.status == .checking ? "正在检查…" : "检查更新") {
+                            updateService.checkManually()
+                        }
+                        .disabled(updateService.status == .checking)
+                        .fixedSize()
+                    }
+
+                    if let release = updateService.availableRelease {
+                        Button("前往 GitHub 更新") {
+                            NSWorkspace.shared.open(release.pageURL)
                         }
                     }
+
+                    Toggle("更新提醒", isOn: Binding(
+                        get: { automaticUpdateRemindersEnabled },
+                        set: { enabled in
+                            automaticUpdateRemindersEnabled = enabled
+                            updateService.setAutomaticRemindersEnabled(enabled)
+                        }
+                    ))
                 }
-                Text("GPL-3.0-or-later · 本软件不提供任何担保")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+
+                Section("支持与反馈") {
+                    Button {
+                        showFeedbackOptions = true
+                    } label: {
+                        HStack {
+                            Label("问题反馈…", systemImage: "exclamationmark.bubble")
+                            Spacer()
+                            Text("邮件或 GitHub")
+                                .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Section("许可与声明") {
+                    LabeledContent("文档") {
+                        HStack(spacing: 8) {
+                            Button("查看许可证") { openResource(name: "LICENSE", fileExtension: nil) }
+                            Button("第三方声明") {
+                                openResource(name: "THIRD_PARTY_NOTICES", fileExtension: "md")
+                            }
+                        }
+                    }
+                    Text("GPL-3.0-or-later · 本软件不提供任何担保")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
             }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .formStyle(.grouped)
-        .scrollDisabled(true)
         .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: updateService.status) { _, _ in
+            onLayoutChange()
+        }
+        .onChange(of: updateService.availableRelease) { _, _ in
+            onLayoutChange()
+        }
+        .confirmationDialog(
+            "选择反馈方式",
+            isPresented: $showFeedbackOptions,
+            titleVisibility: .visible
+        ) {
+            Button("发送邮件") { openFeedbackEmail() }
+            Button("提交 GitHub Issue") { openGitHubFeedback() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("邮件适合不便公开的信息；GitHub Issue 适合公开追踪的问题和建议。")
+        }
+        .alert(
+            "无法打开反馈渠道",
+            isPresented: Binding(
+                get: { feedbackOpenErrorMessage != nil },
+                set: { if !$0 { feedbackOpenErrorMessage = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(verbatim: feedbackOpenErrorMessage ?? "")
+        }
     }
 
-    private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+    private var updateStatusText: String {
+        switch updateService.status {
+        case .idle:
+            "尚未检查更新"
+        case .checking:
+            "正在检查更新…"
+        case .upToDate:
+            "已是最新版本"
+        case .noStableRelease:
+            "当前没有稳定版本"
+        case let .updateAvailable(version):
+            "发现新版本 \(version.description)"
+        case let .manualFailure(message):
+            "检查更新失败：\(message)"
+        }
+    }
+
+    private var updateStatusSymbol: String {
+        switch updateService.status {
+        case .updateAvailable: "arrow.up.circle.fill"
+        case .manualFailure: "exclamationmark.triangle.fill"
+        case .checking: "arrow.triangle.2.circlepath"
+        default: "checkmark.circle.fill"
+        }
+    }
+
+    private var updateStatusColor: Color {
+        switch updateService.status {
+        case .updateAvailable: .green
+        case .manualFailure: .yellow
+        case .checking, .idle: .secondary
+        default: .green
+        }
+    }
+
+    private func openFeedbackEmail() {
+        let environment = FeedbackEnvironment.current(appVersion: LitheAppVersion.currentString)
+        guard let url = FeedbackSupport.emailURL(for: environment),
+              NSWorkspace.shared.open(url) else {
+            feedbackOpenErrorMessage = "无法打开邮件应用，请手动发送至 \(FeedbackSupport.recipient)。"
+            return
+        }
+    }
+
+    private func openGitHubFeedback() {
+        guard NSWorkspace.shared.open(FeedbackSupport.githubIssueChooserURL) else {
+            feedbackOpenErrorMessage = "无法打开 GitHub，请稍后重试。"
+            return
+        }
     }
 
     private func openResource(name: String, fileExtension: String?) {
         guard let url = Bundle.main.url(forResource: name, withExtension: fileExtension) else { return }
         NSWorkspace.shared.open(url)
+    }
+
+    @ViewBuilder
+    private var aboutAppIcon: some View {
+        if let cgImage = resolvedAppIconCGImage {
+            Image(decorative: cgImage, scale: 2)
+                .resizable()
+                .interpolation(.high)
+        } else {
+            Image(nsImage: resolvedAppIconNSImage)
+                .resizable()
+                .interpolation(.high)
+        }
+    }
+
+    private var resolvedAppIconNSImage: NSImage {
+        if Bundle.main.bundleURL.pathExtension.lowercased() == "app" {
+            return NSImage(named: NSImage.applicationIconName)
+                ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+        }
+        return NSApp?.applicationIconImage
+            ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+    }
+
+    private var resolvedAppIconCGImage: CGImage? {
+        let icon = resolvedAppIconNSImage
+        let appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        var result: CGImage?
+        let resolve = {
+            var rect = NSRect(x: 0, y: 0, width: 256, height: 256)
+            result = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        }
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance(resolve)
+        } else {
+            resolve()
+        }
+        return result
     }
 }
 
@@ -818,8 +1008,12 @@ final class LitheSettingsWindowController: NSWindowController, NSWindowDelegate,
     private let navigation = LitheSettingsNavigation()
     private var hostingView: NSHostingView<LitheSettingsWindowContentView>!
 
-    init(onClose: @escaping () -> Void) {
+    init(
+        initialTab: LitheSettingsTab = .general,
+        onClose: @escaping () -> Void
+    ) {
         self.onClose = onClose
+        self.navigation.selectedTab = initialTab
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: NSSize(width: 460, height: 260)),
             styleMask: [.titled, .closable],

@@ -50,6 +50,7 @@ final class SessionCoordinator: @unchecked Sendable {
     private var activeTrashCount = 0
     private var trashInFlightSourceURLs: Set<URL> = []
     private let onOpenSettings: (() -> Void)?
+    private let onOpenAbout: (() -> Void)?
 
     var hasActiveSession: Bool {
         (!model.items.isEmpty || !model.zipItems.isEmpty || !model.trashRecords.isEmpty)
@@ -59,15 +60,21 @@ final class SessionCoordinator: @unchecked Sendable {
     init(
         fileStore: SessionFileStore? = nil,
         compressionEngine: CompressionEngine = CompressionEngine(),
-        onOpenSettings: (() -> Void)? = nil
+        onOpenSettings: (() -> Void)? = nil,
+        onOpenAbout: (() -> Void)? = nil
     ) throws {
         self.fileStore = try fileStore ?? SessionFileStore()
         self.compressionEngine = compressionEngine
         self.onOpenSettings = onOpenSettings
+        self.onOpenAbout = onOpenAbout
     }
 
     func setSettingsWindowOpen(_ open: Bool) {
         setActivity(.settings, active: open)
+    }
+
+    func setImportantUpdateWindowOpen(_ open: Bool) {
+        setActivity(.updatePrompt, active: open)
     }
 
     func receive(urls: [URL]) {
@@ -348,6 +355,10 @@ final class SessionCoordinator: @unchecked Sendable {
             zip: { [weak self] in self?.createZip() },
             trashAllOriginals: { [weak self] in self?.trashAllEligibleOriginals() },
             undoBannerAction: { [weak self] action in self?.performBannerUndo(action) },
+            openAbout: { [weak self] in
+                self?.resetAutoCloseTimer()
+                self?.onOpenAbout?()
+            },
             openSettings: { [weak self] in
                 self?.resetAutoCloseTimer()
                 self?.onOpenSettings?()

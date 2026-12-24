@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Darwin
 import Foundation
@@ -101,6 +102,11 @@ struct CoreTests {
         try mcpServerHandlesInitializeToolsListAndToolCallsCleanly()
         settingsAIOnboardingPromptEmbedsBundlePaths()
         finderExtensionStatusParserHandlesStatesAndDuplicates()
+        appUpdateModelsParseReleasesScheduleAndNotes()
+        appUpdateServiceManualAutomaticCacheAndImportantPromptWork()
+        feedbackSupportGeneratesLitheEmailAndGitHubURLs()
+        settingsWindowControllerRespectsInitialTabSelection()
+        try inspectorCanvasUsesLayerBackedCGImageAndSkipsZeroViewportScroll()
         print("CoreTests: PASS")
     }
 
@@ -4580,4 +4586,434 @@ struct CoreTests {
             "handoff payload decoder rejects malformed or empty payloads"
         )
     }
+
+    private static func appUpdateModelsParseReleasesScheduleAndNotes() {
+        expect(SemanticVersion(tag: "v1.10.0")! > SemanticVersion(tag: "1.9.9")!, "numeric minor comparison")
+        expect(SemanticVersion(tag: "1.3.1")?.description == "1.3.1", "plain semantic version")
+        expect(SemanticVersion(tag: "v1.3") == nil, "reject incomplete version")
+        expect(SemanticVersion(tag: "v1.3.1-beta") == nil, "reject prerelease tag")
+
+        let releaseJSON = Data(
+            #"{"tag_name":"v1.4.0","html_url":"https://github.com/OM-KEN/Lithe/releases/tag/v1.4.0"}"#.utf8
+        )
+        if case let .release(release) = LatestReleaseParser.parse(statusCode: 200, data: releaseJSON) {
+            expect(release.version == SemanticVersion(tag: "1.4.0"), "release version parsed")
+            expect(!release.isImportantUpdate, "missing body is an ordinary update")
+            expect(release.releaseNotes.isEmpty, "missing body has no release notes")
+        } else {
+            expect(false, "valid latest release response")
+        }
+        expect(LatestReleaseParser.parse(statusCode: 404, data: Data()) == .noStableRelease, "404 means no stable release")
+        expect(LatestReleaseParser.parse(statusCode: 500, data: Data()) == .failure, "server error fails")
+        expect(LatestReleaseParser.parse(statusCode: 200, data: Data("{}".utf8)) == .failure, "malformed response fails")
+        let untrustedHost = Data(
+            #"{"tag_name":"v1.4.0","html_url":"https://example.com/releases/v1.4.0"}"#.utf8
+        )
+        expect(LatestReleaseParser.parse(statusCode: 200, data: untrustedHost) == .failure, "untrusted host fails")
+
+        let marker = AppRelease.importantUpdateMarker
+        let bodies: [(Any, Bool)] = [
+            (NSNull(), false),
+            ("", false),
+            ("Ordinary release notes", false),
+            (marker, true),
+            ("## 修复\n\(marker)\n- 重要修复", true),
+            ("## Fixes\r\n\(marker)\r\n- Important fix", true),
+            ("Inline \(marker)", false),
+            ("\(marker) extra", false),
+            ("<!-- copied:important-update -->", false),
+        ]
+        for (body, isImportant) in bodies {
+            let data = try! JSONSerialization.data(withJSONObject: [
+                "tag_name": "v1.4.0",
+                "html_url": "https://github.com/OM-KEN/Lithe/releases/tag/v1.4.0",
+                "body": body,
+            ])
+            guard case let .release(release) = LatestReleaseParser.parse(statusCode: 200, data: data) else {
+                expect(false, "optional release body must parse")
+                continue
+            }
+            expect(
+                release.isImportantUpdate == isImportant,
+                "only standalone Lithe marker marks an important update"
+            )
+            expect(release.releaseNotes == (body as? String ?? ""), "parser preserves body text")
+        }
+
+        let english = "## What's New\n- English feature.\n\n## Fixes\n- English fix."
+        let chinese = "## 新功能\n- 中文功能。\n\n## 修复\n- 中文修复。"
+        let bilingual = AppRelease(
+            version: SemanticVersion(tag: "1.4.0")!,
+            pageURL: URL(string: "https://github.com/OM-KEN/Lithe/releases/tag/v1.4.0")!,
+            isImportantUpdate: true,
+            releaseNotes: "\(marker)\n\n\(english)\n\n\(chinese)"
+        )
+        expect(bilingual.displayNotes(localization: "zh-Hans") == chinese, "Chinese interface selects Chinese notes")
+        expect(bilingual.displayNotes(localization: "en") == english, "English interface selects English notes")
+        expect(!bilingual.displayNotes(localization: nil).contains(marker), "hidden marker is stripped")
+
+        var utcCalendar = Calendar(identifier: .gregorian)
+        utcCalendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let day1Morning = utcCalendar.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 9, minute: 0))!
+        let day1Night = utcCalendar.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 23, minute: 59, second: 59))!
+        let day2Midnight = utcCalendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 0, minute: 0, second: 1))!
+        let day2Morning = utcCalendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 10, minute: 0))!
+
+        var schedule = AppUpdateSchedule(lastSuccessfulCheck: nil, lastFailedCheck: nil)
+        expect(
+            schedule.shouldRunAutomaticCheck(at: day1Morning, enabled: true, calendar: utcCalendar),
+            "initial automatic check allowed"
+        )
+        schedule.record(.failure, at: day1Morning)
+        expect(
+            !schedule.shouldRunAutomaticCheck(at: day1Morning.addingTimeInterval(3599), enabled: true, calendar: utcCalendar),
+            "failure retry floor throttles within 1 hour"
+        )
+        expect(
+            schedule.shouldRunAutomaticCheck(at: day1Morning.addingTimeInterval(3600), enabled: true, calendar: utcCalendar),
+            "failure does not consume the calendar day quota and retries after 1 hour"
+        )
+        schedule.record(.success, at: day1Morning)
+        expect(
+            !schedule.shouldRunAutomaticCheck(at: day1Night, enabled: true, calendar: utcCalendar),
+            "same calendar day skips subsequent automatic checks"
+        )
+        expect(
+            schedule.shouldRunAutomaticCheck(at: day2Midnight, enabled: true, calendar: utcCalendar),
+            "crossing into the next calendar day allows a fresh automatic check"
+        )
+        expect(
+            !schedule.shouldRunAutomaticCheck(at: day2Morning, enabled: false, calendar: utcCalendar),
+            "disabled toggle stops schedule even on a new day"
+        )
+    }
+
+    @MainActor
+    private static func appUpdateServiceManualAutomaticCacheAndImportantPromptWork() {
+        var suites: [String] = []
+        defer {
+            for suite in suites {
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+            }
+        }
+
+        func makeDefaults() -> UserDefaults {
+            let suite = "com.lithe.update-tests.\(UUID().uuidString)"
+            suites.append(suite)
+            let defaults = UserDefaults(suiteName: suite)!
+            defaults.removePersistentDomain(forName: suite)
+            return defaults
+        }
+
+        func makeSession() -> URLSession {
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [MockUpdateURLProtocol.self]
+            configuration.urlCache = nil
+            return URLSession(configuration: configuration)
+        }
+
+        let currentVersion = SemanticVersion(tag: "1.3.1")!
+        func makeService(
+            defaults: UserDefaults,
+            calendar: Calendar = .current,
+            nowProvider: @escaping () -> Date = Date.init
+        ) -> AppUpdateService {
+            AppUpdateService(
+                defaults: defaults,
+                session: makeSession(),
+                calendar: calendar,
+                nowProvider: nowProvider,
+                currentVersionProvider: { currentVersion }
+            )
+        }
+
+        func waitUntil(timeout: TimeInterval = 2, _ condition: @escaping () -> Bool) {
+            let deadline = Date().addingTimeInterval(timeout)
+            while !condition(), Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+
+        func releaseJSON(version: String = "1.4.0", body: String? = nil) -> Data {
+            var response: [String: Any] = [
+                "tag_name": "v\(version)",
+                "html_url": "https://github.com/OM-KEN/Lithe/releases/tag/v\(version)",
+            ]
+            if let body { response["body"] = body }
+            return try! JSONSerialization.data(withJSONObject: response)
+        }
+
+        // 1. Automatic disabled skips background check, preserves manual check
+        let disabledDefaults = makeDefaults()
+        disabledDefaults.set(false, forKey: AppUpdateService.automaticRemindersKey)
+        MockUpdateURLProtocol.reset(response: .http(404))
+        let disabledService = makeService(defaults: disabledDefaults)
+        disabledService.startAutomaticChecks()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        expect(MockUpdateURLProtocol.requestCount == 0, "automatic off must not send background request")
+        disabledService.checkManually()
+        waitUntil { disabledService.status == .noStableRelease }
+        expect(MockUpdateURLProtocol.requestCount == 1, "manual check still works when automatic reminders are off")
+        disabledService.stopForTesting()
+
+        // 2. Background error stays silent; manual error is visible
+        MockUpdateURLProtocol.reset(response: .failure(URLError(.notConnectedToInternet)))
+        let silentService = makeService(defaults: makeDefaults())
+        silentService.startAutomaticChecks()
+        waitUntil { MockUpdateURLProtocol.requestCount == 1 }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        if case .manualFailure = silentService.status {
+            expect(false, "background error must not expose manualFailure")
+        }
+        MockUpdateURLProtocol.reset(response: .failure(URLError(.timedOut)))
+        silentService.checkManually()
+        waitUntil {
+            if case .manualFailure = silentService.status { return true }
+            return false
+        }
+        if case .manualFailure = silentService.status {} else {
+            expect(false, "manual error must be surfaced to the user")
+        }
+        silentService.stopForTesting()
+
+        // 3. Cache restores across instances and clears on up-to-date or 404
+        let cacheDefaults = makeDefaults()
+        MockUpdateURLProtocol.reset(response: .http(200, releaseJSON(version: "1.4.0")))
+        let firstService = makeService(defaults: cacheDefaults)
+        firstService.checkManually()
+        waitUntil { firstService.availableRelease?.version == SemanticVersion(tag: "1.4.0") }
+        firstService.stopForTesting()
+
+        MockUpdateURLProtocol.reset(response: .http(500))
+        let restored = makeService(defaults: cacheDefaults)
+        expect(restored.availableRelease?.version == SemanticVersion(tag: "1.4.0"), "cached release restores across instances")
+        expect(restored.status == .updateAvailable(SemanticVersion(tag: "1.4.0")!), "cached status restores")
+        expect(restored.showsUpdateIndicator, "indicator reflects cached update while enabled")
+        var emissionCount = 0
+        let cancellable = restored.objectWillChange.sink { emissionCount += 1 }
+        restored.setAutomaticRemindersEnabled(false)
+        expect(emissionCount > 0 && !restored.showsUpdateIndicator, "toggling reminders off updates indicator and publishes change")
+        withExtendedLifetime(cancellable) {}
+
+        MockUpdateURLProtocol.reset(response: .http(200, releaseJSON(version: "1.3.1")))
+        restored.checkManually()
+        waitUntil { restored.status == .upToDate }
+        expect(restored.availableRelease == nil, "up-to-date clears available release")
+        restored.stopForTesting()
+
+        let afterUpToDate = makeService(defaults: cacheDefaults)
+        expect(afterUpToDate.availableRelease == nil, "up-to-date clears persisted release cache")
+        afterUpToDate.stopForTesting()
+
+        // 4. Important update prompts once per version automatically, never on manual check
+        let importantDefaults = makeDefaults()
+        let importantBody = "\(AppRelease.importantUpdateMarker)\n## 修复\n- 关键修复。"
+        MockUpdateURLProtocol.reset(response: .http(200, releaseJSON(version: "1.5.0", body: importantBody)))
+        let manualImportantService = makeService(defaults: importantDefaults)
+        var shownVersions: [SemanticVersion] = []
+        manualImportantService.installImportantUpdatePresenter { shownVersions.append($0.version); return true }
+        manualImportantService.checkManually()
+        waitUntil { manualImportantService.availableRelease?.version == SemanticVersion(tag: "1.5.0") }
+        expect(shownVersions.isEmpty, "manual check does not open the automatic important update window")
+        manualImportantService.startAutomaticChecks()
+        expect(shownVersions == [SemanticVersion(tag: "1.5.0")!], "cached important release opens once when automatic checks start")
+        manualImportantService.startAutomaticChecks()
+        expect(shownVersions.count == 1, "same important release does not prompt twice")
+        manualImportantService.stopForTesting()
+
+        // 5. Automatic checks run at most once per calendar day across launches
+        var testCalendar = Calendar(identifier: .gregorian)
+        testCalendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let day1Launch1 = testCalendar.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 21, minute: 0))!
+        let day1Launch2 = testCalendar.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 22, minute: 30))!
+        let day2Launch = testCalendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 9, minute: 30))!
+
+        let dailyDefaults = makeDefaults()
+        MockUpdateURLProtocol.reset(response: .http(200, releaseJSON(version: "1.3.1")))
+        let firstLaunch = makeService(
+            defaults: dailyDefaults,
+            calendar: testCalendar,
+            nowProvider: { day1Launch1 }
+        )
+        firstLaunch.startAutomaticChecks()
+        waitUntil { MockUpdateURLProtocol.requestCount == 1 }
+        waitUntil { firstLaunch.status == .upToDate }
+        firstLaunch.stopForTesting()
+
+        let sameDayLaunch = makeService(
+            defaults: dailyDefaults,
+            calendar: testCalendar,
+            nowProvider: { day1Launch2 }
+        )
+        sameDayLaunch.startAutomaticChecks()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.08))
+        expect(MockUpdateURLProtocol.requestCount == 1, "second launch on the same calendar day skips automatic check")
+        sameDayLaunch.stopForTesting()
+
+        MockUpdateURLProtocol.reset(response: .http(200, releaseJSON(version: "1.4.0")))
+        let nextDayLaunch = makeService(
+            defaults: dailyDefaults,
+            calendar: testCalendar,
+            nowProvider: { day2Launch }
+        )
+        nextDayLaunch.startAutomaticChecks()
+        waitUntil { nextDayLaunch.availableRelease?.version == SemanticVersion(tag: "1.4.0") }
+        expect(MockUpdateURLProtocol.requestCount == 1, "first launch on the next calendar day checks again")
+        nextDayLaunch.stopForTesting()
+    }
+
+    private static func feedbackSupportGeneratesLitheEmailAndGitHubURLs() {
+        let environment = FeedbackEnvironment(
+            appVersion: "1.3.1",
+            macOSVersion: "26.6.0",
+            architecture: "Apple Silicon"
+        )
+        let url = FeedbackSupport.emailURL(for: environment)
+        let components = url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+        let query = Dictionary(uniqueKeysWithValues: (components?.queryItems ?? []).map {
+            ($0.name, $0.value ?? "")
+        })
+
+        expect(components?.scheme == "mailto", "feedback email uses mailto scheme")
+        expect(components?.path == FeedbackSupport.recipient, "feedback email targets support inbox")
+        expect(
+            query["subject"] == "[Lithe][问题反馈] v1.3.1",
+            "feedback subject identifies Lithe and its version"
+        )
+        expect(query["body"]?.contains("Lithe 版本：1.3.1") == true, "feedback body includes Lithe version")
+        expect(query["body"]?.contains("macOS 版本：26.6.0") == true, "feedback body includes macOS version")
+        expect(query["body"]?.contains("芯片架构：Apple Silicon") == true, "feedback body includes architecture")
+        expect(
+            query["body"]?.contains("不包含图片内容、文件路径、设置或日志。") == true,
+            "feedback body clarifies privacy boundaries"
+        )
+        expect(
+            FeedbackSupport.githubIssueChooserURL.absoluteString
+                == "https://github.com/OM-KEN/Lithe/issues/new/choose",
+            "GitHub feedback targets Lithe issue chooser"
+        )
+    }
+
+    @MainActor
+    private static func settingsWindowControllerRespectsInitialTabSelection() {
+        let controller = LitheSettingsWindowController(initialTab: .about) {}
+        expect(
+            controller.window?.title == LitheSettingsTab.about.title
+                && controller.window?.toolbar?.selectedItemIdentifier
+                    == LitheSettingsTab.about.toolbarItemIdentifier,
+            "settings window can open directly on the About tab"
+        )
+        controller.selectTab(.resize, animated: false)
+        expect(
+            controller.window?.title == LitheSettingsTab.resize.title
+                && controller.window?.toolbar?.selectedItemIdentifier
+                    == LitheSettingsTab.resize.toolbarItemIdentifier,
+            "settings window switches tabs and toolbar selection cleanly"
+        )
+        controller.close()
+    }
+
+    @MainActor
+    private static func inspectorCanvasUsesLayerBackedCGImageAndSkipsZeroViewportScroll() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheInspectorLayer-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let imageURL = base.appendingPathComponent("sample.png")
+        try makeTestPNG(at: imageURL, transparent: true, frameCount: 1)
+
+        let group = SynchronizedViewportGroup()
+        let canvas = InspectorCanvasView(frame: .zero)
+        canvas.viewportGroup = group
+        canvas.update(
+            url: imageURL,
+            displaySize: NSSize(width: 1024, height: 1024),
+            background: .transparent,
+            isSelected: true,
+            onSelect: {}
+        )
+        group.register(canvas)
+
+        guard let scrollView = canvas.subviews.first as? InspectorZoomScrollView,
+              let clipView = scrollView.contentView as? InspectorCenteringClipView,
+              let docView = scrollView.documentView as? InspectorImageDocumentView else {
+            expect(false, "inspector canvas exposes scroll, clip, and document views")
+            return
+        }
+        expect(
+            clipView.bounds.origin == .zero,
+            "zero-sized canvas must not pre-scroll to document midpoint before layout"
+        )
+        expect(
+            docView.wantsLayer && docView.wantsUpdateLayer && docView.cgImage != nil,
+            "inspector document view renders CGImage directly via CALayer without CPU draw tiling"
+        )
+
+        canvas.frame = NSRect(x: 0, y: 0, width: 587, height: 618)
+        canvas.layoutSubtreeIfNeeded()
+        expect(
+            abs(canvas.viewportState.centerX - 0.5) < 0.01
+                && abs(canvas.viewportState.centerY - 0.5) < 0.01,
+            "first non-zero layout immediately centers the image"
+        )
+    }
+}
+
+private final class MockUpdateURLProtocol: URLProtocol {
+    struct Response {
+        let statusCode: Int?
+        let data: Data
+        let error: Error?
+
+        static func http(_ statusCode: Int, _ data: Data = Data()) -> Response {
+            Response(statusCode: statusCode, data: data, error: nil)
+        }
+
+        static func failure(_ error: Error) -> Response {
+            Response(statusCode: nil, data: Data(), error: error)
+        }
+    }
+
+    private static let lock = NSLock()
+    private static var response = Response.http(404)
+    private static var count = 0
+
+    static var requestCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return count
+    }
+
+    static func reset(response: Response) {
+        lock.lock()
+        self.response = response
+        count = 0
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        Self.count += 1
+        let response = Self.response
+        Self.lock.unlock()
+
+        if let error = response.error {
+            client?.urlProtocol(self, didFailWithError: error)
+            return
+        }
+        let httpResponse = HTTPURLResponse(
+            url: request.url!,
+            statusCode: response.statusCode!,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: httpResponse, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: response.data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

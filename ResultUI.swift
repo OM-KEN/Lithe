@@ -14,6 +14,7 @@ struct ResultActions {
     let zip: () -> Void
     let trashAllOriginals: () -> Void
     let undoBannerAction: (BannerUndoAction) -> Void
+    let openAbout: () -> Void
     let openSettings: () -> Void
     let close: () -> Void
     let revealURL: (URL) -> Void
@@ -77,9 +78,14 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     private var targetPanelHeight = ResultPanelHeightPolicy.compactHeight
     var visibleFrame: NSRect? { resolvedVisibleFrame() }
 
-    init(model: SessionModel, actions: ResultActions) {
+    init(
+        model: SessionModel,
+        actions: ResultActions,
+        updateService: AppUpdateService? = nil
+    ) {
         self.model = model
         self.actions = actions
+        let resolvedUpdateService = updateService ?? .shared
         panel = LitheResultPanel(
             contentRect: NSRect(origin: .zero, size: Self.contentSize),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -92,6 +98,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
                 model: model,
                 actions: actions,
                 scrollController: scrollController,
+                updateService: resolvedUpdateService,
                 onScrollExpandRequested: { bridge.onScrollExpandRequested?() },
                 onLayoutMetricsChanged: { bridge.onLayoutMetricsChanged?() },
                 onAnimationVisibilityChanged: { bridge.onAnimationVisibilityChanged?($0) }
@@ -362,6 +369,7 @@ struct ResultView: View {
     let model: SessionModel
     let actions: ResultActions
     fileprivate let scrollController: ResultScrollController
+    @ObservedObject var updateService: AppUpdateService
     var onScrollExpandRequested: () -> Void = {}
     var onLayoutMetricsChanged: () -> Void = {}
     var onAnimationVisibilityChanged: (Bool) -> Void = { _ in }
@@ -650,6 +658,15 @@ struct ResultView: View {
             Spacer(minLength: 4)
             ResultGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
+                    if updateService.showsUpdateIndicator {
+                        headerIconButton(
+                            symbol: "arrow.up",
+                            help: updateIndicatorHelpText,
+                            prominent: true,
+                            prominentColor: Color(nsColor: .systemGreen),
+                            action: actions.openAbout
+                        )
+                    }
                     headerIconButton(
                         symbol: "gearshape",
                         help: "设置",
@@ -664,6 +681,13 @@ struct ResultView: View {
             }
         }
         .frame(height: 32)
+    }
+
+    private var updateIndicatorHelpText: String {
+        if let version = updateService.availableRelease?.version.description {
+            return "发现新版本 \(version)，点击查看更新"
+        }
+        return "发现新版本，点击查看更新"
     }
 
     private var toolbar: some View {
@@ -709,13 +733,16 @@ struct ResultView: View {
     private func headerIconButton(
         symbol: String,
         help: String,
+        prominent: Bool = false,
+        prominentColor: Color? = nil,
         action: @escaping () -> Void
     ) -> some View {
         ResultCircularGlassButton(
             symbol: symbol,
             symbolSize: 14.5,
             diameter: 32,
-            prominent: false,
+            prominent: prominent,
+            prominentColor: prominentColor,
             disabled: false,
             role: nil,
             action: action
@@ -1692,6 +1719,7 @@ private struct ResultCircularGlassButton: View {
     let symbolSize: CGFloat
     let diameter: CGFloat
     let prominent: Bool
+    var prominentColor: Color? = nil
     let disabled: Bool
     let role: ButtonRole?
     let action: () -> Void
@@ -1718,7 +1746,7 @@ private struct ResultCircularGlassButton: View {
                     if prominent && !disabled {
                         Circle()
                             .fill(
-                                Color(nsColor: .controlAccentColor)
+                                (prominentColor ?? Color(nsColor: .controlAccentColor))
                                     .opacity(colorScheme == .dark ? 0.56 : 0.90)
                             )
                     }
@@ -1752,6 +1780,7 @@ private struct ResultCircularGlassButton: View {
             }
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.circle)
+            .resultProminentTint(prominentColor)
             .disabled(disabled)
         } else {
             Button(role: role, action: action) {
@@ -1802,6 +1831,15 @@ extension View {
     fileprivate func resultDestructiveTint(_ active: Bool) -> some View {
         if active {
             self.foregroundStyle(.red)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    fileprivate func resultProminentTint(_ color: Color?) -> some View {
+        if let color {
+            self.tint(color)
         } else {
             self
         }
