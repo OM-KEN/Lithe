@@ -361,7 +361,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
 struct ResultView: View {
     let model: SessionModel
     let actions: ResultActions
-    fileprivate var scrollController = ResultScrollController()
+    fileprivate let scrollController: ResultScrollController
     var onScrollExpandRequested: () -> Void = {}
     var onLayoutMetricsChanged: () -> Void = {}
     var onAnimationVisibilityChanged: (Bool) -> Void = { _ in }

@@ -100,6 +100,7 @@ struct CoreTests {
         try headlessSessionCleanupRespectsActiveFlockAndManifest()
         try mcpServerHandlesInitializeToolsListAndToolCallsCleanly()
         settingsAIOnboardingPromptEmbedsBundlePaths()
+        finderExtensionStatusParserHandlesStatesAndDuplicates()
         print("CoreTests: PASS")
     }
 
@@ -4490,6 +4491,93 @@ struct CoreTests {
                 && !prompt.contains("Lithe.app//Contents")
                 && !prompt.contains("open -a Lithe"),
             "AI onboarding prompt embeds normalized bundle paths and online guide URL"
+        )
+    }
+
+    private static func finderExtensionStatusParserHandlesStatesAndDuplicates() {
+        let bundleID = FinderExtensionManager.bundleIdentifier
+        let expectedPath = "/Applications/Lithe.app/Contents/PlugIns/LitheFinderSync.appex"
+        let duplicateOutput = """
+        +    \(bundleID)(1.2.0)\tAAA-111\t2026-12-24 06:00:00 +0000\t/Users/dev/Lithe/.build/Lithe.app/Contents/PlugIns/LitheFinderSync.appex
+        -    \(bundleID)(1.2.0)\tBBB-222\t2026-12-24 06:01:00 +0000\t\(expectedPath)
+         (2 plug-ins)
+        """
+        expect(
+            FinderExtensionStatusParser.parse(
+                output: duplicateOutput,
+                bundleIdentifier: bundleID,
+                expectedBundlePath: expectedPath
+            ) == .disabled,
+            "parser prefers exact expected bundle path when duplicates exist"
+        )
+
+        let enabledOutput = """
+        +    \(bundleID)(1.2.0)\tBBB-222\t2026-12-24 06:01:00 +0000\t\(expectedPath)
+         (1 plug-in)
+        """
+        expect(
+            FinderExtensionStatusParser.parse(
+                output: enabledOutput,
+                bundleIdentifier: bundleID,
+                expectedBundlePath: expectedPath
+            ) == .enabled,
+            "parser maps + flag to enabled"
+        )
+
+        let debuggerAndSuperseded = """
+        =    \(bundleID)(1.1.0)\tCCC-333\t2026-12-20 00:00:00 +0000\t/Old/Lithe.app/Contents/PlugIns/LitheFinderSync.appex
+        !    \(bundleID)(1.2.0)\tDDD-444\t2026-12-24 06:02:00 +0000\t/Other/Lithe.app/Contents/PlugIns/LitheFinderSync.appex
+        """
+        expect(
+            FinderExtensionStatusParser.parse(
+                output: debuggerAndSuperseded,
+                bundleIdentifier: bundleID,
+                expectedBundlePath: expectedPath
+            ) == .disabled,
+            "parser does not treat superseded or debugger-only entries as enabled"
+        )
+
+        let unrelatedOutput = """
+        +    com.aone.keka.KekaFinderIntegration(1.6.8)\tEEE-555\t2026-12-16 13:46:04 +0000\t/Applications/Keka.app/Contents/PlugIns/KekaFinderIntegration.appex
+         (1 plug-in)
+        """
+        expect(
+            FinderExtensionStatusParser.parse(
+                output: unrelatedOutput,
+                bundleIdentifier: bundleID,
+                expectedBundlePath: expectedPath
+            ) == .notRegistered,
+            "parser ignores unrelated FinderSync extensions"
+        )
+
+        let noFlagOutput = """
+             \(bundleID)(1.2.0)\tFFF-666\t2026-12-24 06:50:45 +0000\t\(expectedPath)
+         (1 plug-in)
+        """
+        expect(
+            FinderExtensionStatusParser.parse(
+                output: noFlagOutput,
+                bundleIdentifier: bundleID,
+                expectedBundlePath: expectedPath
+            ) == .disabled,
+            "parser maps pluginkit no-flag entry to disabled"
+        )
+
+        let validPayload = FinderExtensionHandoffPayload.decode(
+            from: #"{"id":"req-1","paths":["/tmp/a.png","relative.png","/tmp/b.jpg"]}"#
+        )
+        expect(
+            validPayload == FinderExtensionHandoffPayload(
+                id: "req-1",
+                paths: ["/tmp/a.png", "/tmp/b.jpg"]
+            ),
+            "handoff payload decoder keeps only absolute paths"
+        )
+        expect(
+            FinderExtensionHandoffPayload.decode(from: #"{"id":"","paths":["/tmp/a.png"]}"#) == nil
+                && FinderExtensionHandoffPayload.decode(from: #"{"id":"req-2","paths":["rel.png"]}"#) == nil
+                && FinderExtensionHandoffPayload.decode(from: "not-json") == nil,
+            "handoff payload decoder rejects malformed or empty payloads"
         )
     }
 }

@@ -107,6 +107,10 @@ struct LitheGeneralSettingsTab: View {
     @State private var showingTrashConfirmation = false
     @State private var didCopyAIPrompt = false
     @State private var copyFeedbackTask: Task<Void, Never>?
+    @State private var finderExtensionStatus: FinderExtensionStatus = .notRegistered
+    @State private var isUpdatingFinderExtension = false
+    @State private var finderExtensionNeedsManualSetup = false
+    @State private var finderExtensionMessage: String?
 
     var body: some View {
         Form {
@@ -182,6 +186,34 @@ struct LitheGeneralSettingsTab: View {
                 }
             }
 
+            Section("访达") {
+                Toggle(
+                    "在右键菜单显示「用 Lithe 压缩」",
+                    isOn: Binding(
+                        get: { finderExtensionStatus.isEnabled },
+                        set: { setFinderExtensionEnabled($0) }
+                    )
+                )
+                .disabled(isUpdatingFinderExtension || finderExtensionStatus == .unavailable)
+
+                if let finderExtensionNotice {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(finderExtensionNotice)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if finderExtensionNeedsManualSetup || isFinderExtensionError {
+                            Button("打开系统设置…") {
+                                FinderExtensionManager.shared.openSystemSettings()
+                            }
+                            .buttonStyle(.link)
+                            .font(.system(size: 12))
+                        }
+                    }
+                }
+            }
+
             Section("AI 与命令行") {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 12) {
@@ -212,6 +244,24 @@ struct LitheGeneralSettingsTab: View {
         .fixedSize(horizontal: false, vertical: true)
         .onChange(of: fixedOutputDirectory) { _, _ in
             onLayoutChange()
+        }
+        .onChange(of: finderExtensionStatus) { _, _ in
+            onLayoutChange()
+        }
+        .onChange(of: finderExtensionNeedsManualSetup) { _, _ in
+            onLayoutChange()
+        }
+        .onChange(of: finderExtensionMessage) { _, _ in
+            onLayoutChange()
+        }
+        .onAppear {
+            refreshFinderExtensionStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshFinderExtensionStatus()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .litheFinderExtensionStatusDidChange)) { _ in
+            refreshFinderExtensionStatus()
         }
         .onDisappear {
             resetCopyFeedback()
@@ -267,6 +317,91 @@ struct LitheGeneralSettingsTab: View {
         copyFeedbackTask?.cancel()
         copyFeedbackTask = nil
         didCopyAIPrompt = false
+    }
+
+    private var isFinderExtensionError: Bool {
+        if case .error = finderExtensionStatus {
+            return true
+        }
+        return false
+    }
+
+    private var finderExtensionNotice: String? {
+        if let finderExtensionMessage {
+            return finderExtensionMessage
+        }
+        switch finderExtensionStatus {
+        case .enabled, .disabled, .notRegistered:
+            return nil
+        case .unavailable:
+            return "当前构建未包含访达扩展插件。"
+        case let .error(message):
+            return "无法读取访达扩展状态：\(message)"
+        }
+    }
+
+    private func refreshFinderExtensionStatus() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let status = FinderExtensionManager.shared.currentStatus()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    finderExtensionStatus = status
+                    if status.isEnabled {
+                        finderExtensionNeedsManualSetup = false
+                        finderExtensionMessage = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func setFinderExtensionEnabled(_ enabled: Bool) {
+        guard !isUpdatingFinderExtension else { return }
+        isUpdatingFinderExtension = true
+        finderExtensionMessage = nil
+        finderExtensionNeedsManualSetup = false
+        UserDefaults.standard.set(true, forKey: LitheDefaults.finderExtensionPromptSeen)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            if enabled {
+                let outcome = FinderExtensionManager.shared.enable()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        isUpdatingFinderExtension = false
+                        switch outcome {
+                        case .enabled:
+                            finderExtensionStatus = .enabled
+                            finderExtensionNeedsManualSetup = false
+                            finderExtensionMessage = nil
+                        case .needsManualEnablement:
+                            finderExtensionStatus = .disabled
+                            finderExtensionNeedsManualSetup = true
+                            finderExtensionMessage = "未能自动开启，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。"
+                        case .unavailable:
+                            finderExtensionStatus = .unavailable
+                            finderExtensionNeedsManualSetup = false
+                            finderExtensionMessage = nil
+                        case let .failed(message):
+                            finderExtensionStatus = .error(message)
+                            finderExtensionNeedsManualSetup = true
+                            finderExtensionMessage = "开启失败：\(message)"
+                        }
+                    }
+                }
+            } else {
+                let status = FinderExtensionManager.shared.disable()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        isUpdatingFinderExtension = false
+                        finderExtensionStatus = status
+                        finderExtensionNeedsManualSetup = status.isEnabled
+                        finderExtensionMessage = status.isEnabled
+                            ? "未能自动关闭，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中取消勾选。"
+                            : nil
+                    }
+                }
+            }
+        }
     }
 }
 

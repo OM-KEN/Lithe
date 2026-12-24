@@ -18,6 +18,12 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
     private var coordinator: SessionCoordinator?
     private var pendingURLs: [URL] = []
     private var settingsController: LitheSettingsWindowController?
+    private var isCheckingFinderExtensionPrompt = false
+    private var isPresentingFinderExtensionPrompt = false
+    private var finderHandoffObserver: NSObjectProtocol?
+    private var handledFinderRequestIDs: Set<String> = []
+    private var handledFinderRequestOrder: [String] = []
+    private var didReceiveFinderHandoff = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -29,6 +35,7 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        registerFinderHandoffObserver()
         do {
             let coordinator = try SessionCoordinator(onOpenSettings: { [weak self] in
                 self?.showSettings()
@@ -38,8 +45,16 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
                 coordinator.receive(urls: pendingURLs)
                 pendingURLs.removeAll()
             } else {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                    guard let self, self.coordinator?.hasActiveSession != true else { return }
+                DistributedNotificationCenter.default().postNotificationName(
+                    .litheFinderSyncReady,
+                    object: nil,
+                    userInfo: nil,
+                    deliverImmediately: true
+                )
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    guard let self,
+                          !self.didReceiveFinderHandoff,
+                          self.coordinator?.hasActiveSession != true else { return }
                     self.showSettings()
                 }
             }
@@ -68,8 +83,56 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let finderHandoffObserver {
+            DistributedNotificationCenter.default().removeObserver(finderHandoffObserver)
+            self.finderHandoffObserver = nil
+        }
         coordinator?.prepareForTermination()
         return .terminateNow
+    }
+
+    private func registerFinderHandoffObserver() {
+        guard finderHandoffObserver == nil else { return }
+        finderHandoffObserver = DistributedNotificationCenter.default().addObserver(
+            forName: .litheFinderSyncCompress,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let jsonString = notification.object as? String else { return }
+            Task { @MainActor [weak self] in
+                self?.handleFinderHandoff(jsonString)
+            }
+        }
+    }
+
+    private func handleFinderHandoff(_ jsonString: String) {
+        guard let payload = FinderExtensionHandoffPayload.decode(from: jsonString) else {
+            return
+        }
+        DistributedNotificationCenter.default().postNotificationName(
+            .litheFinderSyncAck,
+            object: payload.id,
+            userInfo: nil,
+            deliverImmediately: true
+        )
+        guard handledFinderRequestIDs.insert(payload.id).inserted else {
+            return
+        }
+        handledFinderRequestOrder.append(payload.id)
+        if handledFinderRequestOrder.count > 128,
+           let oldest = handledFinderRequestOrder.first {
+            handledFinderRequestOrder.removeFirst()
+            handledFinderRequestIDs.remove(oldest)
+        }
+
+        didReceiveFinderHandoff = true
+        let urls = payload.paths.map { URL(fileURLWithPath: $0) }
+        if let coordinator {
+            coordinator.receive(urls: urls)
+            settingsController?.close()
+        } else {
+            pendingURLs.append(contentsOf: urls)
+        }
     }
 
     private func showSettings() {
@@ -77,6 +140,7 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
             coordinator?.setSettingsWindowOpen(true)
             NSApp.activate(ignoringOtherApps: true)
             settingsController.window?.makeKeyAndOrderFront(nil)
+            maybePromptForFinderExtension()
             return
         }
         let controller = LitheSettingsWindowController { [weak self] in
@@ -91,5 +155,110 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
         coordinator?.setSettingsWindowOpen(true)
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
+        maybePromptForFinderExtension()
+    }
+
+    private func maybePromptForFinderExtension() {
+        guard !UserDefaults.standard.bool(forKey: LitheDefaults.finderExtensionPromptSeen),
+              !isCheckingFinderExtensionPrompt,
+              !isPresentingFinderExtensionPrompt,
+              FinderExtensionManager.shared.hasBundledExtension() else {
+            return
+        }
+        isCheckingFinderExtensionPrompt = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let status = FinderExtensionManager.shared.currentStatus()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isCheckingFinderExtensionPrompt = false
+                    guard !UserDefaults.standard.bool(forKey: LitheDefaults.finderExtensionPromptSeen),
+                          !self.isPresentingFinderExtensionPrompt else {
+                        return
+                    }
+                    if status == .enabled {
+                        UserDefaults.standard.set(true, forKey: LitheDefaults.finderExtensionPromptSeen)
+                        return
+                    }
+                    guard status == .disabled || status == .notRegistered,
+                          let window = self.settingsController?.window,
+                          window.isVisible else {
+                        return
+                    }
+                    self.presentFinderExtensionPrompt(on: window)
+                }
+            }
+        }
+    }
+
+    private func presentFinderExtensionPrompt(on window: NSWindow) {
+        isPresentingFinderExtensionPrompt = true
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "在访达右键菜单中添加「用 Lithe 压缩」？"
+        alert.informativeText = "开启后，在访达中选中支持的图片右键即可直接压缩。可在设置中关闭。"
+        alert.addButton(withTitle: "开启")
+        alert.addButton(withTitle: "暂不")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isPresentingFinderExtensionPrompt = false
+                UserDefaults.standard.set(true, forKey: LitheDefaults.finderExtensionPromptSeen)
+                guard response == .alertFirstButtonReturn else { return }
+                self.enableFinderExtensionFromPrompt(on: window)
+            }
+        }
+    }
+
+    private func enableFinderExtensionFromPrompt(on window: NSWindow) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let outcome = FinderExtensionManager.shared.enable()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self,
+                          self.settingsController?.window === window,
+                          window.isVisible else {
+                        return
+                    }
+                    switch outcome {
+                    case .enabled, .unavailable:
+                        return
+                    case let .needsManualEnablement(detail):
+                        self.presentManualFinderExtensionAlert(
+                            on: window,
+                            message: "未能自动开启访达扩展",
+                            detail: detail.map { "\($0)\n\n请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。" }
+                                ?? "请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。"
+                        )
+                    case let .failed(message):
+                        self.presentManualFinderExtensionAlert(
+                            on: window,
+                            message: "开启访达扩展失败",
+                            detail: "\(message)\n\n你也可以在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动开启。"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func presentManualFinderExtensionAlert(
+        on window: NSWindow,
+        message: String,
+        detail: String
+    ) {
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = message
+        alert.informativeText = detail
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "好")
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn {
+                Task { @MainActor in
+                    FinderExtensionManager.shared.openSystemSettings()
+                }
+            }
+        }
     }
 }

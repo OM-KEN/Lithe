@@ -32,7 +32,8 @@ verify_tool_binary() {
         echo "缺少必需工具或工具不可执行: $executable" >&2
         exit 1
     fi
-    lipo "$executable" -verify_arch arm64 x86_64
+    lipo "$executable" -verify_arch arm64
+    lipo "$executable" -verify_arch x86_64
     verify_system_dependencies "$executable"
 }
 
@@ -55,6 +56,7 @@ swiftc -parse-as-library \
     FileLifecycle.swift \
     ToolRunner.swift \
     CompressionEngine.swift \
+    FinderExtensionManager.swift \
     HeadlessCompression.swift \
     LitheMCPServer.swift \
     SessionModel.swift \
@@ -65,6 +67,7 @@ swiftc -parse-as-library \
     Tests/CoreTests.swift \
     -framework AppKit \
     -framework SwiftUI \
+    -framework FinderSync \
     -framework CryptoKit \
     -framework CoreImage \
     -framework ImageIO \
@@ -90,7 +93,7 @@ swiftc \
     -framework CryptoKit \
     -o .build/tests/lithe
 
-ui_deps=$(otool -L .build/tests/lithe | grep -E '/(AppKit|SwiftUI|MetalKit)\.framework/' || true)
+ui_deps=$(otool -L .build/tests/lithe | grep -E '/(AppKit|SwiftUI|MetalKit|FinderSync)\.framework/' || true)
 if [[ -n "$ui_deps" ]]; then
     echo "CLI 测试二进制不应链接 UI 框架: $ui_deps" >&2
     exit 1

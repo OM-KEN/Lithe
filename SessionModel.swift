@@ -36,6 +36,7 @@ enum LitheDefaults {
     static let resizeReminderFileSizeEnabled = "resizeReminderFileSizeEnabled"
     static let resizeReminderFileSizeMB = "resizeReminderFileSizeMB"
     static let resizeQuickPresetsData = "resizeQuickPresetsData"
+    static let finderExtensionPromptSeen = "finderExtensionPromptSeen"
 
     static func register() {
         UserDefaults.standard.register(defaults: [
@@ -49,6 +50,7 @@ enum LitheDefaults {
             resizeReminderHeightPixels: ResizeReminderPreferences.defaultHeightThresholdPixels,
             resizeReminderFileSizeEnabled: true,
             resizeReminderFileSizeMB: ResizeReminderPreferences.defaultFileSizeThresholdMB,
+            finderExtensionPromptSeen: false,
         ])
     }
 

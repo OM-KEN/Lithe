@@ -3,13 +3,21 @@ set -euo pipefail
 
 APP_NAME="Lithe"
 HELPER_NAME="lithe"
+EXTENSION_NAME="LitheFinderSync"
 BUILD_DIR=".build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
 HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
+PLUGINS_DIR="$APP_BUNDLE/Contents/PlugIns"
+APPEX_BUNDLE="$PLUGINS_DIR/$EXTENSION_NAME.appex"
+APPEX_MACOS_DIR="$APPEX_BUNDLE/Contents/MacOS"
 RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
 APP_EXECUTABLE="$(pwd -P)/$MACOS_DIR/$APP_NAME"
 HELPER_EXECUTABLE="$(pwd -P)/$HELPERS_DIR/$HELPER_NAME"
+EXTENSION_EXECUTABLE="$(pwd -P)/$APPEX_MACOS_DIR/$EXTENSION_NAME"
+EXTENSION_SOURCE="FinderSyncExtension/FinderSync.swift"
+EXTENSION_PLIST="FinderSyncExtension/Info.plist"
+EXTENSION_ENTITLEMENTS="FinderSyncExtension/FinderSync.entitlements"
 AI_SETUP_DOC="docs/ai-setup.md"
 AI_SKILL_DOC="skills/lithe/SKILL.md"
 VERSION=$(tr -d '[:space:]' < VERSION)
@@ -52,6 +60,7 @@ SOURCES=(
     FileLifecycle.swift
     ToolRunner.swift
     CompressionEngine.swift
+    FinderExtensionManager.swift
     SessionModel.swift
     CompressionAnimationState.swift
     CompressionAnimationView.swift
@@ -110,14 +119,15 @@ verify_tool_binary() {
         echo "必需工具不可执行: $executable" >&2
         exit 1
     fi
-    lipo "$executable" -verify_arch arm64 x86_64
+    lipo "$executable" -verify_arch arm64
+    lipo "$executable" -verify_arch x86_64
     verify_system_dependencies "$executable"
 }
 
 verify_no_ui_frameworks() {
     local executable=$1
     local ui_deps
-    ui_deps=$(otool -L "$executable" | grep -E '/(AppKit|SwiftUI|MetalKit)\.framework/' || true)
+    ui_deps=$(otool -L "$executable" | grep -E '/(AppKit|SwiftUI|MetalKit|FinderSync)\.framework/' || true)
     if [[ -n "$ui_deps" ]]; then
         echo "无头辅助工具不应链接 UI 框架: $executable -> $ui_deps" >&2
         exit 1
@@ -131,6 +141,7 @@ fi
 
 APP_EXE_PATTERN="^$(escape_ere "$APP_EXECUTABLE")( |$)"
 HELPER_EXE_PATTERN="^$(escape_ere "$HELPER_EXECUTABLE")( |$)"
+EXTENSION_EXE_PATTERN="^$(escape_ere "$EXTENSION_EXECUTABLE")( |$)"
 
 if running_pids=$(/usr/bin/pgrep -f "$APP_EXE_PATTERN" 2>/dev/null); then
     echo "检测到正在运行的 Lithe 构建产物（PID: ${running_pids//$'\n'/, }）。" >&2
@@ -144,10 +155,19 @@ if helper_pids=$(/usr/bin/pgrep -f "$HELPER_EXE_PATTERN" 2>/dev/null); then
     exit 1
 fi
 
+if extension_pids=$(/usr/bin/pgrep -f "$EXTENSION_EXE_PATTERN" 2>/dev/null); then
+    echo "检测到正在运行的 Lithe 访达扩展进程（PID: ${extension_pids//$'\n'/, }）。" >&2
+    echo "请先禁用或结束该扩展进程后再构建；拒绝覆盖正在执行的插件。" >&2
+    exit 1
+fi
+
 require_nonempty_file LICENSE
 require_nonempty_file THIRD_PARTY_NOTICES.md
 require_nonempty_file "$AI_SETUP_DOC"
 require_nonempty_file "$AI_SKILL_DOC"
+require_nonempty_file "$EXTENSION_SOURCE"
+require_nonempty_file "$EXTENSION_PLIST"
+require_nonempty_file "$EXTENSION_ENTITLEMENTS"
 for tool in "${REQUIRED_TOOLS[@]}"; do
     verify_tool_binary "Vendor/bin/$tool"
 done
@@ -159,12 +179,13 @@ case "$APP_BUNDLE" in
     .build/Lithe.app) /bin/rm -rf -- "$APP_BUNDLE" ;;
     *) echo "拒绝删除异常构建目录: $APP_BUNDLE" >&2; exit 1 ;;
 esac
-mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$RESOURCES_DIR/Tools" "$RESOURCES_DIR/Licenses" "$RESOURCES_DIR/AI"
+mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$APPEX_MACOS_DIR" "$RESOURCES_DIR/Tools" "$RESOURCES_DIR/Licenses" "$RESOURCES_DIR/AI"
 
 COMMON_SWIFTC_ARGS=(
     -O
     -framework AppKit
     -framework SwiftUI
+    -framework FinderSync
     -framework ImageIO
     -framework CoreImage
     -framework UniformTypeIdentifiers
@@ -197,7 +218,8 @@ for arch in arm64 x86_64; do
 done
 lipo -create "${ARCH_BINARIES[@]}" -output "$MACOS_DIR/$APP_NAME"
 rm -f "${ARCH_BINARIES[@]}"
-lipo "$MACOS_DIR/$APP_NAME" -verify_arch arm64 x86_64
+lipo "$MACOS_DIR/$APP_NAME" -verify_arch arm64
+lipo "$MACOS_DIR/$APP_NAME" -verify_arch x86_64
 
 HELPER_ARCH_BINARIES=()
 for arch in arm64 x86_64; do
@@ -213,7 +235,35 @@ lipo -create "${HELPER_ARCH_BINARIES[@]}" -output "$HELPERS_DIR/$HELPER_NAME"
 rm -f "${HELPER_ARCH_BINARIES[@]}"
 strip -x "$HELPERS_DIR/$HELPER_NAME"
 chmod 755 "$HELPERS_DIR/$HELPER_NAME"
-lipo "$HELPERS_DIR/$HELPER_NAME" -verify_arch arm64 x86_64
+lipo "$HELPERS_DIR/$HELPER_NAME" -verify_arch arm64
+lipo "$HELPERS_DIR/$HELPER_NAME" -verify_arch x86_64
+
+EXTENSION_ARCH_BINARIES=()
+for arch in arm64 x86_64; do
+    extension_binary="$BUILD_DIR/$EXTENSION_NAME-$arch"
+    swiftc \
+        -O \
+        -module-name "$EXTENSION_NAME" \
+        -application-extension \
+        -parse-as-library \
+        -target "$arch-apple-macosx14.0" \
+        -framework AppKit \
+        -framework FinderSync \
+        -Xlinker -e -Xlinker _NSExtensionMain \
+        -o "$extension_binary" \
+        "$EXTENSION_SOURCE"
+    EXTENSION_ARCH_BINARIES+=("$extension_binary")
+done
+lipo -create "${EXTENSION_ARCH_BINARIES[@]}" -output "$APPEX_MACOS_DIR/$EXTENSION_NAME"
+rm -f "${EXTENSION_ARCH_BINARIES[@]}"
+strip -x "$APPEX_MACOS_DIR/$EXTENSION_NAME"
+chmod 755 "$APPEX_MACOS_DIR/$EXTENSION_NAME"
+lipo "$APPEX_MACOS_DIR/$EXTENSION_NAME" -verify_arch arm64
+lipo "$APPEX_MACOS_DIR/$EXTENSION_NAME" -verify_arch x86_64
+
+cp "$EXTENSION_PLIST" "$APPEX_BUNDLE/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$APPEX_BUNDLE/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$VERSION" "$APPEX_BUNDLE/Contents/Info.plist"
 
 cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 cp LICENSE "$RESOURCES_DIR/LICENSE"
@@ -234,6 +284,7 @@ for tool in "${REQUIRED_TOOLS[@]}"; do
 done
 
 codesign "${CODESIGN_ARGS[@]}" "$HELPERS_DIR/$HELPER_NAME"
+codesign "${CODESIGN_ARGS[@]}" --entitlements "$EXTENSION_ENTITLEMENTS" "$APPEX_BUNDLE"
 codesign "${CODESIGN_ARGS[@]}" "$APP_BUNDLE"
 
 for tool in "${REQUIRED_TOOLS[@]}"; do
@@ -244,6 +295,8 @@ done
 verify_tool_binary "$HELPERS_DIR/$HELPER_NAME"
 verify_no_ui_frameworks "$HELPERS_DIR/$HELPER_NAME"
 codesign --verify --strict "$HELPERS_DIR/$HELPER_NAME"
+verify_tool_binary "$APPEX_MACOS_DIR/$EXTENSION_NAME"
+codesign --verify --strict "$APPEX_BUNDLE"
 cmp -s LICENSE "$RESOURCES_DIR/LICENSE"
 cmp -s THIRD_PARTY_NOTICES.md "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
 cmp -s "$AI_SETUP_DOC" "$RESOURCES_DIR/AI/ai-setup.md"
