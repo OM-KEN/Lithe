@@ -1,0 +1,49 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.985,0.992,1.000,1.000",
+      "srgb:0.875,0.912,0.952,1.000"
+    ],
+    "orientation": {
+      "start": { "x": 0.5, "y": 0.0 },
+      "stop": { "x": 0.5, "y": 1.0 }
+    }
+  },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.094,0.141,0.220,1.000",
+          "srgb:0.063,0.078,0.122,1.000"
+        ],
+        "orientation": {
+          "start": { "x": 0.5, "y": 0.0 },
+          "stop": { "x": 0.5, "y": 1.0 }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "motif.png",
+          "name": "Folded Image"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.35
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": ["macOS"]
+  }
+}

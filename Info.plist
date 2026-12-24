@@ -6,6 +6,10 @@
     <string>zh-Hans</string>
     <key>CFBundleExecutable</key>
     <string>Lithe</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundleIconName</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.lithe.app</string>
     <key>CFBundleName</key>

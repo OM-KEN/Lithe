@@ -11,13 +11,18 @@ HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
 PLUGINS_DIR="$APP_BUNDLE/Contents/PlugIns"
 APPEX_BUNDLE="$PLUGINS_DIR/$EXTENSION_NAME.appex"
 APPEX_MACOS_DIR="$APPEX_BUNDLE/Contents/MacOS"
+APPEX_RESOURCES_DIR="$APPEX_BUNDLE/Contents/Resources"
 RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
+APP_ICON="AppIcon.icns"
+APP_ICON_BUNDLE="AppIcon.icon"
+ACTOOL_OUT_DIR="$BUILD_DIR/actool-out"
 APP_EXECUTABLE="$(pwd -P)/$MACOS_DIR/$APP_NAME"
 HELPER_EXECUTABLE="$(pwd -P)/$HELPERS_DIR/$HELPER_NAME"
 EXTENSION_EXECUTABLE="$(pwd -P)/$APPEX_MACOS_DIR/$EXTENSION_NAME"
 EXTENSION_SOURCE="FinderSyncExtension/FinderSync.swift"
 EXTENSION_PLIST="FinderSyncExtension/Info.plist"
 EXTENSION_ENTITLEMENTS="FinderSyncExtension/FinderSync.entitlements"
+EXTENSION_MENU_ICON="FinderSyncExtension/LitheMenuIcon.pdf"
 AI_SETUP_DOC="docs/ai-setup.md"
 AI_SKILL_DOC="skills/lithe/SKILL.md"
 VERSION=$(tr -d '[:space:]' < VERSION)
@@ -163,11 +168,15 @@ fi
 
 require_nonempty_file LICENSE
 require_nonempty_file THIRD_PARTY_NOTICES.md
+require_nonempty_file "$APP_ICON"
+require_nonempty_file "$APP_ICON_BUNDLE/icon.json"
+require_nonempty_file "$APP_ICON_BUNDLE/Assets/motif.png"
 require_nonempty_file "$AI_SETUP_DOC"
 require_nonempty_file "$AI_SKILL_DOC"
 require_nonempty_file "$EXTENSION_SOURCE"
 require_nonempty_file "$EXTENSION_PLIST"
 require_nonempty_file "$EXTENSION_ENTITLEMENTS"
+require_nonempty_file "$EXTENSION_MENU_ICON"
 for tool in "${REQUIRED_TOOLS[@]}"; do
     verify_tool_binary "Vendor/bin/$tool"
 done
@@ -179,7 +188,7 @@ case "$APP_BUNDLE" in
     .build/Lithe.app) /bin/rm -rf -- "$APP_BUNDLE" ;;
     *) echo "拒绝删除异常构建目录: $APP_BUNDLE" >&2; exit 1 ;;
 esac
-mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$APPEX_MACOS_DIR" "$RESOURCES_DIR/Tools" "$RESOURCES_DIR/Licenses" "$RESOURCES_DIR/AI"
+mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$APPEX_MACOS_DIR" "$APPEX_RESOURCES_DIR" "$RESOURCES_DIR/Tools" "$RESOURCES_DIR/Licenses" "$RESOURCES_DIR/AI"
 
 COMMON_SWIFTC_ARGS=(
     -O
@@ -262,10 +271,25 @@ lipo "$APPEX_MACOS_DIR/$EXTENSION_NAME" -verify_arch arm64
 lipo "$APPEX_MACOS_DIR/$EXTENSION_NAME" -verify_arch x86_64
 
 cp "$EXTENSION_PLIST" "$APPEX_BUNDLE/Contents/Info.plist"
+cp "$EXTENSION_MENU_ICON" "$APPEX_RESOURCES_DIR/LitheMenuIcon.pdf"
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APPEX_BUNDLE/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$VERSION" "$APPEX_BUNDLE/Contents/Info.plist"
 
 cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
+cp "$APP_ICON" "$RESOURCES_DIR/AppIcon.icns"
+rm -rf "$ACTOOL_OUT_DIR"
+mkdir -p "$ACTOOL_OUT_DIR"
+xcrun actool "$APP_ICON_BUNDLE" \
+    --compile "$ACTOOL_OUT_DIR" \
+    --app-icon AppIcon \
+    --enable-on-demand-resources NO \
+    --development-region zh-Hans \
+    --target-device mac \
+    --platform macosx \
+    --minimum-deployment-target 14.0 \
+    --output-partial-info-plist "$ACTOOL_OUT_DIR/partial.plist" >/dev/null
+cp "$ACTOOL_OUT_DIR/Assets.car" "$RESOURCES_DIR/Assets.car"
+rm -rf "$ACTOOL_OUT_DIR"
 cp LICENSE "$RESOURCES_DIR/LICENSE"
 cp THIRD_PARTY_NOTICES.md "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
 cp "$AI_SETUP_DOC" "$RESOURCES_DIR/AI/ai-setup.md"
@@ -299,6 +323,9 @@ verify_tool_binary "$APPEX_MACOS_DIR/$EXTENSION_NAME"
 codesign --verify --strict "$APPEX_BUNDLE"
 cmp -s LICENSE "$RESOURCES_DIR/LICENSE"
 cmp -s THIRD_PARTY_NOTICES.md "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
+cmp -s "$APP_ICON" "$RESOURCES_DIR/AppIcon.icns"
+require_nonempty_file "$RESOURCES_DIR/Assets.car"
+cmp -s "$EXTENSION_MENU_ICON" "$APPEX_RESOURCES_DIR/LitheMenuIcon.pdf"
 cmp -s "$AI_SETUP_DOC" "$RESOURCES_DIR/AI/ai-setup.md"
 cmp -s "$AI_SKILL_DOC" "$RESOURCES_DIR/AI/SKILL.md"
 cmp -s CompressionAnimation.metal "$RESOURCES_DIR/CompressionAnimation.metal"

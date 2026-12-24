@@ -215,6 +215,50 @@ final class LitheFinderSync: FIFinderSync {
     }
 
     private static func menuIcon() -> NSImage? {
+        let targetSize = NSSize(width: 16, height: 16)
+        if let iconURL = Bundle.main.url(forResource: "LitheMenuIcon", withExtension: "pdf"),
+           let pdfImage = NSImage(contentsOf: iconURL) {
+            // FinderSync serializes NSMenuItem images across XPC, where PDF template
+            // flags can be dropped in Dark Mode. Provide crisp 1x/2x appearance-tinted
+            // bitmaps while still marking isTemplate = true for highlight inversion.
+            let isDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle")?
+                .caseInsensitiveCompare("Dark") == .orderedSame
+            let tintColor = isDark
+                ? NSColor(calibratedWhite: 0.90, alpha: 1.0)
+                : NSColor(calibratedWhite: 0.14, alpha: 1.0)
+            let image = NSImage(size: targetSize)
+            for pixelSize in [16, 32] {
+                guard let rep = NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: pixelSize,
+                    pixelsHigh: pixelSize,
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .calibratedRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                ) else { continue }
+                rep.size = targetSize
+                NSGraphicsContext.saveGraphicsState()
+                if let context = NSGraphicsContext(bitmapImageRep: rep) {
+                    NSGraphicsContext.current = context
+                    context.imageInterpolation = .high
+                    let rect = NSRect(origin: .zero, size: targetSize)
+                    pdfImage.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                    tintColor.setFill()
+                    rect.fill(using: .sourceIn)
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                image.addRepresentation(rep)
+            }
+            if !image.representations.isEmpty {
+                image.isTemplate = true
+                image.accessibilityDescription = "用 Lithe 压缩"
+                return image
+            }
+        }
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         guard let image = NSImage(
             systemSymbolName: "arrow.down.right.and.arrow.up.left",
