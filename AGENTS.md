@@ -7,14 +7,14 @@
 - 原图快照不可变。绝不覆盖原件或未经核实的用户修改。清理废弃会话前核对 Lithe 创建的标记，不按目录名猜测归属。
 - 压缩逻辑放在 `CompressionEngine.swift`，与窗口、Finder 和剪贴板解耦。外部工具统一由 `ToolRunner.swift` 通过可执行文件 URL 和参数数组调用。
 - `SessionCoordinator.swift` 和 `SessionModel.swift` 管理会话，`FileLifecycle.swift` 管理快照、候选结果和原子替换。保留取消和代次校验，旧任务不能发布结果或覆盖当前进度。
-- 启动入口见 `LitheApp.swift`，设置窗口与页签见 `SettingsView.swift`，结果与对比界面见 `ResultUI.swift`、`InspectorUI.swift`。无头 CLI 与 `stdio` MCP 在 `HeadlessCompression.swift`、`LitheCLI.swift`、`LitheMCPServer.swift`，独立编译至 `Contents/Helpers/lithe`（不链接 UI 框架、使用独立临时目录和 `flock` 锁，与 GUI 严格隔离）；AI 接入指南与 Skill 单源维护在 `docs/ai-setup.md`、`skills/lithe/SKILL.md` 并内置到 `Contents/Resources/AI/`。新增源码、着色器或资源时核对 `build.sh` 的编译与拷贝步骤。
+- 启动入口见 `LitheApp.swift`，设置窗口与页签见 `SettingsView.swift`，结果与对比界面见 `ResultUI.swift`、`InspectorUI.swift`。访达右键扩展在 `FinderSyncExtension/`，由 `FinderExtensionManager.swift` 通过 `/usr/bin/pluginkit` 管理开关并编译至 `Contents/PlugIns/LitheFinderSync.appex`（仅扩展开启最小 `app-sandbox`，通过 `DistributedNotificationCenter` + `openApplication` 传递路径字符串；勿在扩展内对父级 `.app` 调 `Bundle(url:)` 或直接用 `NSWorkspace.shared.open` 传文件 URL）。无头 CLI 与 `stdio` MCP 在 `HeadlessCompression.swift`、`LitheCLI.swift`、`LitheMCPServer.swift`，独立编译至 `Contents/Helpers/lithe`（不链接 UI / `FinderSync` 框架、使用独立临时目录和 `flock` 锁，与 GUI 严格隔离）；AI 接入指南与 Skill 单源维护在 `docs/ai-setup.md`、`skills/lithe/SKILL.md` 并内置到 `Contents/Resources/AI/`。新增源码、着色器或资源时核对 `build.sh` 的编译与拷贝步骤。
 
 ## 按影响验证
 
 - 纯文档只核对内容、命令和链接。局部视觉修改用实际构建查看受影响的面板或检查器，保留截图。涉及进度和动效时对照快速完成、正常完成和取消等相关场景。
 - 压缩、输出文件、会话、并发、剪贴板、CLI / MCP 或工具链改动运行 `./run-tests.sh`。该脚本统一执行核心测试、CLI / MCP 端到端冒烟与四个编解码工具的架构、依赖和样例检查，不支持按测试名筛选。
 - 回归用例写在 `Tests/CoreTests.swift`，用描述性的 lowerCamelCase 命名，在 `CoreTests.main` 中调用，覆盖真实生产路径。
-- 验证应用集成、资源、签名或依赖时运行 `./build.sh`。它生成并校验 arm64 / x86_64 通用应用 `.build/Lithe.app` 及通用辅助二进制 `Contents/Helpers/lithe`。若正从该路径运行，先确认无在途压缩，保留用户结果后再退出。
+- 验证应用集成、资源、签名或依赖时运行 `./build.sh`。它生成并校验 arm64 / x86_64 通用应用 `.build/Lithe.app`、通用辅助二进制 `Contents/Helpers/lithe` 及通用访达扩展 `Contents/PlugIns/LitheFinderSync.appex`（`lipo -verify_arch` 需逐架构调用）。若正从该路径运行，先确认无在途压缩，保留用户结果后再退出。
 - 发布前跑完整测试和发布打包。不要只凭测试程序通过就认定应用已打包，或凭构建成功认定用户当前运行的是新版。
 
 ## Git 与发布

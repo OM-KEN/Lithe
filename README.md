@@ -14,6 +14,7 @@ Lithe is a lightweight image compressor for macOS. It automatically compresses J
 - Fine-tune JPEG quality with three presets or a 10-level control.
 - For PNG, prepare up to four content-dependent results and hide size-equivalent choices.
 - Resize oversized images directly from the result card or inspector with customizable presets, custom dimensions, and automatic recompression.
+- Add an optional **Compress with Lithe** item to the Finder top-level context menu (prompted on first open, toggleable in **Settings → General**).
 - Drag out results, reveal them in Finder, create ZIP files, or move originals to Trash with session undo.
 - Keep originals safe with immutable snapshots and non-destructive output.
 
