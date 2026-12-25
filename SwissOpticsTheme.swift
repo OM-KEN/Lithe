@@ -468,14 +468,13 @@ extension View {
 }
 
 struct LitheLogoMarkView: View {
+    var pointSize: CGFloat = 32
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        if let cgImage = LitheLogoMarkLoader.trimmedCGImage {
-            Image(decorative: cgImage, scale: 2)
-                .resizable()
+        if let image = LitheLogoMarkLoader.markImage(maxExtent: pointSize) {
+            Image(nsImage: image)
                 .interpolation(.high)
-                .scaledToFit()
                 .shadow(
                     color: .black.opacity(colorScheme == .dark ? 0.30 : 0.16),
                     radius: 2,
@@ -489,7 +488,111 @@ struct LitheLogoMarkView: View {
 }
 
 private enum LitheLogoMarkLoader {
-    static let trimmedCGImage: CGImage? = loadTrimmedCGImage()
+    private static let lock = NSLock()
+    private static var cachedMarks: [Int: NSImage] = [:]
+    private static let sourceCGImage: CGImage? = loadTrimmedCGImage()
+
+    static func markImage(maxExtent: CGFloat) -> NSImage? {
+        let key = max(1, Int(maxExtent.rounded()))
+        lock.lock()
+        if let cached = cachedMarks[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let source = sourceCGImage,
+              let rendered = makeMultiScaleImage(from: source, maxExtent: CGFloat(key)) else {
+            return nil
+        }
+
+        lock.lock()
+        cachedMarks[key] = rendered
+        lock.unlock()
+        return rendered
+    }
+
+    private static func makeMultiScaleImage(from source: CGImage, maxExtent: CGFloat) -> NSImage? {
+        let srcW = CGFloat(source.width)
+        let srcH = CGFloat(source.height)
+        guard srcW > 0, srcH > 0, maxExtent > 0 else { return nil }
+
+        let scale = maxExtent / max(srcW, srcH)
+        let contentWidth = max(1, (srcW * scale).rounded())
+        let contentHeight = max(1, (srcH * scale).rounded())
+        // Add 1pt transparent margin around the target bitmap so outer anti-aliasing
+        // stays intact without shrinking the visible motif below `maxExtent`.
+        let edgePadding: CGFloat = 1
+        let logicalSize = NSSize(
+            width: contentWidth + edgePadding * 2,
+            height: contentHeight + edgePadding * 2
+        )
+
+        let image = NSImage(size: logicalSize)
+        var addedRep = false
+        for backingScale in [1, 2, 3] {
+            let pixelWidth = Int(logicalSize.width) * backingScale
+            let pixelHeight = Int(logicalSize.height) * backingScale
+            let drawRect = CGRect(
+                x: edgePadding * CGFloat(backingScale),
+                y: edgePadding * CGFloat(backingScale),
+                width: contentWidth * CGFloat(backingScale),
+                height: contentHeight * CGFloat(backingScale)
+            )
+            guard let rep = resampleRepresentation(
+                from: source,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                drawRect: drawRect,
+                logicalSize: logicalSize
+            ) else { continue }
+            image.addRepresentation(rep)
+            addedRep = true
+        }
+        return addedRep ? image : nil
+    }
+
+    private static func resampleRepresentation(
+        from source: CGImage,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        drawRect: CGRect,
+        logicalSize: NSSize
+    ) -> NSBitmapImageRep? {
+        guard pixelWidth > 0, pixelHeight > 0,
+              let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: pixelWidth,
+                  pixelsHigh: pixelHeight,
+                  bitsPerSample: 8,
+                  samplesPerPixel: 4,
+                  hasAlpha: true,
+                  isPlanar: false,
+                  colorSpaceName: .deviceRGB,
+                  bitmapFormat: [],
+                  bytesPerRow: pixelWidth * 4,
+                  bitsPerPixel: 32
+              ),
+              let context = CGContext(
+                  data: rep.bitmapData,
+                  width: pixelWidth,
+                  height: pixelHeight,
+                  bitsPerComponent: 8,
+                  bytesPerRow: rep.bytesPerRow,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+        context.setAllowsAntialiasing(true)
+        context.setShouldAntialias(true)
+        context.interpolationQuality = .high
+        context.clear(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        context.draw(source, in: drawRect)
+        rep.size = logicalSize
+        return rep
+    }
 
     private static func loadTrimmedCGImage() -> CGImage? {
         let candidates: [URL?] = [

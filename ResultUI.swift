@@ -2159,7 +2159,7 @@ private struct ResultHeaderLogoButton: View {
 
     var body: some View {
         Button(action: action) {
-            LitheLogoMarkView()
+            LitheLogoMarkView(pointSize: diameter)
                 .frame(width: diameter, height: diameter)
                 .contentShape(Rectangle())
         }
