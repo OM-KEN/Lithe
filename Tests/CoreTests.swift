@@ -113,6 +113,8 @@ struct CoreTests {
         try displayP3JPEGPreservesICCThroughPNGNormalizedInput()
         vectorizedSSIMMatchesReferenceScalarFormula()
         try sessionItemFilePresenceCacheTracksDiskMutationsOnRefresh()
+        inspectorReviewRecommendationClearsAfterInspectionAndSelectionDropsOnClear()
+        imageDragPreviewPreservesAspectRatioAndIncludesShadowPadding()
         print("CoreTests: PASS")
     }
 
@@ -5361,6 +5363,94 @@ struct CoreTests {
         // Shrinking back to 3 cards collapses to compact height.
         state.reconcile(cardCount: 3)
         expect(!state.shouldUseExpandedHeight, "removing cards down to 3 collapses back to compact")
+    }
+
+    @MainActor
+    private static func inspectorReviewRecommendationClearsAfterInspectionAndSelectionDropsOnClear() {
+        let requestID = UUID()
+        let first = SessionItem(
+            requestID: requestID,
+            sourceURL: URL(fileURLWithPath: "/tmp/review-first.png"),
+            automaticTrashEnabled: false
+        )
+        first.reviewRecommended = true
+        let second = SessionItem(
+            requestID: requestID,
+            sourceURL: URL(fileURLWithPath: "/tmp/review-second.png"),
+            automaticTrashEnabled: false
+        )
+        second.reviewRecommended = true
+
+        let model = SessionModel()
+        model.append([first, second])
+        model.selectedItemIDs = [first.id, second.id]
+        model.selectionAnchorID = second.id
+
+        model.markInspectorItemReviewed(first.id)
+        expect(!first.reviewRecommended, "markInspectorItemReviewed clears reviewRecommended on the inspected item")
+        expect(second.reviewRecommended, "markInspectorItemReviewed leaves uninspected items untouched")
+
+        model.clearSelection()
+        expect(
+            model.selectedItemIDs.isEmpty && model.selectionAnchorID == nil,
+            "clearSelection drops all selected items and resets selection anchor"
+        )
+    }
+
+    @MainActor
+    private static func imageDragPreviewPreservesAspectRatioAndIncludesShadowPadding() {
+        let wide = ImageDragPreview.fittedContentSize(for: NSSize(width: 1_983, height: 793))
+        expect(
+            wide == NSSize(width: 96, height: 38),
+            "wide image drag preview preserves aspect ratio instead of stretching into a square"
+        )
+
+        let tall = ImageDragPreview.fittedContentSize(for: NSSize(width: 600, height: 1_200))
+        expect(
+            tall == NSSize(width: 48, height: 96),
+            "portrait image drag preview preserves aspect ratio"
+        )
+
+        let square = ImageDragPreview.fittedContentSize(for: NSSize(width: 512, height: 512))
+        expect(
+            square == NSSize(width: 96, height: 96),
+            "square image drag preview keeps 96x96 content size"
+        )
+
+        let wideImage = NSImage(size: NSSize(width: 256, height: 102), flipped: false) { rect in
+            NSColor.systemBlue.setFill()
+            rect.fill()
+            return true
+        }
+        let preview = ImageDragPreview.makePreview(for: wideImage)
+        let expectedCanvas = NSSize(
+            width: 96 + ImageDragPreview.shadowPadding * 2,
+            height: 38 + ImageDragPreview.shadowPadding * 2
+        )
+        expect(
+            preview.canvasSize == expectedCanvas && preview.image.size == expectedCanvas,
+            "rendered drag preview includes shadow padding around aspect-fitted image"
+        )
+
+        let requestID = UUID()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lithe-drag-thumb-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("wide.png")
+        try? Data("stub".utf8).write(to: fileURL)
+
+        let item = SessionItem(requestID: requestID, sourceURL: fileURL, automaticTrashEnabled: false)
+        item.snapshotURL = fileURL
+        item.status = .noBenefit
+        item.thumbnail = wideImage
+        let model = SessionModel()
+        model.append([item])
+        let dragItems = model.prepareImageDrag(id: item.id, modifiers: [])
+        expect(
+            dragItems.count == 1 && dragItems[0].thumbnail === wideImage,
+            "prepareImageDrag preserves each item's own thumbnail for multi-item previews"
+        )
     }
 }
 

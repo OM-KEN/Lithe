@@ -182,6 +182,127 @@ struct ImageDragItem: Equatable {
     let persistentURL: URL?
     let fallbackURL: URL
     let displayName: String
+    let thumbnail: NSImage?
+
+    init(
+        itemID: UUID,
+        persistentURL: URL?,
+        fallbackURL: URL,
+        displayName: String,
+        thumbnail: NSImage? = nil
+    ) {
+        self.itemID = itemID
+        self.persistentURL = persistentURL
+        self.fallbackURL = fallbackURL
+        self.displayName = displayName
+        self.thumbnail = thumbnail
+    }
+
+    static func == (lhs: ImageDragItem, rhs: ImageDragItem) -> Bool {
+        lhs.itemID == rhs.itemID
+            && lhs.persistentURL == rhs.persistentURL
+            && lhs.fallbackURL == rhs.fallbackURL
+            && lhs.displayName == rhs.displayName
+    }
+}
+
+enum ImageDragPreview {
+    static let maxExtent: CGFloat = 96
+    static let shadowPadding: CGFloat = 12
+
+    static func fittedContentSize(
+        for imageSize: NSSize,
+        maxExtent: CGFloat = maxExtent
+    ) -> NSSize {
+        guard imageSize.width > 0, imageSize.height > 0, maxExtent > 0 else {
+            return NSSize(width: maxExtent, height: maxExtent)
+        }
+        let scale = maxExtent / max(imageSize.width, imageSize.height)
+        return NSSize(
+            width: max(1, (imageSize.width * scale).rounded()),
+            height: max(1, (imageSize.height * scale).rounded())
+        )
+    }
+
+    static func makePreview(
+        for sourceImage: NSImage,
+        maxExtent: CGFloat = maxExtent
+    ) -> (image: NSImage, canvasSize: NSSize) {
+        let intrinsicSize: NSSize
+        if let cgImage = sourceImage.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           cgImage.width > 0,
+           cgImage.height > 0 {
+            intrinsicSize = NSSize(width: cgImage.width, height: cgImage.height)
+        } else {
+            intrinsicSize = sourceImage.size
+        }
+        let contentSize = fittedContentSize(for: intrinsicSize, maxExtent: maxExtent)
+        let canvasSize = NSSize(
+            width: contentSize.width + shadowPadding * 2,
+            height: contentSize.height + shadowPadding * 2
+        )
+        let cornerRadius = min(10, min(contentSize.width, contentSize.height) * 0.22)
+        let contentRect = NSRect(
+            x: shadowPadding,
+            y: shadowPadding,
+            width: contentSize.width,
+            height: contentSize.height
+        )
+
+        let rendered = NSImage(size: canvasSize, flipped: false) { _ in
+            guard let context = NSGraphicsContext.current else { return false }
+            let cgContext = context.cgContext
+            context.imageInterpolation = .high
+
+            cgContext.saveGState()
+            cgContext.setShadow(
+                offset: CGSize(width: 0, height: -2.5),
+                blur: 8,
+                color: NSColor.black.withAlphaComponent(0.30).cgColor
+            )
+            cgContext.beginTransparencyLayer(auxiliaryInfo: nil)
+
+            let clipPath = NSBezierPath(
+                roundedRect: contentRect,
+                xRadius: cornerRadius,
+                yRadius: cornerRadius
+            )
+            clipPath.addClip()
+            sourceImage.draw(
+                in: contentRect,
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1.0,
+                respectFlipped: true,
+                hints: [.interpolation: NSNumber(value: NSImageInterpolation.high.rawValue)]
+            )
+
+            cgContext.endTransparencyLayer()
+            cgContext.restoreGState()
+
+            let borderRect = contentRect.insetBy(dx: 0.25, dy: 0.25)
+            let borderPath = NSBezierPath(
+                roundedRect: borderRect,
+                xRadius: max(0, cornerRadius - 0.25),
+                yRadius: max(0, cornerRadius - 0.25)
+            )
+            borderPath.lineWidth = 0.5
+            NSColor.black.withAlphaComponent(0.16).setStroke()
+            borderPath.stroke()
+
+            let innerRimRect = contentRect.insetBy(dx: 0.75, dy: 0.75)
+            let innerRimPath = NSBezierPath(
+                roundedRect: innerRimRect,
+                xRadius: max(0, cornerRadius - 0.75),
+                yRadius: max(0, cornerRadius - 0.75)
+            )
+            innerRimPath.lineWidth = 0.5
+            NSColor.white.withAlphaComponent(0.18).setStroke()
+            innerRimPath.stroke()
+            return true
+        }
+        return (rendered, canvasSize)
+    }
 }
 
 enum MarqueeSelectionPolicy {
@@ -631,6 +752,16 @@ final class SessionModel {
         visitedInspectorItemIDs.insert(id)
     }
 
+    func markInspectorItemReviewed(_ id: UUID) {
+        guard let item = item(id: id), item.reviewRecommended else { return }
+        item.reviewRecommended = false
+    }
+
+    func clearSelection() {
+        selectedItemIDs.removeAll()
+        selectionAnchorID = nil
+    }
+
     func preferredInspectorItem(requestedID: UUID? = nil) -> SessionItem? {
         if let requestedID {
             return inspectableItems.first { $0.id == requestedID }
@@ -719,7 +850,8 @@ final class SessionModel {
                 persistentURL: persistentURL,
                 fallbackURL: fallbackURL,
                 displayName: item.publishedURL?.lastPathComponent
-                    ?? item.sourceURL.lastPathComponent
+                    ?? item.sourceURL.lastPathComponent,
+                thumbnail: item.thumbnail
             )
         }
     }

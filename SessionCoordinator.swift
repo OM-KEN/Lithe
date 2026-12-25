@@ -465,6 +465,7 @@ final class SessionCoordinator: @unchecked Sendable {
             zip: { [weak self] in self?.createZip() },
             trashOriginals: { [weak self] in self?.trashSelectedOrAllEligibleOriginals() },
             undoBannerAction: { [weak self] action in self?.performBannerUndo(action) },
+            dismissBanner: { [weak self] in self?.dismissBanner() },
             openAbout: { [weak self] in
                 self?.resetAutoCloseTimer()
                 self?.onOpenAbout?()
@@ -615,9 +616,11 @@ final class SessionCoordinator: @unchecked Sendable {
     private func inspectorDidClose() {
         if let itemID = model.inspectorItemID {
             cancelPNGPreparation(itemID: itemID)
+            model.markInspectorItemReviewed(itemID)
         }
         inspectorController = nil
         model.inspectorItemID = nil
+        model.clearSelection()
         model.activities.remove(.inspector)
         guard !model.isClosing else { return }
         showPanel()
@@ -629,6 +632,7 @@ final class SessionCoordinator: @unchecked Sendable {
               model.inspectableItems.contains(where: { $0.id == itemID }) else { return }
         if let current = model.inspectorItemID {
             cancelPNGPreparation(itemID: current)
+            model.markInspectorItemReviewed(current)
         }
         model.inspectorItemID = itemID
         model.markInspectorItemVisited(itemID)
@@ -1436,6 +1440,12 @@ final class SessionCoordinator: @unchecked Sendable {
         case let .zip(artifactID):
             undoZip(artifactID: artifactID)
         }
+    }
+
+    private func dismissBanner() {
+        model.bannerMessage = nil
+        model.bannerUndoAction = nil
+        resetAutoCloseTimer()
     }
 
     private func undoZip(artifactID: UUID) {

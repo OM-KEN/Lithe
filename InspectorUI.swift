@@ -223,7 +223,8 @@ struct InspectorView: View {
         .background {
             keyboardShortcuts
         }
-        .onChange(of: item.id) { _, newID in
+        .onChange(of: item.id) { oldID, newID in
+            model.markInspectorItemReviewed(oldID)
             model.markInspectorItemVisited(newID)
             isAdvancedExpanded = false
             isResizeExpanded = false
@@ -464,17 +465,8 @@ struct InspectorView: View {
     private func inspectorToolbar(_ item: SessionItem) -> some ToolbarContent {
         if item.reviewRecommended {
             ToolbarItem(placement: .automatic) {
-                HStack(spacing: 4) {
-                    Image(systemName: "viewfinder")
-                    Text("建议检查")
-                }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(warningBadgeForeground)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4.5)
-                .swissNativeGlassCapsule()
-                .fixedSize()
-                .help("存在更小结果，建议放大对比文字、边缘与渐变")
+                reviewRecommendedBadge
+                    .help("存在更小结果，建议放大对比文字、边缘与渐变")
             }
         }
 
@@ -525,6 +517,34 @@ struct InspectorView: View {
             }
             .help("适应窗口 (⌘9)")
         }
+    }
+
+    @ViewBuilder
+    private var reviewRecommendedBadge: some View {
+        let label = HStack(spacing: 4) {
+            Image(systemName: "viewfinder")
+            Text("建议检查")
+        }
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(warningBadgeForeground)
+        .fixedSize()
+
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            label
+                .padding(.horizontal, 6)
+        } else {
+            label
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4.5)
+                .background(.regularMaterial, in: Capsule())
+        }
+        #else
+        label
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(.regularMaterial, in: Capsule())
+        #endif
     }
 
     private var keyboardShortcuts: some View {
@@ -618,17 +638,52 @@ struct InspectorView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            if background == .transparent {
+            switch background {
+            case .transparent:
                 InspectorCanvasBackdrop(colorScheme: colorScheme)
+            case .black:
+                Color.black
+            case .white:
+                Color.white
             }
         }
         .clipped()
     }
 
     private var columnDivider: some View {
-        Rectangle()
-            .fill(Color(nsColor: .separatorColor))
-            .frame(width: 1)
+        VStack(spacing: 0) {
+            ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                SwissOptics.hairline
+            }
+            .frame(height: 38)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(height: 1)
+            }
+
+            ZStack {
+                switch background {
+                case .transparent:
+                    Color.clear
+                case .black:
+                    Color.black
+                case .white:
+                    Color.white
+                }
+                switch background {
+                case .transparent:
+                    SwissOptics.hairline
+                case .black:
+                    SwissOptics.darkHairline
+                case .white:
+                    SwissOptics.lightHairline
+                }
+            }
+        }
+        .frame(width: 1)
+        .allowsHitTesting(false)
     }
 
     private func comparisonColumn(

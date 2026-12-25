@@ -20,6 +20,12 @@ enum SwissOptics {
         light: NSColor(srgbRed: 0.886, green: 0.902, blue: 0.925, alpha: 0.80),
         dark: NSColor(srgbRed: 0.047, green: 0.059, blue: 0.078, alpha: 0.78)
     )
+    static let lightHairline = Color(
+        nsColor: NSColor(srgbRed: 0.067, green: 0.082, blue: 0.114, alpha: 0.12)
+    )
+    static let darkHairline = Color(
+        nsColor: NSColor(white: 1.0, alpha: 0.11)
+    )
     static let hairline = adaptive(
         light: NSColor(srgbRed: 0.067, green: 0.082, blue: 0.114, alpha: 0.12),
         dark: NSColor(white: 1.0, alpha: 0.11)
@@ -458,5 +464,132 @@ extension View {
         #else
         self.background(.regularMaterial, in: Capsule())
         #endif
+    }
+}
+
+struct LitheLogoMarkView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if let cgImage = LitheLogoMarkLoader.trimmedCGImage {
+            Image(decorative: cgImage, scale: 2)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .shadow(
+                    color: .black.opacity(colorScheme == .dark ? 0.30 : 0.16),
+                    radius: 2,
+                    y: 1
+                )
+        } else {
+            LitheAppIconView()
+                .scaledToFit()
+        }
+    }
+}
+
+private enum LitheLogoMarkLoader {
+    static let trimmedCGImage: CGImage? = loadTrimmedCGImage()
+
+    private static func loadTrimmedCGImage() -> CGImage? {
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: "LitheLogoMark", withExtension: "png"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("AppIcon.icon/Assets/motif.png"),
+        ]
+        for case let url? in candidates {
+            guard FileManager.default.fileExists(atPath: url.path),
+                  let image = NSImage(contentsOf: url),
+                  let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                continue
+            }
+            return trimTransparentPadding(from: cgImage) ?? cgImage
+        }
+        return nil
+    }
+
+    private static func trimTransparentPadding(from image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let bytesPerRow = width * 4
+        var pixels = [UInt8](repeating: 0, count: bytesPerRow * height)
+        guard let context = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var minX = width
+        var maxX = 0
+        var minY = height
+        var maxY = 0
+        for y in 0..<height {
+            let rowStart = y * bytesPerRow
+            for x in 0..<width {
+                if pixels[rowStart + x * 4 + 3] > 8 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard minX <= maxX, minY <= maxY else { return nil }
+        let rect = CGRect(
+            x: minX,
+            y: minY,
+            width: maxX - minX + 1,
+            height: maxY - minY + 1
+        )
+        return image.cropping(to: rect)
+    }
+}
+
+struct LitheAppIconView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if let cgImage = resolvedAppIconCGImage {
+            Image(decorative: cgImage, scale: 2)
+                .resizable()
+                .interpolation(.high)
+        } else {
+            Image(nsImage: resolvedAppIconNSImage)
+                .resizable()
+                .interpolation(.high)
+        }
+    }
+
+    private var resolvedAppIconNSImage: NSImage {
+        if Bundle.main.bundleURL.pathExtension.lowercased() == "app" {
+            return NSImage(named: NSImage.applicationIconName)
+                ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+        }
+        return NSApp?.applicationIconImage
+            ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+    }
+
+    private var resolvedAppIconCGImage: CGImage? {
+        let icon = resolvedAppIconNSImage
+        let appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        var result: CGImage?
+        let resolve = {
+            var rect = NSRect(x: 0, y: 0, width: 256, height: 256)
+            result = icon.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        }
+        if let appearance {
+            appearance.performAsCurrentDrawingAppearance(resolve)
+        } else {
+            resolve()
+        }
+        return result
     }
 }

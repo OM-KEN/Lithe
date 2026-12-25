@@ -15,6 +15,7 @@ struct ResultActions {
     let zip: () -> Void
     let trashOriginals: () -> Void
     let undoBannerAction: (BannerUndoAction) -> Void
+    let dismissBanner: () -> Void
     let openAbout: () -> Void
     let openSettings: () -> Void
     let close: () -> Void
@@ -376,6 +377,7 @@ struct ResultView: View {
     @State private var isTransitioningToBatchCustomPopover = false
     @State private var batchCustomKind: ResizePresetKind = .percentage
     @State private var batchCustomValueText = "50"
+    @State private var isHeaderSummaryHovered = false
     @AppStorage(LitheDefaults.resizeReminderWidthEnabled)
     private var reminderWidthEnabled = true
     @AppStorage(LitheDefaults.resizeReminderWidthPixels)
@@ -540,8 +542,20 @@ struct ResultView: View {
                             .tint(SwissOptics.accent)
                             .font(.system(size: 12, weight: .semibold))
                     }
+                    Button {
+                        actions.dismissBanner()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .symbolRenderingMode(.hierarchical)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("关闭提示")
+                    .accessibilityLabel("关闭提示")
                 }
-                .padding(.horizontal, 11)
+                .padding(.leading, 11)
+                .padding(.trailing, 8)
                 .padding(.vertical, 4.5)
                 .swissNativeGlassCapsule()
                 .padding(.horizontal, 20)
@@ -720,29 +734,42 @@ struct ResultView: View {
         .accessibilityHidden(true)
     }
 
-    private var summaryMetrics: (percentText: String, detailText: String, failedCount: Int) {
+    private var summaryMetrics: (percentText: String, savedValueText: String, savedUnitText: String) {
         let original = model.items.reduce(Int64(0)) { $0 + $1.originalByteCount }
         let result = model.items.reduce(Int64(0)) { $0 + ($1.resultByteCount ?? $1.originalByteCount) }
-        let failed = model.items.filter {
-            if case .failed = $0.status { return true }
-            return false
-        }.count
         let saved = max(Int64(0), original - result)
         let ratio = original > 0 ? max(0, Double(saved) / Double(original) * 100.0) : 0
         let percentText = ratio > 0 ? String(format: "−%.1f", ratio) : "0"
-        let detail: String = if saved > 0 {
-            "省下 \(ByteCountFormatter.string(fromByteCount: saved, countStyle: .file))"
+        let savedDisplay: (String, String)
+        if saved > 0 {
+            let formatted = ByteCountFormatter.string(fromByteCount: saved, countStyle: .file)
+            let parts = formatted.split(separator: " ", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                savedDisplay = ("−\(parts[0])", parts[1])
+            } else {
+                savedDisplay = ("−\(formatted)", "")
+            }
         } else {
-            "\(model.items.count) 张图片"
+            savedDisplay = ("0", "B")
         }
-        return (percentText, detail, failed)
+        return (percentText, savedDisplay.0, savedDisplay.1)
     }
 
     private var header: some View {
         let metrics = summaryMetrics
-        return HStack(spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 9) {
-                HStack(alignment: .firstTextBaseline, spacing: 0) {
+        return ZStack {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                if isHeaderSummaryHovered {
+                    Text(metrics.savedValueText)
+                        .font(SwissOptics.animationNumberFont(size: 26, weight: .semibold))
+                        .foregroundStyle(SwissOptics.ink)
+                    if !metrics.savedUnitText.isEmpty {
+                        Text(metrics.savedUnitText)
+                            .font(.system(size: 26 * 0.54, weight: .semibold, design: .rounded))
+                            .foregroundStyle(SwissOptics.accent)
+                            .padding(.leading, 2)
+                    }
+                } else {
                     Text(metrics.percentText)
                         .font(SwissOptics.animationNumberFont(size: 26, weight: .semibold))
                         .foregroundStyle(SwissOptics.ink)
@@ -751,50 +778,47 @@ struct ResultView: View {
                         .foregroundStyle(SwissOptics.accent)
                         .padding(.leading, 1)
                 }
-                .fixedSize()
-
-                HStack(spacing: 5) {
-                    Text(metrics.detailText)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(SwissOptics.inkSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    if metrics.failedCount > 0 {
-                        Text("· \(metrics.failedCount) 失败")
-                            .font(.system(size: 12, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(SwissOptics.amber)
-                            .fixedSize()
-                    }
-                }
             }
+            .lineLimit(1)
+            .minimumScaleFactor(0.72)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: updateService.showsUpdateIndicator ? 116 : 184, minHeight: 32, maxHeight: 32)
+            .contentShape(Rectangle())
+            .onHover { isHeaderSummaryHovered = $0 }
+            .animation(.easeOut(duration: 0.14), value: isHeaderSummaryHovered)
             .help(model.summaryText)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(model.summaryText)
 
-            Spacer(minLength: 4)
-            ResultGlassGroup(spacing: 8) {
-                HStack(spacing: 8) {
-                    if updateService.showsUpdateIndicator {
+            HStack(spacing: 10) {
+                ResultHeaderLogoButton(diameter: 32, action: actions.openAbout)
+                    .help("关于 Lithe")
+                    .accessibilityLabel("关于 Lithe")
+
+                Spacer(minLength: 4)
+
+                ResultGlassGroup(spacing: 8) {
+                    HStack(spacing: 8) {
+                        if updateService.showsUpdateIndicator {
+                            headerIconButton(
+                                symbol: "arrow.up",
+                                help: updateIndicatorHelpText,
+                                prominent: true,
+                                prominentColor: SwissOptics.green,
+                                action: actions.openAbout
+                            )
+                        }
                         headerIconButton(
-                            symbol: "arrow.up",
-                            help: updateIndicatorHelpText,
-                            prominent: true,
-                            prominentColor: SwissOptics.green,
-                            action: actions.openAbout
+                            symbol: "gearshape",
+                            help: "设置",
+                            action: actions.openSettings
+                        )
+                        headerIconButton(
+                            symbol: "xmark",
+                            help: "关闭",
+                            action: actions.close
                         )
                     }
-                    headerIconButton(
-                        symbol: "gearshape",
-                        help: "设置",
-                        action: actions.openSettings
-                    )
-                    headerIconButton(
-                        symbol: "xmark",
-                        help: "关闭",
-                        action: actions.close
-                    )
                 }
             }
         }
@@ -1110,6 +1134,10 @@ private struct ResultImageCard: View {
         isNormalReadyCard && (item.reductionPercent != nil || item.resultByteCount != nil)
     }
 
+    private var isStatusOverlayHiddenOnHover: Bool {
+        showHoverState && item.thumbnail != nil
+    }
+
     private var cardBorderColor: Color {
         if item.isRecompressing { return SwissOptics.accentBorder }
         if item.generationFailureMessage != nil { return SwissOptics.amberBorder }
@@ -1143,6 +1171,7 @@ private struct ResultImageCard: View {
                     .allowsHitTesting(false)
             }
             .frame(width: 96, height: 96)
+            .compositingGroup()
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(alignment: .bottom) {
                 bottomMetricsOverlay
@@ -1150,7 +1179,7 @@ private struct ResultImageCard: View {
             }
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(cardBorderColor, lineWidth: 0.7)
+                    .strokeBorder(cardBorderColor, lineWidth: 0.7)
                     .allowsHitTesting(false)
             }
             .overlay {
@@ -1575,6 +1604,7 @@ private struct ResultImageCard: View {
             }
         }
         .frame(width: 96, height: 96)
+        .opacity(isStatusOverlayHiddenOnHover ? 0 : 1)
     }
 }
 
@@ -2017,14 +2047,29 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
                 writer = NSFilePromiseProvider(fileType: type.identifier, delegate: delegate)
             }
             let draggingItem = NSDraggingItem(pasteboardWriter: writer)
+            let sourceImage = entry.thumbnail
+                ?? previewImage
+                ?? NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
             let offset = CGFloat(min(index, 4)) * 3
-            draggingItem.setDraggingFrame(
-                bounds.offsetBy(dx: offset, dy: -offset),
-                contents: previewImage ?? NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
-            )
+            if let sourceImage {
+                let preview = ImageDragPreview.makePreview(for: sourceImage)
+                let frame = NSRect(
+                    x: bounds.midX - preview.canvasSize.width / 2 + offset,
+                    y: bounds.midY - preview.canvasSize.height / 2 - offset,
+                    width: preview.canvasSize.width,
+                    height: preview.canvasSize.height
+                )
+                draggingItem.setDraggingFrame(frame, contents: preview.image)
+            } else {
+                draggingItem.setDraggingFrame(
+                    bounds.offsetBy(dx: offset, dy: -offset),
+                    contents: nil
+                )
+            }
             draggingItems.append(draggingItem)
         }
         let session = beginDraggingSession(with: draggingItems, event: event, source: self)
+        session.draggingFormation = draggingItems.count > 1 ? .pile : .default
         session.animatesToStartingPositionsOnCancelOrFail = true
     }
 
@@ -2104,6 +2149,34 @@ private final class ImageFileDragOperation {
         timeout = nil
         retainedDelegates.removeAll()
         onActivityChanged(false)
+    }
+}
+
+private struct ResultHeaderLogoButton: View {
+    let diameter: CGFloat
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            LitheLogoMarkView()
+                .frame(width: diameter, height: diameter)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(ResultHeaderLogoButtonStyle(isHovered: isHovered))
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct ResultHeaderLogoButtonStyle: ButtonStyle {
+    let isHovered: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.93 : (isHovered ? 1.04 : 1.0))
+            .opacity(configuration.isPressed ? 0.82 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.14), value: isHovered)
     }
 }
 
