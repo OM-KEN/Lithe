@@ -113,6 +113,22 @@ struct SwissCursorGlint: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lastLocation: CGPoint?
 
+    /// Smooth C2-continuous bell curve stops (zero slope at both center and outer edge)
+    /// so the radial falloff stays wide, soft, and free of visible rings or banding.
+    static func smoothStops(peakOpacity: Double, decay: Double) -> [Gradient.Stop] {
+        let locations: [Double] = [
+            0.00, 0.08, 0.16, 0.24, 0.32, 0.42, 0.52, 0.62, 0.72, 0.82, 0.90, 0.96, 1.00,
+        ]
+        return locations.map { t in
+            let oneMinusT2 = max(0.0, 1.0 - t * t)
+            let weight = oneMinusT2 * oneMinusT2 * exp(-decay * t * t)
+            return Gradient.Stop(
+                color: Color.white.opacity(peakOpacity * weight),
+                location: t
+            )
+        }
+    }
+
     var body: some View {
         GeometryReader { geometry in
             let isActive = !reduceMotion && pointerLocation != nil
@@ -122,42 +138,16 @@ struct SwissCursorGlint: View {
             )
             if !reduceMotion, geometry.size.width > 0, geometry.size.height > 0 {
                 let unit = UnitPoint(x: anchor.x / geometry.size.width, y: anchor.y / geometry.size.height)
-                ZStack {
-                    // Broad gentle glass ambient bounce
-                    RadialGradient(
-                        stops: [
-                            .init(
-                                color: Color.white.opacity(colorScheme == .dark ? 0.055 : 0.30),
-                                location: 0.0
-                            ),
-                            .init(
-                                color: Color.white.opacity(colorScheme == .dark ? 0.018 : 0.10),
-                                location: 0.52
-                            ),
-                            .init(color: .clear, location: 1.0),
-                        ],
-                        center: unit,
-                        startRadius: 0,
-                        endRadius: 190
-                    )
-                    // Tight crisp specular core reminiscent of macOS 26 glass drag illumination
-                    RadialGradient(
-                        stops: [
-                            .init(
-                                color: Color.white.opacity(colorScheme == .dark ? 0.14 : 0.62),
-                                location: 0.0
-                            ),
-                            .init(
-                                color: Color.white.opacity(colorScheme == .dark ? 0.05 : 0.22),
-                                location: 0.42
-                            ),
-                            .init(color: .clear, location: 1.0),
-                        ],
-                        center: unit,
-                        startRadius: 0,
-                        endRadius: 96
-                    )
-                }
+                let radius = max(218, max(geometry.size.width, geometry.size.height) * 0.66)
+                RadialGradient(
+                    stops: Self.smoothStops(
+                        peakOpacity: colorScheme == .dark ? 0.142 : 1.0,
+                        decay: colorScheme == .dark ? 2.2 : 2.35
+                    ),
+                    center: unit,
+                    startRadius: 0,
+                    endRadius: radius
+                )
                 .opacity(isActive ? 1.0 : 0.0)
                 .animation(.easeOut(duration: isActive ? 0.14 : 0.28), value: isActive)
                 .onChange(of: pointerLocation) { _, newValue in
@@ -174,7 +164,7 @@ struct SwissCursorGlint: View {
 
 struct SwissHorizontalScanSweep: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var travel: CGFloat = -1.35
+    @State private var travel: CGFloat = -1.80
 
     var body: some View {
         GeometryReader { geometry in
@@ -183,8 +173,8 @@ struct SwissHorizontalScanSweep: View {
             if reduceMotion {
                 LinearGradient(
                     stops: [
-                        .init(color: SwissOptics.accent.opacity(0.22), location: 0.0),
-                        .init(color: .clear, location: 0.55),
+                        .init(color: SwissOptics.accent.opacity(0.44), location: 0.0),
+                        .init(color: .clear, location: 0.65),
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
@@ -194,25 +184,29 @@ struct SwissHorizontalScanSweep: View {
                     LinearGradient(
                         stops: [
                             .init(color: .clear, location: 0.0),
-                            .init(color: SwissOptics.accent.opacity(0.08), location: 0.20),
-                            .init(color: Color.white.opacity(0.22), location: 0.40),
-                            .init(color: Color.white.opacity(0.36), location: 0.50),
-                            .init(color: Color.white.opacity(0.20), location: 0.62),
-                            .init(color: SwissOptics.accent.opacity(0.07), location: 0.80),
+                            .init(color: SwissOptics.accent.opacity(0.14), location: 0.14),
+                            .init(color: Color.white.opacity(0.26), location: 0.24),
+                            .init(color: Color.white.opacity(0.50), location: 0.34),
+                            .init(color: Color.white.opacity(0.70), location: 0.43),
+                            .init(color: Color.white.opacity(0.78), location: 0.50),
+                            .init(color: Color.white.opacity(0.70), location: 0.57),
+                            .init(color: Color.white.opacity(0.50), location: 0.66),
+                            .init(color: Color.white.opacity(0.26), location: 0.76),
+                            .init(color: SwissOptics.accent.opacity(0.14), location: 0.86),
                             .init(color: .clear, location: 1.0),
                         ],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
-                    .frame(width: w * 1.45, height: h * 1.9)
-                    .blur(radius: 10)
+                    .frame(width: w * 2.25, height: h * 2.2)
+                    .blur(radius: 14)
                     .rotationEffect(.degrees(18))
                     .offset(x: travel * w, y: 0)
                 }
                 .frame(width: w, height: h)
                 .onAppear {
-                    withAnimation(.easeInOut(duration: 1.75).repeatForever(autoreverses: false)) {
-                        travel = 1.35
+                    withAnimation(.easeInOut(duration: 1.95).repeatForever(autoreverses: false)) {
+                        travel = 1.80
                     }
                 }
             }
@@ -223,57 +217,61 @@ struct SwissHorizontalScanSweep: View {
     }
 }
 
-// MARK: - Rich Ethereal Selection Aura (no hard thick stroke)
+// MARK: - Finder-Style Solid Selection Tile with Clipped Cursor Light Boost
 
-struct SwissSelectionAura: View {
-    let cornerRadius: CGFloat
+struct SwissSelectionTile: View {
+    var cornerRadius: CGFloat = 15
+    let pointerLocation: CGPoint?
+    let coordinateSpaceName: String
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lastLocalLocation: CGPoint?
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        ZStack {
-            // Deep wide atmospheric bloom
-            shape
-                .stroke(
-                    SwissOptics.accent.opacity(colorScheme == .dark ? 0.56 : 0.44),
-                    lineWidth: 7
+        GeometryReader { geometry in
+            let tileFrame = geometry.frame(in: .named(coordinateSpaceName))
+            let localPointer = pointerLocation.map {
+                CGPoint(x: $0.x - tileFrame.minX, y: $0.y - tileFrame.minY)
+            }
+            let isActive = !reduceMotion && localPointer != nil
+            let anchor = localPointer ?? lastLocalLocation ?? CGPoint(
+                x: geometry.size.width * 0.5,
+                y: geometry.size.height * 0.5
+            )
+
+            ZStack {
+                // Clean solid Finder-style selection plate
+                shape.fill(
+                    colorScheme == .dark
+                        ? Color(nsColor: NSColor(srgbRed: 0.60, green: 0.75, blue: 0.92, alpha: 0.16))
+                        : Color(nsColor: NSColor(srgbRed: 0.08, green: 0.26, blue: 0.46, alpha: 0.23))
                 )
-                .blur(radius: 11)
-            // Rich mid luminous halo
-            shape
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(colorScheme == .dark ? 0.72 : 0.60),
-                            SwissOptics.accent.opacity(colorScheme == .dark ? 0.92 : 0.78),
-                            Color(red: 0.48, green: 0.90, blue: 1.0).opacity(colorScheme == .dark ? 0.78 : 0.62),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 3.4
-                )
-                .blur(radius: 4)
-            // Delicate glass catchlight rim
-            shape
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(colorScheme == .dark ? 0.78 : 0.85),
-                            SwissOptics.accent.opacity(colorScheme == .dark ? 0.68 : 0.54),
-                            SwissOptics.accent.opacity(colorScheme == .dark ? 0.30 : 0.24),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.0
-                )
+
+                // Extra cursor glint stacked inside the selected block (strictly clipped to block)
+                if !reduceMotion, geometry.size.width > 0, geometry.size.height > 0 {
+                    let unit = UnitPoint(
+                        x: anchor.x / geometry.size.width,
+                        y: anchor.y / geometry.size.height
+                    )
+                    RadialGradient(
+                        stops: SwissCursorGlint.smoothStops(
+                            peakOpacity: colorScheme == .dark ? 0.15 : 0.78,
+                            decay: 2.35
+                        ),
+                        center: unit,
+                        startRadius: 0,
+                        endRadius: 165
+                    )
+                    .opacity(isActive ? 1.0 : 0.0)
+                    .animation(.easeOut(duration: isActive ? 0.14 : 0.28), value: isActive)
+                    .onChange(of: localPointer) { _, newValue in
+                        if let newValue { lastLocalLocation = newValue }
+                    }
+                }
+            }
+            .clipShape(shape)
         }
-        .shadow(
-            color: SwissOptics.accent.opacity(colorScheme == .dark ? 0.42 : 0.30),
-            radius: 12,
-            y: 0
-        )
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -313,9 +311,15 @@ enum SwissDockVariant {
 struct SwissDockActionButtonStyle: ButtonStyle {
     let variant: SwissDockVariant
     var isActive: Bool = false
+    var badgeCount: Int? = nil
 
     func makeBody(configuration: Configuration) -> some View {
-        SwissDockActionBody(configuration: configuration, variant: variant, isActive: isActive)
+        SwissDockActionBody(
+            configuration: configuration,
+            variant: variant,
+            isActive: isActive,
+            badgeCount: badgeCount
+        )
     }
 }
 
@@ -323,6 +327,7 @@ private struct SwissDockActionBody: View {
     let configuration: ButtonStyle.Configuration
     let variant: SwissDockVariant
     let isActive: Bool
+    let badgeCount: Int?
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
@@ -361,6 +366,21 @@ private struct SwissDockActionBody: View {
                 .foregroundStyle(foregroundColor)
                 .scaleEffect(activePress ? 0.96 : 1.0)
                 .animation(.easeOut(duration: 0.10), value: activePress)
+        }
+        .overlay(alignment: .topTrailing) {
+            if let badgeCount, badgeCount > 0, isEnabled {
+                Text("\(badgeCount)")
+                    .font(.system(size: 10, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(Color(nsColor: .labelColor))
+                    .padding(.horizontal, 5)
+                    .frame(minWidth: 18, minHeight: 17)
+                    .swissNativeGlassCapsule()
+                    .padding(.top, 5)
+                    .padding(.trailing, 6)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
@@ -413,5 +433,20 @@ private struct SwissDockActionBody: View {
             if activeHover { return SwissOptics.amberSoft }
             return .clear
         }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func swissNativeGlassCapsule() -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            self.glassEffect(.regular, in: .capsule)
+        } else {
+            self.background(.regularMaterial, in: Capsule())
+        }
+        #else
+        self.background(.regularMaterial, in: Capsule())
+        #endif
     }
 }

@@ -91,6 +91,7 @@ final class CompressionAnimationPresentation {
     private(set) var isRevealing = false
     private(set) var brightBackground = false
     private(set) var textOpacity = 1.0
+    private(set) var revealAnchorHeight: CGFloat?
     @ObservationIgnored private var snapshot = CompressionProgress()
     @ObservationIgnored private var timeline: CompressionAnimationTimeline?
     @ObservationIgnored private var cycleSeed = 0.0
@@ -98,11 +99,27 @@ final class CompressionAnimationPresentation {
     @ObservationIgnored private var lastLabel = -1.0
     @ObservationIgnored private var displayedFraction = 0.0
     @ObservationIgnored private var revealStart: TimeInterval?
-    @ObservationIgnored private var origin = CGPoint(x: 0.5, y: 0.5)
-    @ObservationIgnored private var pointer = CGPoint(x: 0.5, y: 0.5)
-    @ObservationIgnored private var lastObservedPointer: CGPoint?
-    @ObservationIgnored private var laggedPointer = CGPoint(x: 0.5, y: 0.5)
-    @ObservationIgnored private var previousPointer = CGPoint(x: 0.5, y: 0.5)
+    @ObservationIgnored private var lastKnownSize = CGSize(
+        width: ResultPanelHeightPolicy.panelWidth,
+        height: ResultPanelHeightPolicy.compactHeight
+    )
+    @ObservationIgnored private var originPoint = CGPoint(
+        x: ResultPanelHeightPolicy.panelWidth * 0.5,
+        y: ResultPanelHeightPolicy.compactHeight * 0.5
+    )
+    @ObservationIgnored private var pointerPoint = CGPoint(
+        x: ResultPanelHeightPolicy.panelWidth * 0.5,
+        y: ResultPanelHeightPolicy.compactHeight * 0.5
+    )
+    @ObservationIgnored private var lastObservedPointerPoint: CGPoint?
+    @ObservationIgnored private var laggedPointerPoint = CGPoint(
+        x: ResultPanelHeightPolicy.panelWidth * 0.5,
+        y: ResultPanelHeightPolicy.compactHeight * 0.5
+    )
+    @ObservationIgnored private var previousPointerPoint = CGPoint(
+        x: ResultPanelHeightPolicy.panelWidth * 0.5,
+        y: ResultPanelHeightPolicy.compactHeight * 0.5
+    )
     @ObservationIgnored private var holdingAutoClose = false
     @ObservationIgnored private var onActivity: ((Bool) -> Void)?
 
@@ -119,6 +136,7 @@ final class CompressionAnimationPresentation {
             lastLabel = -1
             displayedFraction = 0
             revealStart = nil
+            revealAnchorHeight = nil
             isVisible = true
             blocksContent = true
             isComplete = false
@@ -135,25 +153,31 @@ final class CompressionAnimationPresentation {
     }
 
     func pointerMoved(to point: CGPoint, in size: CGSize) {
-        let normalized = CGPoint(
-            x: min(1, max(0, point.x / max(1, size.width))),
-            y: min(1, max(0, point.y / max(1, size.height)))
+        let clampedSize = CGSize(width: max(1, size.width), height: max(1, size.height))
+        lastKnownSize = clampedSize
+        let clampedPoint = CGPoint(
+            x: min(clampedSize.width, max(0, point.x)),
+            y: min(clampedSize.height, max(0, point.y))
         )
-        pointer = normalized
-        lastObservedPointer = normalized
+        pointerPoint = clampedPoint
+        lastObservedPointerPoint = clampedPoint
         guard isVisible else { return }
         reveal()
     }
 
     func pointerExited() {
-        lastObservedPointer = nil
+        lastObservedPointerPoint = nil
     }
 
     func reveal() {
         guard isVisible, revealStart == nil else { return }
-        origin = lastObservedPointer ?? pointer
-        laggedPointer = origin
-        previousPointer = origin
+        revealAnchorHeight = max(1, lastKnownSize.height)
+        originPoint = lastObservedPointerPoint ?? CGPoint(
+            x: lastKnownSize.width * 0.5,
+            y: lastKnownSize.height * 0.5
+        )
+        laggedPointerPoint = originPoint
+        previousPointerPoint = originPoint
         revealStart = CACurrentMediaTime()
         isRevealing = true
     }
@@ -162,6 +186,7 @@ final class CompressionAnimationPresentation {
         if isVisible { isVisible = false }
         if blocksContent { blocksContent = false }
         if isRevealing { isRevealing = false }
+        if revealAnchorHeight != nil { revealAnchorHeight = nil }
         setHoldingAutoClose(false)
     }
 
@@ -182,6 +207,9 @@ final class CompressionAnimationPresentation {
         let now = CACurrentMediaTime()
         let dt = min(0.1, max(0, now - lastFrame))
         lastFrame = now
+        if size.width > 1, size.height > 1 {
+            lastKnownSize = size
+        }
         timeline?.advance(to: now)
         guard let timeline else { return CompressionAnimationUniforms() }
         displayedFraction += (snapshot.fraction - displayedFraction) * (1 - exp(-dt / 0.22))
@@ -211,7 +239,7 @@ final class CompressionAnimationPresentation {
         var frame = CompressionAnimationUniforms()
         frame.viewport = SIMD4(Float(size.width), Float(size.height), Float(elapsed), Float(front))
         frame.phase = SIMD4(Float(opening), Float(finish), Float(fogTime), dark ? 1 : 0)
-        frame.options = SIMD4(reducedMotion ? 1 : 0, Float(min(1, elapsed / 0.15)), Float(cycleSeed), pixelScale)
+        frame.options = SIMD4(reducedMotion ? 1 : 0, 1.0, Float(cycleSeed), pixelScale)
 
         // Precompute fog uniforms once per frame.
         let ft = reducedMotion ? 0.0 : fogTime
@@ -269,12 +297,24 @@ final class CompressionAnimationPresentation {
             let duration = reducedMotion ? 0.2 : 1.35
             let progress = min(1, age / duration)
             let amount = 1 - pow(1 - progress, 3)
-            previousPointer = laggedPointer
+            previousPointerPoint = laggedPointerPoint
             let follow = 1 - exp(-dt / 0.085)
-            laggedPointer.x += (pointer.x - laggedPointer.x) * follow
-            laggedPointer.y += (pointer.y - laggedPointer.y) * follow
-            frame.reveal = SIMD4(Float(origin.x), Float(origin.y), Float(amount), Float(age))
-            frame.cursor = SIMD4(Float(laggedPointer.x), Float(laggedPointer.y), Float(previousPointer.x), Float(previousPointer.y))
+            laggedPointerPoint.x += (pointerPoint.x - laggedPointerPoint.x) * follow
+            laggedPointerPoint.y += (pointerPoint.y - laggedPointerPoint.y) * follow
+            let safeW = max(1.0, Double(size.width))
+            let safeH = max(1.0, Double(size.height))
+            frame.reveal = SIMD4(
+                Float(Double(originPoint.x) / safeW),
+                Float(Double(originPoint.y) / safeH),
+                Float(amount),
+                Float(age)
+            )
+            frame.cursor = SIMD4(
+                Float(Double(laggedPointerPoint.x) / safeW),
+                Float(Double(laggedPointerPoint.y) / safeH),
+                Float(Double(previousPointerPoint.x) / safeW),
+                Float(Double(previousPointerPoint.y) / safeH)
+            )
             let nextTextOpacity = max(0, 1 - age / 0.24)
             if textOpacity != nextTextOpacity { textOpacity = nextTextOpacity }
             if age >= 0.18, blocksContent { blocksContent = false }
@@ -339,6 +379,21 @@ struct CompressionAnimationOverlay: View {
     var body: some View {
         GeometryReader { geometry in
             ZStack {
+                if !presentation.isRevealing {
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [
+                                Color(red: 20.0 / 255.0, green: 27.0 / 255.0, blue: 42.0 / 255.0),
+                                Color(red: 14.0 / 255.0, green: 18.0 / 255.0, blue: 29.0 / 255.0),
+                            ]
+                            : [
+                                Color(red: 249.0 / 255.0, green: 251.0 / 255.0, blue: 255.0 / 255.0),
+                                Color(red: 227.0 / 255.0, green: 236.0 / 255.0, blue: 246.0 / 255.0),
+                            ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
                 if CompressionMetalResources.shared != nil {
                     CompressionMetalSurface(
                         presentation: presentation,
@@ -364,10 +419,11 @@ struct CompressionAnimationOverlay: View {
                             }
                         }
                 }
+                let layoutHeight = presentation.revealAnchorHeight ?? geometry.size.height
                 Text(presentation.hint)
                     .font(.system(size: 11))
                     .foregroundStyle(inkColor.opacity(0.62))
-                    .position(x: geometry.size.width / 2, y: geometry.size.height * 0.20)
+                    .position(x: geometry.size.width / 2, y: layoutHeight * 0.20)
                     .opacity(presentation.textOpacity)
                 VStack(spacing: 7) {
                     CompressionProgressNumber(value: presentation.percent, size: presentation.isComplete ? 42 : 25)
@@ -375,7 +431,7 @@ struct CompressionAnimationOverlay: View {
                         .font(.system(size: 11))
                 }
                 .foregroundStyle(inkColor)
-                .position(x: geometry.size.width / 2, y: geometry.size.height * (presentation.isComplete ? 0.5 : 0.77))
+                .position(x: geometry.size.width / 2, y: layoutHeight * (presentation.isComplete ? 0.5 : 0.77))
                 .opacity(presentation.textOpacity)
                 .animation(reducedMotion ? nil : .easeInOut(duration: 0.55), value: presentation.isComplete)
                 .animation(reducedMotion ? nil : .easeInOut(duration: 0.22), value: presentation.brightBackground)
@@ -561,7 +617,7 @@ private final class CompressionMetalView: MTKView, MTKViewDelegate {
         if preferredFramesPerSecond != frameRate { preferredFramesPerSecond = frameRate }
         let paused = window == nil || !isVisibleWindow || !presentation.isVisible || isStaticSettled
         if isPaused != paused { isPaused = paused }
-        if forceRedraw, isVisibleWindow, presentation.isVisible, isStaticSettled {
+        if forceRedraw, isVisibleWindow, presentation.isVisible, bounds.width > 0, bounds.height > 0 {
             draw()
         }
     }

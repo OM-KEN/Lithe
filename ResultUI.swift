@@ -11,8 +11,9 @@ struct ResultActions {
     let revealItem: (UUID) -> Void
     let copyItem: (UUID) -> Void
     let resizeItem: (UUID, ResizeOption?) -> Void
+    let resizeItems: ([UUID], ResizeOption?) -> Void
     let zip: () -> Void
-    let trashAllOriginals: () -> Void
+    let trashOriginals: () -> Void
     let undoBannerAction: (BannerUndoAction) -> Void
     let openAbout: () -> Void
     let openSettings: () -> Void
@@ -30,6 +31,7 @@ struct ResultActions {
     let panelMoved: () -> Void
     let refreshOutputPresence: () -> Void
     let removeImageRecord: (UUID) -> Void
+    let removeImageRecords: (Set<UUID>) -> Void
     let removeZipRecord: (UUID) -> Void
 }
 
@@ -52,9 +54,9 @@ private final class ResultScrollController {
 
 @MainActor
 private final class ResultPanelEventBridge {
-    var onScrollExpandRequested: (() -> Void)?
+    var onPointerHoverChanged: ((Bool) -> Void)?
     var onLayoutMetricsChanged: (() -> Void)?
-    var onAnimationVisibilityChanged: ((Bool) -> Void)?
+    var onAnimationCoveringChanged: ((Bool) -> Void)?
 }
 
 @MainActor
@@ -69,10 +71,9 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     private let actions: ResultActions
     private let eventBridge = ResultPanelEventBridge()
     private let scrollController = ResultScrollController()
+    private let compressionAnimation = CompressionAnimationPresentation()
     private var sessionVisibleFrame: NSRect?
-    private var scrollMonitor: Any?
-    private var isScrollExpanded = false
-    private var isAnimationVisible = false
+    private var expansionState = ResultPanelExpansionState()
     private var hasPreservedPresentation = false
     private var preservedScrollOffsetY: CGFloat = 0
     private var targetPanelHeight = ResultPanelHeightPolicy.compactHeight
@@ -98,17 +99,20 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
                 model: model,
                 actions: actions,
                 scrollController: scrollController,
+                compressionAnimation: compressionAnimation,
                 updateService: resolvedUpdateService,
-                onScrollExpandRequested: { bridge.onScrollExpandRequested?() },
+                onPointerHoverChanged: { bridge.onPointerHoverChanged?($0) },
                 onLayoutMetricsChanged: { bridge.onLayoutMetricsChanged?() },
-                onAnimationVisibilityChanged: { bridge.onAnimationVisibilityChanged?($0) }
+                onAnimationCoveringChanged: { bridge.onAnimationCoveringChanged?($0) }
             )
         )
         super.init()
-        bridge.onScrollExpandRequested = { [weak self] in self?.expandForScrollingIfNeeded() }
+        bridge.onPointerHoverChanged = { [weak self] hovered in
+            self?.handlePointerHoverChanged(hovered)
+        }
         bridge.onLayoutMetricsChanged = { [weak self] in self?.updatePanelHeight(animated: true) }
-        bridge.onAnimationVisibilityChanged = { [weak self] visible in
-            self?.handleAnimationVisibilityChanged(visible)
+        bridge.onAnimationCoveringChanged = { [weak self] covering in
+            self?.handleAnimationCoveringChanged(covering)
         }
 
         let bounds = NSRect(origin: .zero, size: Self.contentSize)
@@ -150,17 +154,6 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         panel.isOpaque = false
         panel.hasShadow = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-
-        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            self?.handleScrollWheel(event)
-            return event
-        }
-    }
-
-    deinit {
-        if let scrollMonitor {
-            NSEvent.removeMonitor(scrollMonitor)
-        }
     }
 
     func show() {
@@ -169,19 +162,31 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         if !wasVisible {
             if hasPreservedPresentation {
                 hasPreservedPresentation = false
+                syncCompressionAnimationBeforeDisplay()
                 updatePanelHeight(animated: false)
+                hostingView.layoutSubtreeIfNeeded()
                 panel.orderFrontRegardless()
                 restoreScrollOffset(preservedScrollOffsetY)
                 return
             }
             resetToCompactHeight()
+            syncCompressionAnimationBeforeDisplay()
             positionNearCopied()
+            hostingView.layoutSubtreeIfNeeded()
             panel.orderFrontRegardless()
             restoreScrollOffset(0)
             return
         }
+        syncCompressionAnimationBeforeDisplay()
         updatePanelHeight(animated: true)
         panel.orderFrontRegardless()
+    }
+
+    private func syncCompressionAnimationBeforeDisplay() {
+        compressionAnimation.update(model.compressionProgress, onActivity: actions.animationActivity)
+        let covering = compressionAnimation.isVisible && !compressionAnimation.isRevealing
+        let cardCount = model.items.count + model.zipItems.count
+        expansionState.setAnimationCoveringContent(covering, cardCount: cardCount)
     }
 
     func hide(preservingPresentation: Bool = false) {
@@ -240,36 +245,26 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         return nil
     }
 
-    func expandForScrollingIfNeeded() {
+    private func handlePointerHoverChanged(_ hovered: Bool) {
         let cardCount = model.items.count + model.zipItems.count
-        guard !isAnimationVisible, ResultPanelHeightPolicy.canExpand(cardCount: cardCount) else { return }
-        guard !isScrollExpanded else { return }
-        isScrollExpanded = true
-        updatePanelHeight(animated: true)
+        let previous = expansionState
+        expansionState.setHovered(hovered, cardCount: cardCount)
+        if expansionState.shouldUseExpandedHeight != previous.shouldUseExpandedHeight {
+            updatePanelHeight(animated: true)
+        }
     }
 
-    private func handleScrollWheel(_ event: NSEvent) {
-        guard panel.isVisible,
-              event.window === panel,
-              !isAnimationVisible,
-              event.momentumPhase.isEmpty,
-              event.scrollingDeltaY < -0.5,
-              let contentView = panel.contentView,
-              contentView.bounds.contains(event.locationInWindow) else { return }
-        expandForScrollingIfNeeded()
-    }
-
-    private func handleAnimationVisibilityChanged(_ visible: Bool) {
-        guard isAnimationVisible != visible else { return }
-        isAnimationVisible = visible
-        if visible, isScrollExpanded {
-            isScrollExpanded = false
+    private func handleAnimationCoveringChanged(_ covering: Bool) {
+        let cardCount = model.items.count + model.zipItems.count
+        let previous = expansionState
+        expansionState.setAnimationCoveringContent(covering, cardCount: cardCount)
+        if expansionState.shouldUseExpandedHeight != previous.shouldUseExpandedHeight {
             updatePanelHeight(animated: panel.isVisible)
         }
     }
 
     private func resetToCompactHeight() {
-        isScrollExpanded = false
+        expansionState.reset()
         targetPanelHeight = Self.contentSize.height
         if abs(panel.frame.height - Self.contentSize.height) > 0.5
             || abs(panel.frame.width - Self.contentSize.width) > 0.5 {
@@ -279,14 +274,12 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
 
     private func updatePanelHeight(animated: Bool) {
         let cardCount = model.items.count + model.zipItems.count
-        if !ResultPanelHeightPolicy.canExpand(cardCount: cardCount) {
-            isScrollExpanded = false
-        }
+        expansionState.reconcile(cardCount: cardCount)
         let visible = panel.screen?.visibleFrame ?? resolvedVisibleFrame()
         let desiredHeight = ResultPanelHeightPolicy.targetHeight(
             cardCount: cardCount,
             hasBanner: model.bannerMessage != nil,
-            isScrollExpanded: isScrollExpanded && !isAnimationVisible,
+            isScrollExpanded: expansionState.shouldUseExpandedHeight,
             availableHeight: visible?.height
         )
         guard abs(desiredHeight - targetPanelHeight) > 0.5
@@ -369,14 +362,20 @@ struct ResultView: View {
     let model: SessionModel
     let actions: ResultActions
     fileprivate let scrollController: ResultScrollController
+    let compressionAnimation: CompressionAnimationPresentation
     @ObservedObject var updateService: AppUpdateService
-    var onScrollExpandRequested: () -> Void = {}
+    var onPointerHoverChanged: (Bool) -> Void = { _ in }
     var onLayoutMetricsChanged: () -> Void = {}
-    var onAnimationVisibilityChanged: (Bool) -> Void = { _ in }
+    var onAnimationCoveringChanged: (Bool) -> Void = { _ in }
     @State private var cardFrames: [UUID: CGRect] = [:]
-    @State private var compressionAnimation = CompressionAnimationPresentation()
     @State private var panelSize = ResultPanelController.contentSize
     @State private var pointerPosition: CGPoint?
+    @State private var activeCardResizePopoverIDs: Set<UUID> = []
+    @State private var isBatchResizePopoverPresented = false
+    @State private var isBatchCustomResizePopoverPresented = false
+    @State private var isTransitioningToBatchCustomPopover = false
+    @State private var batchCustomKind: ResizePresetKind = .percentage
+    @State private var batchCustomValueText = "50"
     @AppStorage(LitheDefaults.resizeReminderWidthEnabled)
     private var reminderWidthEnabled = true
     @AppStorage(LitheDefaults.resizeReminderWidthPixels)
@@ -421,6 +420,28 @@ struct ResultView: View {
         model.activities.contains(.processing)
     }
 
+    private var isAnimationCoveringContent: Bool {
+        compressionAnimation.isVisible && !compressionAnimation.isRevealing
+    }
+
+    private var selectedItems: [SessionItem] {
+        model.selectedItems
+    }
+
+    private var hasSelection: Bool {
+        !selectedItems.isEmpty
+    }
+
+    private var isAnySelectionResizePopoverActive: Bool {
+        isBatchResizePopoverPresented
+            || isBatchCustomResizePopoverPresented
+            || isTransitioningToBatchCustomPopover
+    }
+
+    private var isAnyResizePopoverActive: Bool {
+        !activeCardResizePopoverIDs.isEmpty || isAnySelectionResizePopoverActive
+    }
+
     var body: some View {
         let _ = model.outputPresenceRevision
         VStack(spacing: 0) {
@@ -441,6 +462,7 @@ struct ResultView: View {
                             ResultImageCard(
                                 item: item,
                                 isSelected: model.selectedItemIDs.contains(item.id),
+                                pointerLocation: pointerPosition,
                                 canInspect: item.canInspect && !isProcessing,
                                 canReveal: accessible,
                                 canCopy: accessible,
@@ -457,7 +479,13 @@ struct ResultView: View {
                                 onReveal: { actions.revealItem(item.id) },
                                 onCopy: { actions.copyItem(item.id) },
                                 onResize: { actions.resizeItem(item.id, $0) },
-                                onResizePopoverActivity: actions.resizePopoverActivity,
+                                onResizePopoverActivity: { active in
+                                    if active {
+                                        activeCardResizePopoverIDs.insert(item.id)
+                                    } else {
+                                        activeCardResizePopoverIDs.remove(item.id)
+                                    }
+                                },
                                 onPrepareDrag: { actions.prepareImageDrag(item.id, $0) },
                                 onDragActivity: actions.dragActivity,
                                 onRemove: { actions.removeImageRecord(item.id) }
@@ -492,11 +520,7 @@ struct ResultView: View {
                     .onPreferenceChange(ResultCardFramePreferenceKey.self) { cardFrames = $0 }
                 }
                 .scrollIndicators(.automatic)
-                .resultScrollBehavior(
-                    scrollController: scrollController,
-                    canExpand: totalCardCount > ResultPanelHeightPolicy.cardsPerRow && !compressionAnimation.isVisible,
-                    onExpand: onScrollExpandRequested
-                )
+                .resultScrollBehavior(scrollController: scrollController)
             }
 
             if let banner = model.bannerMessage {
@@ -518,7 +542,7 @@ struct ResultView: View {
                 }
                 .padding(.horizontal, 11)
                 .padding(.vertical, 4.5)
-                .background(.primary.opacity(0.08), in: Capsule())
+                .swissNativeGlassCapsule()
                 .padding(.horizontal, 20)
                 .padding(.bottom, 10)
                 .background { WindowDragHandleSurface() }
@@ -529,7 +553,9 @@ struct ResultView: View {
                     resultBarSeparator
                 }
         }
+        .opacity(isAnimationCoveringContent ? 0 : 1)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .coordinateSpace(name: ResultPanelCoordinateSpace.name)
         .background {
             ZStack {
                 SwissOptics.chassisGlaze
@@ -558,15 +584,27 @@ struct ResultView: View {
             }
             .allowsHitTesting(false)
         }
-        .onHover(perform: actions.hoverActivity)
+        .onHover { hovering in
+            actions.hoverActivity(hovering)
+            if hovering {
+                if !isAnimationCoveringContent {
+                    onPointerHoverChanged(true)
+                }
+            } else {
+                onPointerHoverChanged(false)
+            }
+        }
         .onContinuousHover { phase in
             switch phase {
             case .active(let point):
                 pointerPosition = point
                 compressionAnimation.pointerMoved(to: point, in: panelSize)
+                onAnimationCoveringChanged(isAnimationCoveringContent)
+                onPointerHoverChanged(true)
             case .ended:
                 pointerPosition = nil
                 compressionAnimation.pointerExited()
+                onPointerHoverChanged(false)
             }
         }
         .onChange(of: model.compressionProgress, initial: true) { _, progress in
@@ -574,9 +612,10 @@ struct ResultView: View {
             if let pointerPosition {
                 compressionAnimation.pointerMoved(to: pointerPosition, in: panelSize)
             }
+            onAnimationCoveringChanged(isAnimationCoveringContent)
         }
-        .onChange(of: compressionAnimation.isVisible, initial: true) { _, visible in
-            onAnimationVisibilityChanged(visible)
+        .onChange(of: isAnimationCoveringContent, initial: true) { _, covering in
+            onAnimationCoveringChanged(covering)
         }
         .onChange(of: totalCardCount) { _, _ in
             onLayoutMetricsChanged()
@@ -588,7 +627,32 @@ struct ResultView: View {
         .onChange(of: model.isClosing) { _, closing in
             if closing { compressionAnimation.stop() }
         }
-        .onDisappear { compressionAnimation.stop() }
+        .onChange(of: hasSelection) { _, selected in
+            if !selected {
+                isBatchResizePopoverPresented = false
+                isBatchCustomResizePopoverPresented = false
+                isTransitioningToBatchCustomPopover = false
+            }
+        }
+        .onChange(of: isAnyResizePopoverActive) { _, active in
+            actions.resizePopoverActivity(active)
+        }
+        .onChange(of: isBatchCustomResizePopoverPresented) { _, presented in
+            if presented {
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows
+                    .first(where: { $0 is LitheResultPanel })?
+                    .makeKeyAndOrderFront(nil)
+            }
+        }
+        .onDisappear {
+            compressionAnimation.stop()
+            activeCardResizePopoverIDs.removeAll()
+            isBatchResizePopoverPresented = false
+            isBatchCustomResizePopoverPresented = false
+            isTransitioningToBatchCustomPopover = false
+            actions.resizePopoverActivity(false)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
             actions.menuActivity(true)
         }
@@ -627,9 +691,14 @@ struct ResultView: View {
         ZStack {
             Button("") {
                 guard !compressionAnimation.blocksContent,
-                      !model.inspectableItems.isEmpty,
                       !isProcessing else { return }
-                actions.inspect()
+                if selectedItems.count == 1, let selected = selectedItems.first {
+                    guard selected.canInspect else { return }
+                    actions.inspectItem(selected.id)
+                } else {
+                    guard !model.inspectableItems.isEmpty else { return }
+                    actions.inspect()
+                }
             }
             .keyboardShortcut(.space, modifiers: [])
 
@@ -740,45 +809,176 @@ struct ResultView: View {
 
     private var toolbar: some View {
         HStack(spacing: 0) {
-            toolbarActionButton(
-                title: "对照检查",
-                symbol: "rectangle.split.2x1",
-                help: "对照检查压缩前后 (空格)",
-                variant: .primary,
-                disabled: model.inspectableItems.isEmpty || isProcessing,
-                action: actions.inspect
-            )
-            dockDivider
-            toolbarActionButton(
-                title: "定位文件",
-                symbol: "folder",
-                help: "在 Finder 中定位结果文件",
-                variant: .neutral,
-                disabled: model.selectedOrAllPublishedURLs().isEmpty,
-                action: actions.reveal
-            )
-            dockDivider
-            toolbarActionButton(
-                title: "全部打包",
-                symbol: "archivebox",
-                help: "将结果全部打包为 ZIP",
-                variant: .neutral,
-                disabled: model.selectedOrAllEffectiveItems().isEmpty,
-                action: actions.zip
-            )
-            dockDivider
-            toolbarActionButton(
-                title: "删除原图",
-                symbol: "trash",
-                help: "将全部成功项的原图移到废纸篓",
-                variant: .danger,
-                disabled: !model.items.contains(where: { $0.status == .ready && $0.trashedURL == nil }),
-                role: .destructive,
-                action: actions.trashAllOriginals
-            )
+            if hasSelection {
+                selectionToolbar
+            } else {
+                defaultToolbar
+            }
         }
         .frame(maxWidth: .infinity)
         .frame(height: 62)
+    }
+
+    @ViewBuilder
+    private var defaultToolbar: some View {
+        let packable = model.selectedOrAllEffectiveItems()
+        let trashable = model.selectedOrAllTrashableItems()
+        toolbarActionButton(
+            title: "对照检查",
+            symbol: "rectangle.split.2x1",
+            help: "对照检查压缩前后 (空格)",
+            variant: .primary,
+            disabled: model.inspectableItems.isEmpty || isProcessing,
+            action: actions.inspect
+        )
+        dockDivider
+        toolbarActionButton(
+            title: "定位文件",
+            symbol: "folder",
+            help: "在 Finder 中定位结果文件",
+            variant: .neutral,
+            disabled: model.selectedOrAllPublishedURLs().isEmpty,
+            action: actions.reveal
+        )
+        dockDivider
+        toolbarActionButton(
+            title: "全部打包",
+            symbol: "archivebox",
+            help: "将结果全部打包为 ZIP",
+            variant: .neutral,
+            disabled: packable.isEmpty || packable.contains(where: \.isRecompressing),
+            action: actions.zip
+        )
+        dockDivider
+        toolbarActionButton(
+            title: "删除原图",
+            symbol: "trash",
+            help: "将全部成功项的原图移到废纸篓",
+            variant: .danger,
+            disabled: trashable.isEmpty,
+            role: .destructive,
+            action: actions.trashOriginals
+        )
+    }
+
+    @ViewBuilder
+    private var selectionToolbar: some View {
+        let isSingle = selectedItems.count == 1
+        let packable = model.selectedOrAllEffectiveItems()
+        let packDisabled = packable.isEmpty || packable.contains(where: \.isRecompressing)
+        let trashable = model.selectedOrAllTrashableItems()
+        let resizable = model.selectedResizableItems()
+        let removable = model.selectedRemovableItems()
+        let selectedRecompressing = selectedItems.contains(where: \.isRecompressing)
+        let resizeDisabled = resizable.isEmpty || isProcessing
+
+        toolbarActionButton(
+            title: "调整尺寸",
+            symbol: "arrow.down.right.and.arrow.up.left",
+            help: isSingle ? "调整选中图片的尺寸" : "统一调整选中图片的尺寸",
+            variant: .neutral,
+            isActive: isAnySelectionResizePopoverActive,
+            badgeCount: resizeDisabled ? nil : resizable.count,
+            disabled: resizeDisabled,
+            action: { isBatchResizePopoverPresented = true }
+        )
+        .popover(isPresented: $isBatchResizePopoverPresented, arrowEdge: .top) {
+            if !resizable.isEmpty {
+                BatchResizePopoverView(
+                    presets: resizePresets,
+                    items: resizable,
+                    isRecompressing: selectedRecompressing,
+                    onSelect: { option in
+                        isBatchResizePopoverPresented = false
+                        actions.resizeItems(resizable.map(\.id), option)
+                    },
+                    onRequestCustom: {
+                        transitionToBatchCustomResizePopover(for: resizable)
+                    }
+                )
+            }
+        }
+        .background {
+            Color.clear
+                .popover(isPresented: $isBatchCustomResizePopoverPresented, arrowEdge: .top) {
+                    if !resizable.isEmpty {
+                        BatchCustomResizePopoverView(
+                            items: resizable,
+                            isRecompressing: selectedRecompressing,
+                            customResizeKind: $batchCustomKind,
+                            customResizeInput: $batchCustomValueText,
+                            onApply: { option in
+                                isBatchCustomResizePopoverPresented = false
+                                actions.resizeItems(resizable.map(\.id), option)
+                            }
+                        )
+                    }
+                }
+        }
+        dockDivider
+        toolbarActionButton(
+            title: "打包",
+            symbol: "archivebox",
+            help: isSingle ? "将选中图片打包为 ZIP" : "将选中的 \(packable.count) 张图片打包为 ZIP",
+            variant: .neutral,
+            badgeCount: packDisabled ? nil : packable.count,
+            disabled: packDisabled,
+            action: actions.zip
+        )
+        dockDivider
+        toolbarActionButton(
+            title: "移除",
+            symbol: "xmark.circle",
+            help: isSingle ? "从结果中移除选中图片" : "从结果中移除选中的 \(removable.count) 张图片",
+            variant: .neutral,
+            badgeCount: removable.isEmpty ? nil : removable.count,
+            disabled: removable.isEmpty,
+            action: { actions.removeImageRecords(Set(removable.map(\.id))) }
+        )
+        dockDivider
+        toolbarActionButton(
+            title: "删除原图",
+            symbol: "trash",
+            help: isSingle ? "将选中图片的原图移到废纸篓" : "将选中成功项的原图移到废纸篓",
+            variant: .danger,
+            badgeCount: trashable.isEmpty ? nil : trashable.count,
+            disabled: trashable.isEmpty,
+            role: .destructive,
+            action: actions.trashOriginals
+        )
+    }
+
+    private func synchronizeBatchCustomResizeDefaults(for items: [SessionItem]) {
+        if let applied = BatchResizePolicy.uniformAppliedResize(in: items) {
+            switch applied {
+            case let .percentage(percent):
+                batchCustomKind = .percentage
+                batchCustomValueText = "\(percent)"
+            case let .maxWidth(width):
+                batchCustomKind = .maxWidth
+                batchCustomValueText = "\(width)"
+            case let .maxHeight(height):
+                batchCustomKind = .maxHeight
+                batchCustomValueText = "\(height)"
+            case let .maxLongEdge(edge):
+                let uniform = BatchResizePolicy.uniformOriginalSize(in: items)
+                batchCustomKind = (uniform.map { $0.width >= $0.height } ?? true) ? .maxWidth : .maxHeight
+                batchCustomValueText = "\(edge)"
+            }
+        } else {
+            batchCustomKind = .percentage
+            batchCustomValueText = "50"
+        }
+    }
+
+    private func transitionToBatchCustomResizePopover(for items: [SessionItem]) {
+        synchronizeBatchCustomResizeDefaults(for: items)
+        isTransitioningToBatchCustomPopover = true
+        isBatchResizePopoverPresented = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            isBatchCustomResizePopoverPresented = true
+            isTransitioningToBatchCustomPopover = false
+        }
     }
 
     private var dockDivider: some View {
@@ -816,6 +1016,8 @@ struct ResultView: View {
         symbol: String,
         help: String,
         variant: SwissDockVariant,
+        isActive: Bool = false,
+        badgeCount: Int? = nil,
         disabled: Bool = false,
         role: ButtonRole? = nil,
         action: @escaping () -> Void
@@ -825,15 +1027,15 @@ struct ResultView: View {
                 Image(systemName: symbol)
                     .font(.system(size: 16, weight: variant == .primary ? .semibold : .regular))
                 Text(title)
-                    .font(.system(size: 11.5, weight: variant == .primary ? .semibold : .medium))
+                    .font(.system(size: 11.5, weight: variant == .primary || isActive ? .semibold : .medium))
                     .lineLimit(1)
             }
         }
-        .buttonStyle(SwissDockActionButtonStyle(variant: variant))
+        .buttonStyle(SwissDockActionButtonStyle(variant: variant, isActive: isActive, badgeCount: badgeCount))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .disabled(disabled)
         .help(help)
-        .accessibilityLabel(title)
+        .accessibilityLabel(badgeCount.map { "\(title) (\($0))" } ?? title)
     }
 
 }
@@ -841,6 +1043,7 @@ struct ResultView: View {
 private struct ResultImageCard: View {
     let item: SessionItem
     let isSelected: Bool
+    let pointerLocation: CGPoint?
     let canInspect: Bool
     let canReveal: Bool
     let canCopy: Bool
@@ -873,6 +1076,15 @@ private struct ResultImageCard: View {
         isHovered || isResizeButtonHovered || isAnyResizePopoverActive
     }
 
+    private var isCardProcessing: Bool {
+        switch item.status {
+        case .snapshotting, .queued, .processing:
+            return true
+        case .ready, .noBenefit, .failed:
+            return item.isRecompressing
+        }
+    }
+
     private var hasCompletedMetrics: Bool {
         item.status == .ready || item.status == .noBenefit
     }
@@ -886,7 +1098,8 @@ private struct ResultImageCard: View {
     }
 
     private var showsTopOverlay: Bool {
-        hasCompletedMetrics
+        !isCardProcessing
+            && hasCompletedMetrics
             && item.displayedPixelSize != nil
             && (showHoverState || item.isResized || (isNormalReadyCard && showDimensionReminder))
     }
@@ -934,13 +1147,9 @@ private struct ResultImageCard: View {
                     .allowsHitTesting(false)
             }
             .overlay {
-                if isSelected {
-                    SwissSelectionAura(cornerRadius: 10)
-                } else {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(cardBorderColor, lineWidth: 0.7)
-                        .allowsHitTesting(false)
-                }
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(cardBorderColor, lineWidth: 0.7)
+                    .allowsHitTesting(false)
             }
             .overlay {
                 ImageCardDragSource(
@@ -1009,13 +1218,26 @@ private struct ResultImageCard: View {
             .animation(.easeOut(duration: 0.14), value: showHoverState)
 
             Text(item.publishedURL?.lastPathComponent ?? item.sourceURL.lastPathComponent)
-                .font(.system(size: 11.5))
+                .font(.system(size: 11.5, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(isSelected ? SwissOptics.ink : SwissOptics.inkSecondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(width: 96, height: 16)
                 .help(item.publishedURL?.lastPathComponent ?? item.sourceURL.lastPathComponent)
         }
         .frame(width: 96)
+        .background {
+            if isSelected {
+                SwissSelectionTile(
+                    cornerRadius: 15,
+                    pointerLocation: pointerLocation,
+                    coordinateSpaceName: ResultPanelCoordinateSpace.name
+                )
+                .padding(-7)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.14), value: isSelected)
         .onChange(of: isAnyResizePopoverActive) { _, active in
             onResizePopoverActivity(active)
         }
@@ -1346,6 +1568,10 @@ private struct ResultImageCard: View {
         }
         .frame(width: 96, height: 96)
     }
+}
+
+private enum ResultPanelCoordinateSpace {
+    static let name = "LitheResultPanel"
 }
 
 private enum ResultGridCoordinateSpace {
@@ -2006,17 +2232,11 @@ extension View {
 
     @ViewBuilder
     fileprivate func resultScrollBehavior(
-        scrollController: ResultScrollController,
-        canExpand: Bool,
-        onExpand: @escaping () -> Void
+        scrollController: ResultScrollController
     ) -> some View {
         if #available(macOS 15, *) {
             self.modifier(
-                ResultScrollStateModifier(
-                    scrollController: scrollController,
-                    canExpand: canExpand,
-                    onExpand: onExpand
-                )
+                ResultScrollStateModifier(scrollController: scrollController)
             )
         } else {
             self
@@ -2027,8 +2247,6 @@ extension View {
 @available(macOS 15, *)
 private struct ResultScrollStateModifier: ViewModifier {
     let scrollController: ResultScrollController
-    let canExpand: Bool
-    let onExpand: () -> Void
     @State private var scrollPosition = ScrollPosition(y: 0)
 
     func body(content: Content) -> some View {
@@ -2037,11 +2255,7 @@ private struct ResultScrollStateModifier: ViewModifier {
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
             } action: { _, offset in
-                let normalized = max(0, offset)
-                scrollController.latestOffsetY = normalized
-                if canExpand, normalized > 4 {
-                    onExpand()
-                }
+                scrollController.latestOffsetY = max(0, offset)
             }
             .onChange(of: scrollController.restoreRequestID) { _, _ in
                 guard let target = scrollController.targetRestoreOffsetY else { return }

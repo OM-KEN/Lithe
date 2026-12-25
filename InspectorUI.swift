@@ -447,8 +447,6 @@ struct InspectorView: View {
 
     private var warningBadgeForeground: Color { SwissOptics.amber }
 
-    private var warningBadgeBackground: Color { SwissOptics.amberSoft }
-
     private var warningIconColor: Color { SwissOptics.amber }
 
     private var currentItem: SessionItem? {
@@ -472,7 +470,7 @@ struct InspectorView: View {
                 .foregroundStyle(warningBadgeForeground)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4.5)
-                .background(warningBadgeBackground, in: Capsule())
+                .swissNativeGlassCapsule()
                 .fixedSize()
                 .help("存在更小结果，建议放大对比文字、边缘与渐变")
             }
@@ -659,11 +657,7 @@ struct InspectorView: View {
                         .foregroundStyle(SwissOptics.accent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(SwissOptics.accentSoft, in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(SwissOptics.accentBorder, lineWidth: 1)
-                        }
+                        .swissNativeGlassCapsule()
                 }
                 if let qualityWarning {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -1636,6 +1630,297 @@ struct CustomResizePopoverView: View {
             DispatchQueue.main.async {
                 isCustomFieldFocused = true
             }
+        }
+    }
+}
+
+struct BatchResizePopoverView: View {
+    let presets: [ResizePresetItem]
+    let items: [SessionItem]
+    let isRecompressing: Bool
+    let onSelect: (ResizeOption?) -> Void
+    let onRequestCustom: () -> Void
+
+    private var uniformOriginalSize: ImagePixelSize? {
+        BatchResizePolicy.uniformOriginalSize(in: items)
+    }
+
+    private var uniformAppliedResize: ResizeOption? {
+        BatchResizePolicy.uniformAppliedResize(in: items)
+    }
+
+    private var resizedCount: Int {
+        BatchResizePolicy.applicableItems(in: items, for: nil).count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(spacing: 6) {
+                ForEach(presets) { preset in
+                    let applicableCount = BatchResizePolicy.applicableItems(
+                        in: items,
+                        for: preset.option
+                    ).count
+                    let isSelected = uniformAppliedResize == preset.option
+                    let detailText = presetDetailText(for: preset, applicableCount: applicableCount)
+                    Button {
+                        onSelect(preset.option)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(preset.label)
+                                .font(.system(size: 13, weight: .medium))
+                                .monospacedDigit()
+                            Spacer(minLength: 8)
+                            Text(detailText)
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundStyle(
+                                    isSelected
+                                        ? AnyShapeStyle(.white.opacity(0.90))
+                                        : AnyShapeStyle(.secondary)
+                                )
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(ResizePresetButtonStyle(isSelected: isSelected))
+                    .disabled(applicableCount == 0 || isRecompressing)
+                }
+
+                if resizedCount > 0 {
+                    Button {
+                        onSelect(nil)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text("原尺寸")
+                                .font(.system(size: 13, weight: .medium))
+                            Spacer(minLength: 8)
+                            Text(restoreOriginalDetailText)
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(ResizePresetButtonStyle(isSelected: false))
+                    .disabled(isRecompressing)
+                }
+            }
+
+            Divider()
+
+            Button(action: onRequestCustom) {
+                HStack(spacing: 8) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("自定义…")
+                        .font(.system(size: 13, weight: .medium))
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity)
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(ResizePresetButtonStyle(isSelected: false))
+            .disabled(isRecompressing)
+        }
+        .controlSize(.regular)
+        .padding(12)
+        .frame(width: 248)
+    }
+
+    private func presetDetailText(for preset: ResizePresetItem, applicableCount: Int) -> String {
+        if let uniformOriginalSize {
+            return preset.option.targetSize(for: uniformOriginalSize)?.compactDisplayText ?? "大于原尺寸"
+        }
+        if applicableCount == 0 {
+            return "大于原尺寸"
+        }
+        if applicableCount == items.count {
+            return "全部 \(applicableCount) 张"
+        }
+        return "适用 \(applicableCount)/\(items.count) 张"
+    }
+
+    private var restoreOriginalDetailText: String {
+        if let uniformOriginalSize {
+            return uniformOriginalSize.compactDisplayText
+        }
+        if resizedCount == items.count {
+            return "全部 \(resizedCount) 张"
+        }
+        return "\(resizedCount)/\(items.count) 张"
+    }
+}
+
+struct BatchCustomResizePopoverView: View {
+    let items: [SessionItem]
+    let isRecompressing: Bool
+    @Binding var customResizeKind: ResizePresetKind
+    @Binding var customResizeInput: String
+    let onApply: (ResizeOption) -> Void
+
+    @FocusState private var isCustomFieldFocused: Bool
+
+    private var uniformOriginalSize: ImagePixelSize? {
+        BatchResizePolicy.uniformOriginalSize(in: items)
+    }
+
+    private var uniformCurrentSize: ImagePixelSize? {
+        BatchResizePolicy.uniformCurrentSize(in: items)
+    }
+
+    private var maxOriginalWidth: Int {
+        items.compactMap { $0.originalPixelSize?.width }.max() ?? 1_920
+    }
+
+    private var maxOriginalHeight: Int {
+        items.compactMap { $0.originalPixelSize?.height }.max() ?? 1_080
+    }
+
+    private var parsedCustomValue: Int? {
+        guard let value = Int(customResizeInput.trimmingCharacters(in: .whitespacesAndNewlines)),
+              value > 0 else { return nil }
+        return value
+    }
+
+    private var candidateOption: ResizeOption? {
+        guard let value = parsedCustomValue else { return nil }
+        return switch customResizeKind {
+        case .percentage: .percentage(value)
+        case .maxWidth: .maxWidth(value)
+        case .maxHeight: .maxHeight(value)
+        }
+    }
+
+    private var applicableCount: Int {
+        guard let option = candidateOption else { return 0 }
+        return BatchResizePolicy.applicableItems(in: items, for: option).count
+    }
+
+    private var validCustomOption: ResizeOption? {
+        applicableCount > 0 ? candidateOption : nil
+    }
+
+    private var trimmedCustomInput: String {
+        customResizeInput.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("自定义尺寸")
+                    .font(.system(size: 13, weight: .semibold))
+                    .fixedSize()
+                Spacer(minLength: 6)
+                previewSummary
+                    .font(.system(size: 12))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.84)
+            }
+
+            HStack(spacing: 8) {
+                Picker("", selection: Binding(
+                    get: { customResizeKind },
+                    set: { newKind in
+                        customResizeKind = newKind
+                        switch newKind {
+                        case .percentage:
+                            customResizeInput = "50"
+                        case .maxWidth:
+                            customResizeInput = "\(max(1, maxOriginalWidth / 2))"
+                        case .maxHeight:
+                            customResizeInput = "\(max(1, maxOriginalHeight / 2))"
+                        }
+                    }
+                )) {
+                    Text("%").tag(ResizePresetKind.percentage)
+                    Text("w").tag(ResizePresetKind.maxWidth)
+                    Text("h").tag(ResizePresetKind.maxHeight)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 96)
+
+                TextField(
+                    "",
+                    text: $customResizeInput,
+                    prompt: Text(customResizeKind == .percentage ? "50" : "1920")
+                )
+                .labelsHidden()
+                .textFieldStyle(.roundedBorder)
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .focused($isCustomFieldFocused)
+                .onSubmit {
+                    guard let option = validCustomOption else { return }
+                    onApply(option)
+                }
+
+                Button("应用") {
+                    guard let option = validCustomOption else { return }
+                    onApply(option)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(validCustomOption == nil || isRecompressing)
+            }
+        }
+        .controlSize(.regular)
+        .padding(14)
+        .frame(width: 296)
+        .onAppear {
+            DispatchQueue.main.async {
+                isCustomFieldFocused = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var previewSummary: some View {
+        if let uniformOriginalSize, let uniformCurrentSize {
+            HStack(spacing: 4) {
+                Text(uniformCurrentSize.compactDisplayText)
+                    .foregroundStyle(.secondary)
+                Text("→")
+                    .foregroundStyle(.tertiary)
+                if let finalSize = validCustomOption?.targetSize(for: uniformOriginalSize) {
+                    Text(finalSize.compactDisplayText)
+                        .fontWeight(.medium)
+                        .foregroundStyle(.primary)
+                } else if parsedCustomValue != nil {
+                    Text("大于原尺寸")
+                        .foregroundStyle(.secondary)
+                } else if !trimmedCustomInput.isEmpty {
+                    Text("无效数值")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("—")
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        } else if validCustomOption != nil {
+            Text(applicableCount == items.count ? "全部 \(applicableCount) 张" : "适用 \(applicableCount)/\(items.count) 张")
+                .fontWeight(.medium)
+                .foregroundStyle(.primary)
+        } else if parsedCustomValue != nil {
+            Text("大于原尺寸")
+                .foregroundStyle(.secondary)
+        } else if !trimmedCustomInput.isEmpty {
+            Text("无效数值")
+                .foregroundStyle(.secondary)
+        } else {
+            Text("—")
+                .foregroundStyle(.tertiary)
         }
     }
 }

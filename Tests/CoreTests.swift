@@ -106,6 +106,9 @@ struct CoreTests {
         appUpdateServiceManualAutomaticCacheAndImportantPromptWork()
         feedbackSupportGeneratesLitheEmailAndGitHubURLs()
         settingsWindowControllerRespectsInitialTabSelection()
+        finderExtensionStateRetainsStatusAcrossGeneralTabSwitches()
+        selectionScopedActionsAndBatchResizePolicyWorkAsExpected()
+        resultPanelExpansionStateExpandsOnHoverDuringAndAfterCompression()
         try inspectorCanvasUsesLayerBackedCGImageAndSkipsZeroViewportScroll()
         print("CoreTests: PASS")
     }
@@ -4956,6 +4959,171 @@ struct CoreTests {
                 && abs(canvas.viewportState.centerY - 0.5) < 0.01,
             "first non-zero layout immediately centers the image"
         )
+    }
+
+    @MainActor
+    private static func finderExtensionStateRetainsStatusAcrossGeneralTabSwitches() {
+        let state = FinderExtensionState(manager: FinderExtensionManager(appBundleURL: URL(fileURLWithPath: "/nonexistent.app")))
+        expect(!state.hasLoadedInitialStatus && state.status == .notRegistered, "fresh state starts unloaded")
+        state.applyRefreshedStatus(.enabled)
+        expect(state.hasLoadedInitialStatus && state.status == .enabled, "refreshed status is retained")
+
+        // Mounting general tab views across tab switches reuses the persisted state directly.
+        let firstMount = LitheGeneralSettingsTab(finderExtensionState: state)
+        let secondMount = LitheGeneralSettingsTab(finderExtensionState: state)
+        expect(
+            firstMount.finderExtensionState.status == .enabled
+                && secondMount.finderExtensionState.status == .enabled
+                && secondMount.finderExtensionState.hasLoadedInitialStatus,
+            "switching away and back to General tab preserves enabled status without resetting to off"
+        )
+    }
+
+    @MainActor
+    private static func selectionScopedActionsAndBatchResizePolicyWorkAsExpected() {
+        let model = SessionModel()
+        let snapshot = URL(fileURLWithPath: "/tmp/snapshot.png")
+        let candidate = CompressionCandidate(
+            format: .jpeg,
+            url: URL(fileURLWithPath: "/tmp/candidate.jpg"),
+            byteCount: 18_000,
+            ssim: 0.96,
+            preset: .balanced,
+            backend: .cjpegli
+        )
+
+        let large = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/tmp/large.png"), automaticTrashEnabled: false)
+        large.snapshotURL = snapshot
+        large.originalPixelSize = ImagePixelSize(width: 4_000, height: 3_000)
+        large.outputPixelSize = large.originalPixelSize
+        large.jpegCandidate = candidate
+        large.selectedFormat = .jpeg
+        large.status = .ready
+
+        let medium = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/tmp/medium.png"), automaticTrashEnabled: false)
+        medium.snapshotURL = snapshot
+        medium.originalPixelSize = ImagePixelSize(width: 2_400, height: 1_600)
+        medium.outputPixelSize = ImagePixelSize(width: 1_200, height: 800)
+        medium.appliedResize = .percentage(50)
+        medium.jpegCandidate = candidate
+        medium.selectedFormat = .jpeg
+        medium.status = .ready
+        medium.trashedURL = URL(fileURLWithPath: "/tmp/.Trash/medium.png")
+
+        let smallNoBenefit = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/tmp/small.png"), automaticTrashEnabled: false)
+        smallNoBenefit.snapshotURL = snapshot
+        smallNoBenefit.originalPixelSize = ImagePixelSize(width: 1_200, height: 900)
+        smallNoBenefit.outputPixelSize = smallNoBenefit.originalPixelSize
+        smallNoBenefit.status = .noBenefit
+
+        let processing = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/tmp/busy.png"), automaticTrashEnabled: false)
+        processing.status = .processing
+
+        model.append([large, medium, smallNoBenefit, processing])
+
+        // Global trash targets only untrashed ready items.
+        expect(
+            model.selectedOrAllTrashableItems().map(\.id) == [large.id],
+            "unselected trash targets all eligible untrashed ready items"
+        )
+
+        // Single selection scopes trashable/effective items strictly to the selected item.
+        model.selectedItemIDs = [medium.id]
+        expect(
+            model.selectedOrAllTrashableItems().isEmpty,
+            "selecting an already-trashed item disables trash instead of trashing other items"
+        )
+        model.selectedItemIDs = [large.id]
+        expect(
+            model.selectedOrAllTrashableItems().map(\.id) == [large.id]
+                && model.selectedOrAllEffectiveItems().map(\.id) == [large.id],
+            "single selection scopes zip and trash strictly to the selected item"
+        )
+
+        // Multi-selection scopes batch resize without upscaling smaller images.
+        model.selectedItemIDs = [large.id, medium.id, smallNoBenefit.id]
+        let resizable = model.selectedResizableItems()
+        expect(resizable.count == 3, "ready and noBenefit items with snapshots are batch-resizable")
+        let widthLimited = BatchResizePolicy.applicableItems(in: resizable, for: .maxWidth(1_920))
+        expect(
+            widthLimited.map(\.id) == [large.id, medium.id],
+            "batch width resize skips smaller images instead of upscaling"
+        )
+        let restoreTargets = BatchResizePolicy.applicableItems(in: resizable, for: nil)
+        expect(
+            restoreTargets.map(\.id) == [medium.id],
+            "batch restore original only targets already-resized items"
+        )
+        expect(
+            BatchResizePolicy.uniformOriginalSize(in: resizable) == nil
+                && BatchResizePolicy.uniformAppliedResize(in: resizable) == nil,
+            "mixed original dimensions and resize options report non-uniform state"
+        )
+
+        // Uniform original size detection works when dimensions match.
+        let sameA = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/tmp/a.png"), automaticTrashEnabled: false)
+        sameA.snapshotURL = snapshot
+        sameA.originalPixelSize = ImagePixelSize(width: 2_000, height: 1_000)
+        sameA.outputPixelSize = ImagePixelSize(width: 1_000, height: 500)
+        sameA.appliedResize = .percentage(50)
+        sameA.status = .ready
+        let sameB = SessionItem(requestID: UUID(), sourceURL: URL(fileURLWithPath: "/tmp/b.png"), automaticTrashEnabled: false)
+        sameB.snapshotURL = snapshot
+        sameB.originalPixelSize = ImagePixelSize(width: 2_000, height: 1_000)
+        sameB.outputPixelSize = ImagePixelSize(width: 1_000, height: 500)
+        sameB.appliedResize = .percentage(50)
+        sameB.status = .ready
+        expect(
+            BatchResizePolicy.uniformOriginalSize(in: [sameA, sameB]) == ImagePixelSize(width: 2_000, height: 1_000)
+                && BatchResizePolicy.uniformAppliedResize(in: [sameA, sameB]) == .percentage(50),
+            "identical original dimensions and resize option report uniform state"
+        )
+
+        // Batch remove skips in-flight processing items and clears removed IDs from selection.
+        model.selectedItemIDs = [large.id, smallNoBenefit.id, processing.id]
+        model.removeImageRecords(ids: model.selectedItemIDs)
+        expect(
+            model.items.map(\.id) == [medium.id, processing.id]
+                && model.selectedItemIDs == [processing.id],
+            "batch remove removes only removable records and updates selection safely"
+        )
+    }
+
+    private static func resultPanelExpansionStateExpandsOnHoverDuringAndAfterCompression() {
+        var state = ResultPanelExpansionState()
+
+        // 3 or fewer cards never expand on hover.
+        state.setHovered(true, cardCount: 3)
+        expect(!state.shouldUseExpandedHeight, "3 cards stay compact even when hovered")
+
+        // Adding a 4th card (e.g. creating a ZIP) while hovered expands immediately.
+        state.reconcile(cardCount: 4)
+        expect(state.shouldUseExpandedHeight, "growing past 3 cards while hovered expands immediately")
+
+        // Leaving hover keeps the expanded panel open so dragging out never collapses the grid.
+        state.setHovered(false, cardCount: 4)
+        expect(state.shouldUseExpandedHeight, "leaving hover preserves expanded height for 4+ cards")
+
+        // Starting a new unhovered compression animation returns to compact until hovered.
+        state.setAnimationCoveringContent(true, cardCount: 6)
+        expect(!state.shouldUseExpandedHeight, "unhovered compression animation stays compact")
+
+        // Hovering in during compression (which starts reveal -> covering becomes false) expands right away.
+        state.setAnimationCoveringContent(false, cardCount: 6)
+        state.setHovered(true, cardCount: 6)
+        expect(state.shouldUseExpandedHeight, "hovering in during compression expands immediately")
+
+        // Hovering in after compression (post-reveal, previously unhovered) also expands immediately.
+        state.reset()
+        state.setAnimationCoveringContent(true, cardCount: 6)
+        state.setHovered(true, cardCount: 6)
+        expect(!state.shouldUseExpandedHeight, "covered animation stays compact until reveal clears cover")
+        state.setAnimationCoveringContent(false, cardCount: 6)
+        expect(state.shouldUseExpandedHeight, "clearing cover while hovered expands immediately")
+
+        // Shrinking back to 3 cards collapses to compact height.
+        state.reconcile(cardCount: 3)
+        expect(!state.shouldUseExpandedHeight, "removing cards down to 3 collapses back to compact")
     }
 }
 

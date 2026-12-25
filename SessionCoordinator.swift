@@ -47,6 +47,7 @@ final class SessionCoordinator: @unchecked Sendable {
     private var autoCloseTimer: Timer?
     private var pendingBatchCount = 0
     private var activeRecompressionCount = 0
+    private var needsClipboardRefreshAfterRecompression = false
     private var activeTrashCount = 0
     private var trashInFlightSourceURLs: Set<URL> = []
     private let onOpenSettings: (() -> Void)?
@@ -352,8 +353,9 @@ final class SessionCoordinator: @unchecked Sendable {
             revealItem: { [weak self] id in self?.revealImageRecord(id) },
             copyItem: { [weak self] id in self?.copyImageRecord(id) },
             resizeItem: { [weak self] id, option in self?.resizeItem(itemID: id, option: option) },
+            resizeItems: { [weak self] ids, option in self?.resizeItems(itemIDs: ids, option: option) },
             zip: { [weak self] in self?.createZip() },
-            trashAllOriginals: { [weak self] in self?.trashAllEligibleOriginals() },
+            trashOriginals: { [weak self] in self?.trashSelectedOrAllEligibleOriginals() },
             undoBannerAction: { [weak self] action in self?.performBannerUndo(action) },
             openAbout: { [weak self] in
                 self?.resetAutoCloseTimer()
@@ -399,6 +401,7 @@ final class SessionCoordinator: @unchecked Sendable {
             panelMoved: { [weak self] in self?.resetAutoCloseTimer() },
             refreshOutputPresence: { [weak self] in self?.model.refreshOutputPresence() },
             removeImageRecord: { [weak self] id in self?.removeImageRecord(id) },
+            removeImageRecords: { [weak self] ids in self?.removeImageRecords(ids) },
             removeZipRecord: { [weak self] id in self?.removeZipRecord(id) }
         )
     }
@@ -431,7 +434,22 @@ final class SessionCoordinator: @unchecked Sendable {
     }
 
     private func removeImageRecord(_ id: UUID) {
-        model.removeImageRecord(id: id)
+        removeImageRecords([id])
+    }
+
+    private func removeImageRecords(_ ids: Set<UUID>) {
+        let removableIDs = Set(
+            model.items
+                .filter { ids.contains($0.id) && $0.canRemoveRecord }
+                .map(\.id)
+        )
+        guard !removableIDs.isEmpty else { return }
+        for id in removableIDs {
+            cancelPNGPreparation(itemID: id)
+            compressionEngine.cancel(itemID: id)
+            _ = generationGate.begin(itemID: id)
+        }
+        model.removeImageRecords(ids: removableIDs)
         showPanel()
         resetAutoCloseTimer()
     }
@@ -845,6 +863,16 @@ final class SessionCoordinator: @unchecked Sendable {
         }
     }
 
+    private func resizeItems(itemIDs: [UUID], option: ResizeOption?) {
+        guard !model.isClosing else { return }
+        let targets = itemIDs.compactMap { model.item(id: $0) }
+        let applicable = BatchResizePolicy.applicableItems(in: targets, for: option)
+        guard !applicable.isEmpty else { return }
+        for item in applicable {
+            resizeItem(itemID: item.id, option: option)
+        }
+    }
+
     private func resizeItem(itemID id: UUID, option: ResizeOption?) {
         guard !model.isClosing,
               let item = model.item(id: id),
@@ -986,7 +1014,13 @@ final class SessionCoordinator: @unchecked Sendable {
     ) {
         defer {
             activeRecompressionCount = max(0, activeRecompressionCount - 1)
-            if activeRecompressionCount == 0 { model.activities.remove(.recompressing) }
+            if activeRecompressionCount == 0 {
+                model.activities.remove(.recompressing)
+                if needsClipboardRefreshAfterRecompression {
+                    needsClipboardRefreshAfterRecompression = false
+                    refreshClipboardAfterInspectorChange()
+                }
+            }
             resetAutoCloseTimer()
         }
         guard let item = model.item(id: itemID), item.generation == generation else { return }
@@ -1033,7 +1067,7 @@ final class SessionCoordinator: @unchecked Sendable {
             model.bannerMessage = "旧输出已被修改，因此已保留"
             model.bannerUndoAction = nil
         }
-        refreshClipboardAfterInspectorChange()
+        needsClipboardRefreshAfterRecompression = true
         showPanel()
     }
 
@@ -1045,7 +1079,13 @@ final class SessionCoordinator: @unchecked Sendable {
     ) {
         defer {
             activeRecompressionCount = max(0, activeRecompressionCount - 1)
-            if activeRecompressionCount == 0 { model.activities.remove(.recompressing) }
+            if activeRecompressionCount == 0 {
+                model.activities.remove(.recompressing)
+                if needsClipboardRefreshAfterRecompression {
+                    needsClipboardRefreshAfterRecompression = false
+                    refreshClipboardAfterInspectorChange()
+                }
+            }
             resetAutoCloseTimer()
         }
         guard let item = model.item(id: itemID), item.generation == generation else { return }
@@ -1083,7 +1123,7 @@ final class SessionCoordinator: @unchecked Sendable {
             model.bannerMessage = "旧输出已被修改，因此已保留"
             model.bannerUndoAction = nil
         }
-        refreshClipboardAfterInspectorChange()
+        needsClipboardRefreshAfterRecompression = true
         showPanel()
     }
 
@@ -1110,7 +1150,13 @@ final class SessionCoordinator: @unchecked Sendable {
     ) {
         defer {
             activeRecompressionCount = max(0, activeRecompressionCount - 1)
-            if activeRecompressionCount == 0 { model.activities.remove(.recompressing) }
+            if activeRecompressionCount == 0 {
+                model.activities.remove(.recompressing)
+                if needsClipboardRefreshAfterRecompression {
+                    needsClipboardRefreshAfterRecompression = false
+                    refreshClipboardAfterInspectorChange()
+                }
+            }
             resetAutoCloseTimer()
         }
         guard let item = model.item(id: itemID), item.generation == generation else { return }
@@ -1146,7 +1192,7 @@ final class SessionCoordinator: @unchecked Sendable {
             model.bannerMessage = "旧输出已被修改，因此已保留"
             model.bannerUndoAction = nil
         }
-        refreshClipboardAfterInspectorChange()
+        needsClipboardRefreshAfterRecompression = true
         showPanel()
     }
 
@@ -1323,8 +1369,8 @@ final class SessionCoordinator: @unchecked Sendable {
         }
     }
 
-    private func trashAllEligibleOriginals() {
-        let ids = model.items.filter { $0.status == .ready }.map(\.id)
+    private func trashSelectedOrAllEligibleOriginals() {
+        let ids = model.selectedOrAllTrashableItems().map(\.id)
         trashOriginals(itemIDs: ids, automatic: false)
     }
 

@@ -30,6 +30,7 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         LitheDefaults.register()
         CompressionMetalResources.warmUpInBackground()
+        FinderExtensionState.shared.refresh()
         DispatchQueue.global(qos: .utility).async {
             SessionFileStore.cleanAbandonedSessions()
         }

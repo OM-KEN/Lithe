@@ -1,6 +1,7 @@
 import AppKit
 import FinderSync
 import Foundation
+import Observation
 
 extension Notification.Name {
     static let litheFinderExtensionStatusDidChange = Notification.Name(
@@ -301,6 +302,108 @@ final class FinderExtensionManager: @unchecked Sendable {
                 name: .litheFinderExtensionStatusDidChange,
                 object: nil
             )
+        }
+    }
+}
+
+@Observable
+@MainActor
+final class FinderExtensionState {
+    static let shared = FinderExtensionState()
+
+    private(set) var status: FinderExtensionStatus = .notRegistered
+    private(set) var hasLoadedInitialStatus = false
+    private(set) var isUpdating = false
+    private(set) var needsManualSetup = false
+    private(set) var message: String?
+
+    @ObservationIgnored private let manager: FinderExtensionManager
+    @ObservationIgnored private var refreshGeneration = 0
+
+    init(manager: FinderExtensionManager = .shared) {
+        self.manager = manager
+    }
+
+    func refresh() {
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        let manager = self.manager
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let latest = manager.currentStatus()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.refreshGeneration == generation else { return }
+                    self.applyRefreshedStatus(latest)
+                }
+            }
+        }
+    }
+
+    func applyRefreshedStatus(_ latest: FinderExtensionStatus) {
+        if status != latest {
+            status = latest
+        }
+        if latest.isEnabled {
+            if needsManualSetup { needsManualSetup = false }
+            if message != nil { message = nil }
+        }
+        if !hasLoadedInitialStatus {
+            hasLoadedInitialStatus = true
+        }
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard !isUpdating else { return }
+        refreshGeneration &+= 1
+        isUpdating = true
+        message = nil
+        needsManualSetup = false
+        UserDefaults.standard.set(true, forKey: LitheDefaults.finderExtensionPromptSeen)
+
+        let manager = self.manager
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            if enabled {
+                let outcome = manager.enable()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.isUpdating = false
+                        self.hasLoadedInitialStatus = true
+                        switch outcome {
+                        case .enabled:
+                            self.status = .enabled
+                            self.needsManualSetup = false
+                            self.message = nil
+                        case .needsManualEnablement:
+                            self.status = .disabled
+                            self.needsManualSetup = true
+                            self.message = "未能自动开启，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。"
+                        case .unavailable:
+                            self.status = .unavailable
+                            self.needsManualSetup = false
+                            self.message = nil
+                        case let .failed(errorMessage):
+                            self.status = .error(errorMessage)
+                            self.needsManualSetup = true
+                            self.message = "开启失败：\(errorMessage)"
+                        }
+                    }
+                }
+            } else {
+                let latest = manager.disable()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.isUpdating = false
+                        self.hasLoadedInitialStatus = true
+                        self.status = latest
+                        self.needsManualSetup = latest.isEnabled
+                        self.message = latest.isEnabled
+                            ? "未能自动关闭，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中取消勾选。"
+                            : nil
+                    }
+                }
+            }
         }
     }
 }

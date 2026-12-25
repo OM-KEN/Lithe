@@ -199,6 +199,37 @@ enum MarqueeSelectionPolicy {
     }
 }
 
+@MainActor
+enum BatchResizePolicy {
+    static func applicableItems(
+        in items: [SessionItem],
+        for option: ResizeOption?
+    ) -> [SessionItem] {
+        items.filter { item in
+            guard item.canResize, let originalSize = item.originalPixelSize else { return false }
+            if let option {
+                return option.targetSize(for: originalSize) != nil
+            }
+            return item.isResized
+        }
+    }
+
+    static func uniformOriginalSize(in items: [SessionItem]) -> ImagePixelSize? {
+        guard let first = items.first?.originalPixelSize else { return nil }
+        return items.allSatisfy { $0.originalPixelSize == first } ? first : nil
+    }
+
+    static func uniformCurrentSize(in items: [SessionItem]) -> ImagePixelSize? {
+        guard let first = items.first?.displayedPixelSize else { return nil }
+        return items.allSatisfy { $0.displayedPixelSize == first } ? first : nil
+    }
+
+    static func uniformAppliedResize(in items: [SessionItem]) -> ResizeOption? {
+        guard let first = items.first?.appliedResize else { return nil }
+        return items.allSatisfy { $0.appliedResize == first } ? first : nil
+    }
+}
+
 enum ResultPanelHeightPolicy {
     static let panelWidth: CGFloat = 368
     static let compactHeight: CGFloat = 280
@@ -271,6 +302,50 @@ enum ResultPanelHeightPolicy {
             width: currentFrame.size.width,
             height: targetHeight
         )
+    }
+}
+
+struct ResultPanelExpansionState: Equatable {
+    private(set) var isExpanded = false
+    private(set) var isHovered = false
+    private(set) var isAnimationCoveringContent = false
+
+    mutating func reset() {
+        isExpanded = false
+        isHovered = false
+        isAnimationCoveringContent = false
+    }
+
+    mutating func setHovered(_ hovered: Bool, cardCount: Int) {
+        isHovered = hovered
+        reconcile(cardCount: cardCount)
+    }
+
+    mutating func setAnimationCoveringContent(_ covering: Bool, cardCount: Int) {
+        isAnimationCoveringContent = covering
+        if covering {
+            isExpanded = false
+        } else {
+            reconcile(cardCount: cardCount)
+        }
+    }
+
+    mutating func reconcile(cardCount: Int) {
+        guard ResultPanelHeightPolicy.canExpand(cardCount: cardCount) else {
+            isExpanded = false
+            return
+        }
+        if isAnimationCoveringContent {
+            isExpanded = false
+            return
+        }
+        if isHovered {
+            isExpanded = true
+        }
+    }
+
+    var shouldUseExpandedHeight: Bool {
+        isExpanded && !isAnimationCoveringContent
     }
 }
 
@@ -560,11 +635,25 @@ final class SessionModel {
     }
 
     func removeImageRecord(id: UUID) {
-        items.removeAll { $0.id == id && $0.canRemoveRecord }
-        selectedItemIDs.remove(id)
-        if selectionAnchorID == id { selectionAnchorID = nil }
-        if inspectorItemID == id { inspectorItemID = nil }
-        visitedInspectorItemIDs.remove(id)
+        removeImageRecords(ids: [id])
+    }
+
+    func removeImageRecords(ids: Set<UUID>) {
+        let removableIDs = Set(
+            items
+                .filter { ids.contains($0.id) && $0.canRemoveRecord }
+                .map(\.id)
+        )
+        guard !removableIDs.isEmpty else { return }
+        items.removeAll { removableIDs.contains($0.id) }
+        selectedItemIDs.subtract(removableIDs)
+        if let anchor = selectionAnchorID, removableIDs.contains(anchor) {
+            selectionAnchorID = nil
+        }
+        if let inspector = inspectorItemID, removableIDs.contains(inspector) {
+            inspectorItemID = nil
+        }
+        visitedInspectorItemIDs.subtract(removableIDs)
     }
 
     func removeZipRecord(id: UUID) {
@@ -624,9 +713,26 @@ final class SessionModel {
         selectionAnchorID = items.last(where: { selection.contains($0.id) })?.id
     }
 
+    var selectedItems: [SessionItem] {
+        items.filter { selectedItemIDs.contains($0.id) }
+    }
+
+    func selectedResizableItems() -> [SessionItem] {
+        selectedItems.filter(\.canResize)
+    }
+
+    func selectedRemovableItems() -> [SessionItem] {
+        selectedItems.filter(\.canRemoveRecord)
+    }
+
     func selectedOrAllEffectiveItems() -> [SessionItem] {
         let selected = items.filter { selectedItemIDs.contains($0.id) && $0.effectiveResultURL != nil }
         return selectedItemIDs.isEmpty ? items.filter { $0.effectiveResultURL != nil } : selected
+    }
+
+    func selectedOrAllTrashableItems() -> [SessionItem] {
+        let source = selectedItemIDs.isEmpty ? items : selectedItems
+        return source.filter { $0.status == .ready && $0.trashedURL == nil }
     }
 
     func selectedOrAllPublishedURLs() -> [URL] {
