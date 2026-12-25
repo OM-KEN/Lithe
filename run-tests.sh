@@ -61,6 +61,7 @@ swiftc -parse-as-library \
     AppUpdateService.swift \
     ImportantUpdateWindowController.swift \
     FeedbackSupport.swift \
+    SwissOpticsTheme.swift \
     HeadlessCompression.swift \
     LitheMCPServer.swift \
     SessionModel.swift \

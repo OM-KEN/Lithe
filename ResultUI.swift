@@ -414,7 +414,7 @@ struct ResultView: View {
 
     private var columns: [GridItem] {
         let count = min(3, max(1, totalCardCount))
-        return Array(repeating: GridItem(.fixed(96), spacing: 8), count: count)
+        return Array(repeating: GridItem(.fixed(96), spacing: 20), count: count)
     }
 
     private var isProcessing: Bool {
@@ -425,9 +425,9 @@ struct ResultView: View {
         let _ = model.outputPresenceRevision
         VStack(spacing: 0) {
             header
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-                .padding(.bottom, 6)
+                .padding(.horizontal, 20)
+                .padding(.top, 14)
+                .padding(.bottom, 14)
                 .background { WindowDragHandleSurface() }
                 .overlay(alignment: .bottom) {
                     resultBarSeparator
@@ -435,7 +435,7 @@ struct ResultView: View {
 
             GeometryReader { scrollGeometry in
                 ScrollView {
-                    LazyVGrid(columns: columns, alignment: .center, spacing: 10) {
+                    LazyVGrid(columns: columns, alignment: .center, spacing: 20) {
                         ForEach(model.items) { item in
                             let accessible = isAccessibleOnDisk(item)
                             ResultImageCard(
@@ -473,9 +473,9 @@ struct ResultView: View {
                             )
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, totalCardCount > ResultPanelHeightPolicy.cardsPerRow ? ResultPanelHeightPolicy.gridTopPadding : 4)
-                    .padding(.bottom, totalCardCount > ResultPanelHeightPolicy.cardsPerRow ? ResultPanelHeightPolicy.gridBottomPadding : 4)
+                    .padding(.horizontal, 20)
+                    .padding(.top, ResultPanelHeightPolicy.gridTopPadding)
+                    .padding(.bottom, ResultPanelHeightPolicy.gridBottomPadding)
                     .frame(
                         maxWidth: .infinity,
                         minHeight: scrollGeometry.size.height,
@@ -499,40 +499,43 @@ struct ResultView: View {
                 )
             }
 
-            VStack(spacing: 6) {
-                if let banner = model.bannerMessage {
-                    HStack(spacing: 6) {
-                        Image(systemName: bannerIcon)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                        Text(banner)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .font(.system(size: 12))
-                            .help(banner)
-                        if let undoAction = model.bannerUndoAction {
-                            Button("撤销") { actions.undoBannerAction(undoAction) }
-                                .buttonStyle(.link)
-                                .font(.system(size: 12, weight: .semibold))
-                        }
+            if let banner = model.bannerMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: bannerIcon)
+                        .font(.system(size: 12))
+                        .foregroundStyle(SwissOptics.accent)
+                    Text(banner)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .font(.system(size: 12))
+                        .help(banner)
+                    if let undoAction = model.bannerUndoAction {
+                        Button("撤销") { actions.undoBannerAction(undoAction) }
+                            .buttonStyle(.link)
+                            .tint(SwissOptics.accent)
+                            .font(.system(size: 12, weight: .semibold))
                     }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 4.5)
-                    .background(.primary.opacity(0.08), in: Capsule())
                 }
-                toolbar
+                .padding(.horizontal, 11)
+                .padding(.vertical, 4.5)
+                .background(.primary.opacity(0.08), in: Capsule())
+                .padding(.horizontal, 20)
+                .padding(.bottom, 10)
+                .background { WindowDragHandleSurface() }
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 6)
-            .padding(.bottom, 10)
-            .background { WindowDragHandleSurface() }
-            .overlay(alignment: .top) {
-                resultBarSeparator
-            }
+
+            toolbar
+                .overlay(alignment: .top) {
+                    resultBarSeparator
+                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            WindowDragHandleSurface()
+            ZStack {
+                SwissOptics.chassisGlaze
+                SwissCursorGlint(pointerLocation: pointerPosition)
+                WindowDragHandleSurface()
+            }
         }
         .background {
             keyboardShortcuts
@@ -547,7 +550,6 @@ struct ResultView: View {
                 ZStack {
                     if compressionAnimation.isVisible {
                         CompressionAnimationOverlay(presentation: compressionAnimation)
-                            .environment(\.colorScheme, .dark)
                     }
                 }
                 .clipShape(RoundedRectangle(cornerRadius: Self.cardCornerRadius, style: .continuous))
@@ -564,6 +566,7 @@ struct ResultView: View {
                 compressionAnimation.pointerMoved(to: point, in: panelSize)
             case .ended:
                 pointerPosition = nil
+                compressionAnimation.pointerExited()
             }
         }
         .onChange(of: model.compressionProgress, initial: true) { _, progress in
@@ -596,7 +599,7 @@ struct ResultView: View {
 
     private var resultBarSeparator: some View {
         Rectangle()
-            .fill(Color(nsColor: .separatorColor))
+            .fill(SwissOptics.hairline)
             .frame(height: 1)
             .allowsHitTesting(false)
     }
@@ -647,14 +650,59 @@ struct ResultView: View {
         .accessibilityHidden(true)
     }
 
+    private var summaryMetrics: (percentText: String, detailText: String, failedCount: Int) {
+        let original = model.items.reduce(Int64(0)) { $0 + $1.originalByteCount }
+        let result = model.items.reduce(Int64(0)) { $0 + ($1.resultByteCount ?? $1.originalByteCount) }
+        let failed = model.items.filter {
+            if case .failed = $0.status { return true }
+            return false
+        }.count
+        let saved = max(Int64(0), original - result)
+        let ratio = original > 0 ? max(0, Double(saved) / Double(original) * 100.0) : 0
+        let percentText = ratio > 0 ? String(format: "−%.1f", ratio) : "0"
+        let detail: String = if saved > 0 {
+            "省下 \(ByteCountFormatter.string(fromByteCount: saved, countStyle: .file))"
+        } else {
+            "\(model.items.count) 张图片"
+        }
+        return (percentText, detail, failed)
+    }
+
     private var header: some View {
-        HStack(spacing: 8) {
-            Text(model.summaryText)
-                .font(.system(size: 14, weight: .semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .help(model.summaryText)
+        let metrics = summaryMetrics
+        return HStack(spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 9) {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Text(metrics.percentText)
+                        .font(SwissOptics.animationNumberFont(size: 26, weight: .semibold))
+                        .foregroundStyle(SwissOptics.ink)
+                    Text("%")
+                        .font(.system(size: 26 * 0.54, weight: .semibold, design: .rounded))
+                        .foregroundStyle(SwissOptics.accent)
+                        .padding(.leading, 1)
+                }
+                .fixedSize()
+
+                HStack(spacing: 5) {
+                    Text(metrics.detailText)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(SwissOptics.inkSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if metrics.failedCount > 0 {
+                        Text("· \(metrics.failedCount) 失败")
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(SwissOptics.amber)
+                            .fixedSize()
+                    }
+                }
+            }
+            .help(model.summaryText)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(model.summaryText)
+
             Spacer(minLength: 4)
             ResultGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
@@ -663,7 +711,7 @@ struct ResultView: View {
                             symbol: "arrow.up",
                             help: updateIndicatorHelpText,
                             prominent: true,
-                            prominentColor: Color(nsColor: .systemGreen),
+                            prominentColor: SwissOptics.green,
                             action: actions.openAbout
                         )
                     }
@@ -691,42 +739,53 @@ struct ResultView: View {
     }
 
     private var toolbar: some View {
-        ResultGlassGroup(spacing: 12) {
-            HStack(spacing: 4) {
-                toolbarActionButton(
-                    title: "对照检查",
-                    symbol: "rectangle.split.2x1",
-                    help: "对照检查压缩前后 (空格)",
-                    prominent: true,
-                    disabled: model.inspectableItems.isEmpty || isProcessing,
-                    action: actions.inspect
-                )
-                toolbarActionButton(
-                    title: "定位文件",
-                    symbol: "folder",
-                    help: "在 Finder 中定位结果文件",
-                    disabled: model.selectedOrAllPublishedURLs().isEmpty,
-                    action: actions.reveal
-                )
-                toolbarActionButton(
-                    title: "全部打包",
-                    symbol: "archivebox",
-                    help: "将结果全部打包为 ZIP",
-                    disabled: model.selectedOrAllEffectiveItems().isEmpty,
-                    action: actions.zip
-                )
-                toolbarActionButton(
-                    title: "删除原图",
-                    symbol: "trash",
-                    help: "将全部成功项的原图移到废纸篓",
-                    disabled: !model.items.contains(where: { $0.status == .ready && $0.trashedURL == nil }),
-                    role: .destructive,
-                    action: actions.trashAllOriginals
-                )
-            }
+        HStack(spacing: 0) {
+            toolbarActionButton(
+                title: "对照检查",
+                symbol: "rectangle.split.2x1",
+                help: "对照检查压缩前后 (空格)",
+                variant: .primary,
+                disabled: model.inspectableItems.isEmpty || isProcessing,
+                action: actions.inspect
+            )
+            dockDivider
+            toolbarActionButton(
+                title: "定位文件",
+                symbol: "folder",
+                help: "在 Finder 中定位结果文件",
+                variant: .neutral,
+                disabled: model.selectedOrAllPublishedURLs().isEmpty,
+                action: actions.reveal
+            )
+            dockDivider
+            toolbarActionButton(
+                title: "全部打包",
+                symbol: "archivebox",
+                help: "将结果全部打包为 ZIP",
+                variant: .neutral,
+                disabled: model.selectedOrAllEffectiveItems().isEmpty,
+                action: actions.zip
+            )
+            dockDivider
+            toolbarActionButton(
+                title: "删除原图",
+                symbol: "trash",
+                help: "将全部成功项的原图移到废纸篓",
+                variant: .danger,
+                disabled: !model.items.contains(where: { $0.status == .ready && $0.trashedURL == nil }),
+                role: .destructive,
+                action: actions.trashAllOriginals
+            )
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 58)
+        .frame(height: 62)
+    }
+
+    private var dockDivider: some View {
+        Rectangle()
+            .fill(SwissOptics.hairline)
+            .frame(width: 1)
+            .allowsHitTesting(false)
     }
 
     @ViewBuilder
@@ -756,40 +815,25 @@ struct ResultView: View {
         title: String,
         symbol: String,
         help: String,
-        prominent: Bool = false,
+        variant: SwissDockVariant,
         disabled: Bool = false,
         role: ButtonRole? = nil,
         action: @escaping () -> Void
     ) -> some View {
-        VStack(spacing: 4) {
-            ResultCircularGlassButton(
-                symbol: symbol,
-                symbolSize: 16.5,
-                diameter: 38,
-                prominent: prominent,
-                disabled: disabled,
-                role: role,
-                action: action
-            )
-            .help(help)
-            .accessibilityLabel(help)
-
-            Text(title)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(
-                    disabled
-                        ? AnyShapeStyle(.tertiary)
-                        : role == .destructive
-                            ? AnyShapeStyle(.red.opacity(0.92))
-                            : AnyShapeStyle(.primary.opacity(0.84))
-                )
-                .lineLimit(1)
-                .fixedSize()
-                .onTapGesture {
-                    if !disabled { action() }
-                }
+        Button(role: role, action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 16, weight: variant == .primary ? .semibold : .regular))
+                Text(title)
+                    .font(.system(size: 11.5, weight: variant == .primary ? .semibold : .medium))
+                    .lineLimit(1)
+            }
         }
-        .frame(maxWidth: .infinity)
+        .buttonStyle(SwissDockActionButtonStyle(variant: variant))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .disabled(disabled)
+        .help(help)
+        .accessibilityLabel(title)
     }
 
 }
@@ -833,18 +877,43 @@ private struct ResultImageCard: View {
         item.status == .ready || item.status == .noBenefit
     }
 
+    private var isNormalReadyCard: Bool {
+        item.status == .ready
+            && !item.isRecompressing
+            && item.generationFailureMessage == nil
+            && item.publishedOutputExists
+            && !item.reviewRecommended
+    }
+
     private var showsTopOverlay: Bool {
         hasCompletedMetrics
             && item.displayedPixelSize != nil
-            && (showHoverState || item.isResized || showDimensionReminder)
+            && (showHoverState || item.isResized || (isNormalReadyCard && showDimensionReminder))
     }
 
     private var showsBottomOverlay: Bool {
-        hasCompletedMetrics && (item.reductionPercent != nil || item.resultByteCount != nil)
+        isNormalReadyCard && (item.reductionPercent != nil || item.resultByteCount != nil)
+    }
+
+    private var cardBorderColor: Color {
+        if item.isRecompressing { return SwissOptics.accentBorder }
+        if item.generationFailureMessage != nil { return SwissOptics.amberBorder }
+        switch item.status {
+        case .snapshotting, .queued, .processing:
+            return SwissOptics.accentBorder
+        case .failed:
+            return SwissOptics.amberBorder
+        case .noBenefit:
+            return SwissOptics.hairline
+        case .ready:
+            if !item.publishedOutputExists { return SwissOptics.hairline }
+            if item.reviewRecommended { return SwissOptics.amberBorder }
+            return Color.primary.opacity(0.10)
+        }
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 6) {
             ZStack {
                 thumbnail
                 if showsTopOverlay {
@@ -865,9 +934,13 @@ private struct ResultImageCard: View {
                     .allowsHitTesting(false)
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .stroke(isSelected ? Color.accentColor : .primary.opacity(0.10), lineWidth: isSelected ? 2 : 0.7)
-                    .allowsHitTesting(false)
+                if isSelected {
+                    SwissSelectionAura(cornerRadius: 10)
+                } else {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(cardBorderColor, lineWidth: 0.7)
+                        .allowsHitTesting(false)
+                }
             }
             .overlay {
                 ImageCardDragSource(
@@ -939,7 +1012,7 @@ private struct ResultImageCard: View {
                 .font(.system(size: 11.5))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(width: 96)
+                .frame(width: 96, height: 16)
                 .help(item.publishedURL?.lastPathComponent ?? item.sourceURL.lastPathComponent)
         }
         .frame(width: 96)
@@ -1036,7 +1109,7 @@ private struct ResultImageCard: View {
                                 Circle()
                                     .fill(
                                         isAnyResizePopoverActive || item.isResized
-                                            ? Color.accentColor
+                                            ? SwissOptics.accent
                                             : isResizeButtonHovered
                                                 ? Color.white.opacity(0.38)
                                                 : Color.white.opacity(0.24)
@@ -1064,24 +1137,62 @@ private struct ResultImageCard: View {
     @ViewBuilder
     private var bottomMetricsOverlay: some View {
         if showsBottomOverlay {
-            Group {
-                if showHoverState, let resultBytes = item.resultByteCount {
-                    Text(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))
-                        .accessibilityLabel("压缩后大小 \(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))")
-                } else if let percent = item.reductionPercent {
-                    let displayedPercent = max(0, percent)
-                    Text(displayedPercent > 0 ? "−\(displayedPercent)%" : "0%")
-                        .accessibilityLabel("压缩后减少 \(displayedPercent)%")
+            let remaining = SwissOptics.remainingRatio(
+                originalBytes: item.originalByteCount,
+                resultBytes: item.resultByteCount
+            )
+            VStack(spacing: 3.5) {
+                Group {
+                    if showHoverState, let resultBytes = item.resultByteCount {
+                        Text(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))
+                            .accessibilityLabel("压缩后大小 \(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))")
+                    } else if let percent = item.reductionPercent {
+                        let displayedPercent = max(0, percent)
+                        Text(displayedPercent > 0 ? "−\(displayedPercent)%" : "0%")
+                            .accessibilityLabel("压缩后减少 \(displayedPercent)%")
+                    }
                 }
+                .font(.system(size: 11.5, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(.white)
+                .shadow(color: .black.opacity(0.42), radius: 1.5, y: 0.5)
+
+                GeometryReader { barGeo in
+                    let fillWidth = max(6, barGeo.size.width * remaining)
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.white.opacity(0.14))
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                            }
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color(red: 0.110, green: 0.690, blue: 0.965),
+                                        Color(red: 0.549, green: 0.910, blue: 1.000),
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: min(barGeo.size.width, fillWidth))
+                            .overlay(alignment: .trailing) {
+                                Circle()
+                                    .fill(Color.white.opacity(0.95))
+                                    .frame(width: 2.5, height: 2.5)
+                                    .padding(.trailing, 0.5)
+                            }
+                            .shadow(color: SwissOptics.accent.opacity(0.60), radius: 3, y: 0)
+                    }
+                }
+                .frame(height: 3.5)
             }
-            .font(.system(size: 11.5, weight: .semibold))
-            .monospacedDigit()
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-            .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.42), radius: 1.5, y: 0.5)
             .padding(.horizontal, 6)
-            .padding(.bottom, 4.5)
+            .padding(.bottom, 5)
             .frame(maxWidth: .infinity)
         }
     }
@@ -1148,47 +1259,92 @@ private struct ResultImageCard: View {
     private var specialStatus: some View {
         switch item.status {
         case .snapshotting, .queued, .processing:
-            statusPill(symbol: nil, text: "处理中", progress: true)
+            SwissHorizontalScanSweep()
         case .noBenefit:
             if item.isRecompressing {
-                statusPill(symbol: nil, text: "处理中", progress: true)
+                SwissHorizontalScanSweep()
             } else if item.generationFailureMessage != nil {
-                statusPill(symbol: "exclamationmark.triangle", text: "生成失败")
+                statusDie(
+                    code: "ERR",
+                    label: "生成失败",
+                    codeColor: SwissOptics.amber,
+                    labelColor: SwissOptics.amber,
+                    usesVeil: false
+                )
             } else {
-                statusPill(symbol: "minus.circle", text: "无需压缩")
+                statusDie(
+                    code: "NO-OP",
+                    label: "无需压缩",
+                    codeColor: SwissOptics.inkTertiary,
+                    labelColor: SwissOptics.inkSecondary,
+                    usesVeil: true
+                )
             }
         case .failed:
-            statusPill(symbol: "exclamationmark.triangle", text: "失败")
+            statusDie(
+                code: "ERR",
+                label: "失败",
+                codeColor: SwissOptics.amber,
+                labelColor: SwissOptics.amber,
+                usesVeil: false
+            )
         case .ready:
             if item.generationFailureMessage != nil {
-                statusPill(symbol: "exclamationmark.triangle", text: "生成失败")
+                statusDie(
+                    code: "ERR",
+                    label: "生成失败",
+                    codeColor: SwissOptics.amber,
+                    labelColor: SwissOptics.amber,
+                    usesVeil: false
+                )
             } else if item.isRecompressing {
-                statusPill(symbol: nil, text: "处理中", progress: true)
+                SwissHorizontalScanSweep()
             } else if !item.publishedOutputExists {
-                statusPill(symbol: "trash", text: "输出已移除")
+                statusDie(
+                    code: "GONE",
+                    label: "已移除",
+                    codeColor: SwissOptics.inkTertiary,
+                    labelColor: SwissOptics.inkSecondary,
+                    usesVeil: false
+                )
             } else if item.reviewRecommended {
-                statusPill(symbol: "viewfinder", text: "建议检查")
+                statusDie(
+                    code: "CHK",
+                    label: "建议检查",
+                    codeColor: SwissOptics.amber,
+                    labelColor: SwissOptics.amber,
+                    usesVeil: true
+                )
             }
         }
     }
 
-    private func statusPill(symbol: String?, text: String, progress: Bool = false) -> some View {
-        HStack(spacing: 4) {
-            if progress { ProgressView().controlSize(.small) }
-            if let symbol { Image(systemName: symbol) }
-            Text(text)
+    private func statusDie(
+        code: String,
+        label: String,
+        codeColor: Color,
+        labelColor: Color,
+        usesVeil: Bool
+    ) -> some View {
+        ZStack {
+            if usesVeil {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                SwissOptics.statusVeil
+            } else {
+                SwissOptics.recess
+            }
+            VStack(spacing: 3) {
+                Text(code)
+                    .font(SwissOptics.monoFont(size: 11, weight: .bold))
+                    .tracking(0.6)
+                    .foregroundStyle(codeColor)
+                Text(label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(labelColor)
+            }
         }
-        .font(.system(size: 11, weight: .semibold))
-        .foregroundStyle(.white)
-        .padding(.horizontal, 7.5)
-        .padding(.vertical, 4)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(.black.opacity(0.42), in: Capsule())
-        .environment(\.colorScheme, .dark)
-        .overlay {
-            Capsule()
-                .stroke(.white.opacity(0.18), lineWidth: 0.5)
-        }
+        .frame(width: 96, height: 96)
     }
 }
 
@@ -1284,9 +1440,12 @@ private final class ResultMarqueeSelectionView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard let selectionRect, selectionRect.width > 0 || selectionRect.height > 0 else { return }
-        NSColor.controlAccentColor.withAlphaComponent(0.16).setFill()
+        let accent = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.110, green: 0.690, blue: 0.965, alpha: 1.0)
+            : NSColor(srgbRed: 0.000, green: 0.525, blue: 0.839, alpha: 1.0)
+        accent.withAlphaComponent(0.15).setFill()
         selectionRect.fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.9).setStroke()
+        accent.withAlphaComponent(0.92).setStroke()
         let path = NSBezierPath(rect: selectionRect.insetBy(dx: 0.5, dy: 0.5))
         path.lineWidth = 1
         path.stroke()
@@ -1733,7 +1892,7 @@ private struct ResultCircularGlassButton: View {
             return AnyShapeStyle(.white)
         }
         if role == .destructive {
-            return AnyShapeStyle(.red)
+            return AnyShapeStyle(SwissOptics.amber)
         }
         return AnyShapeStyle(.primary)
     }
@@ -1830,7 +1989,7 @@ extension View {
     @ViewBuilder
     fileprivate func resultDestructiveTint(_ active: Bool) -> some View {
         if active {
-            self.foregroundStyle(.red)
+            self.foregroundStyle(SwissOptics.amber)
         } else {
             self
         }
@@ -1896,39 +2055,106 @@ private struct ZipResultCard: View {
     let onDragActivity: (Bool) -> Void
     let onReveal: () -> Void
     let onRemove: () -> Void
+    @State private var formattedSize: (value: String, unit: String)?
 
     var body: some View {
-        VStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(.quaternary)
-                .frame(width: 96, height: 96)
-                .overlay {
+        VStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text("ARC")
+                    Spacer()
+                    Text("ZIP")
+                }
+                .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(SwissOptics.inkTertiary)
+
+                Spacer()
+
+                if let formattedSize {
+                    HStack(alignment: .firstTextBaseline, spacing: 2) {
+                        Text(formattedSize.value)
+                            .font(SwissOptics.animationNumberFont(size: 17, weight: .semibold))
+                            .foregroundStyle(SwissOptics.ink)
+                        Text(formattedSize.unit)
+                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            .foregroundStyle(SwissOptics.inkSecondary)
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                } else {
                     Image(systemName: "archivebox.fill")
-                        .font(.system(size: 30))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 22))
+                        .foregroundStyle(SwissOptics.inkSecondary)
                 }
-                .onTapGesture(count: 2, perform: onReveal)
-                .contextMenu {
-                    Button("在 Finder 中显示", systemImage: "folder", action: onReveal)
-                    Divider()
-                    Button("从结果中移除", systemImage: "xmark.circle", action: onRemove)
+
+                Spacer()
+
+                HStack(spacing: 3) {
+                    Capsule()
+                        .fill(SwissOptics.accent)
+                        .frame(height: 5)
+                    Capsule()
+                        .fill(SwissOptics.accent.opacity(0.42))
+                        .frame(height: 5)
+                    Capsule()
+                        .fill(SwissOptics.hairline)
+                        .frame(height: 5)
                 }
-                .onDrag {
-                    DragActivityMonitor.shared.begin(onActivityChanged: onDragActivity)
-                    return FileDragProvider.make(
-                        persistentURL: FileManager.default.fileExists(
-                            atPath: item.artifact.publishedURL.path
-                        ) ? item.artifact.publishedURL : nil,
-                        fallbackURL: item.artifact.sessionURL
-                    ) ?? NSItemProvider()
-                }
+            }
+            .padding(9)
+            .frame(width: 96, height: 96)
+            .background(
+                SwissOptics.chassisRaised,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(SwissOptics.hairline, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .onTapGesture(count: 2, perform: onReveal)
+            .contextMenu {
+                Button("在 Finder 中显示", systemImage: "folder", action: onReveal)
+                Divider()
+                Button("从结果中移除", systemImage: "xmark.circle", action: onRemove)
+            }
+            .onDrag {
+                DragActivityMonitor.shared.begin(onActivityChanged: onDragActivity)
+                return FileDragProvider.make(
+                    persistentURL: FileManager.default.fileExists(
+                        atPath: item.artifact.publishedURL.path
+                    ) ? item.artifact.publishedURL : nil,
+                    fallbackURL: item.artifact.sessionURL
+                ) ?? NSItemProvider()
+            }
             Text(item.artifact.publishedURL.lastPathComponent)
                 .font(.system(size: 11.5))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(width: 96)
+                .frame(width: 96, height: 16)
         }
         .frame(width: 96)
+        .task(id: item.id) {
+            let publishedURL = item.artifact.publishedURL
+            let sessionURL = item.artifact.sessionURL
+            let sizeBytes = await Task.detached(priority: .utility) { () -> Int64? in
+                for url in [publishedURL, sessionURL] {
+                    if let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0 {
+                        return Int64(size)
+                    }
+                }
+                return nil
+            }.value
+            guard let sizeBytes else { return }
+            let formatted = ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+            let parts = formatted.split(separator: " ", maxSplits: 1).map(String.init)
+            if parts.count == 2 {
+                formattedSize = (parts[0], parts[1])
+            } else {
+                formattedSize = (formatted, "")
+            }
+        }
     }
 }
 

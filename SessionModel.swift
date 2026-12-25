@@ -200,16 +200,16 @@ enum MarqueeSelectionPolicy {
 }
 
 enum ResultPanelHeightPolicy {
-    static let panelWidth: CGFloat = 360
+    static let panelWidth: CGFloat = 368
     static let compactHeight: CGFloat = 280
     static let cardsPerRow = 3
-    static let cardHeight: CGFloat = 116
-    static let rowSpacing: CGFloat = 10
-    static let gridTopPadding: CGFloat = 6
-    static let gridBottomPadding: CGFloat = 8
-    static let topBarHeight: CGFloat = 50
-    static let bottomBarHeight: CGFloat = 74
-    static let bannerExtraHeight: CGFloat = 32
+    static let cardHeight: CGFloat = 118
+    static let rowSpacing: CGFloat = 20
+    static let gridTopPadding: CGFloat = 20
+    static let gridBottomPadding: CGFloat = 20
+    static let topBarHeight: CGFloat = 60
+    static let bottomBarHeight: CGFloat = 62
+    static let bannerExtraHeight: CGFloat = 42
     static let screenEdgeMargin: CGFloat = 12
 
     static func canExpand(cardCount: Int) -> Bool {

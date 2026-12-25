@@ -249,6 +249,7 @@ struct InspectorView: View {
             guard message != nil, !item.isRecompressing else { return }
             synchronizeQuality(from: item)
         }
+        .tint(SwissOptics.accent)
         .onAppear {
             model.markInspectorItemVisited(item.id)
             synchronizeQuality(from: item)
@@ -410,7 +411,7 @@ struct InspectorView: View {
         case .failed:
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(Color.red.opacity(opacity))
+                .foregroundStyle(SwissOptics.amber.opacity(opacity))
         case .noBenefit:
             Image(systemName: "minus.circle")
                 .font(.system(size: 15, weight: .regular))
@@ -422,11 +423,11 @@ struct InspectorView: View {
         case .reviewRecommended:
             Image(systemName: "viewfinder")
                 .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(warningIconColor.opacity(opacity))
+                .foregroundStyle(SwissOptics.amber.opacity(opacity))
         case .ready:
             Image(systemName: "checkmark.circle")
                 .font(.system(size: 15, weight: .regular))
-                .foregroundStyle(Color.green.opacity(opacity))
+                .foregroundStyle(SwissOptics.green.opacity(opacity))
         }
     }
 
@@ -444,17 +445,11 @@ struct InspectorView: View {
         return "\(name)（\(tags.joined(separator: " · "))）"
     }
 
-    private var warningBadgeForeground: Color {
-        colorScheme == .dark ? .yellow : Color(red: 0.72, green: 0.40, blue: 0.0)
-    }
+    private var warningBadgeForeground: Color { SwissOptics.amber }
 
-    private var warningBadgeBackground: Color {
-        colorScheme == .dark ? .yellow.opacity(0.16) : .orange.opacity(0.15)
-    }
+    private var warningBadgeBackground: Color { SwissOptics.amberSoft }
 
-    private var warningIconColor: Color {
-        colorScheme == .dark ? .yellow : .orange
-    }
+    private var warningIconColor: Color { SwissOptics.amber }
 
     private var currentItem: SessionItem? {
         guard let id = model.inspectorItemID else { return nil }
@@ -659,18 +654,16 @@ struct InspectorView: View {
                 Text(title)
                     .fontWeight(.semibold)
                 if isSelected {
-                    HStack(spacing: 3) {
-                        Image(systemName: "checkmark.circle.fill")
-                        Text("已选用")
-                    }
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(
-                        Color.accentColor.opacity(colorScheme == .dark ? 0.85 : 0.94),
-                        in: Capsule()
-                    )
+                    Text("已选用")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(SwissOptics.accent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(SwissOptics.accentSoft, in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(SwissOptics.accentBorder, lineWidth: 1)
+                        }
                 }
                 if let qualityWarning {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -680,15 +673,23 @@ struct InspectorView: View {
                 }
                 Spacer(minLength: 6)
                 Text(detail)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(isSelected ? AnyShapeStyle(SwissOptics.accent) : AnyShapeStyle(.secondary))
                     .monospacedDigit()
                     .lineLimit(1)
+                    .minimumScaleFactor(0.86)
                     .truncationMode(.tail)
             }
             .font(.system(size: 13))
             .padding(.horizontal, 12)
             .frame(height: 38)
             .background(Color(nsColor: .windowBackgroundColor))
+            .overlay(alignment: .top) {
+                if isSelected {
+                    Rectangle()
+                        .fill(SwissOptics.accent)
+                        .frame(height: 2)
+                }
+            }
             .overlay(alignment: .bottom) {
                 Rectangle()
                     .fill(Color(nsColor: .separatorColor))
@@ -732,75 +733,113 @@ struct InspectorView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
-        .overlay {
-            if isSelected {
+    }
+
+    private func controls(_ item: SessionItem) -> some View {
+        VStack(spacing: 0) {
+            if !item.isRecompressing, let message = item.generationFailureMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11.5))
+                    Text("重新压缩失败：\(message)")
+                        .font(.system(size: 11.5))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(SwissOptics.amber)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity)
+                .background(SwissOptics.amberSoft)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(SwissOptics.amberBorder).frame(height: 1)
+                }
+            }
+
+            HStack(spacing: 0) {
+                if activeFormat(item) == .png {
+                    pngControls(item)
+                } else {
+                    jpegControls(item)
+                }
+
+                if item.originalPixelSize != nil {
+                    inspectorDockDivider
+                    resizeControlButton(item)
+                        .frame(width: activeFormat(item) == .png ? 136 : nil)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 58)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .overlay(alignment: .top) {
                 Rectangle()
-                    .inset(by: 1)
-                    .stroke(Color.accentColor, lineWidth: 2)
-                    .allowsHitTesting(false)
+                    .fill(Color(nsColor: .separatorColor))
+                    .frame(height: 1)
             }
         }
     }
 
-    private func controls(_ item: SessionItem) -> some View {
-        HStack(spacing: 12) {
-            Spacer(minLength: 0)
-            if activeFormat(item) == .png {
-                pngControls(item)
-            } else {
-                jpegControls(item)
-            }
+    private var inspectorDockDivider: some View {
+        Rectangle()
+            .fill(SwissOptics.hairline)
+            .frame(width: 1)
+            .allowsHitTesting(false)
+    }
 
-            if item.originalPixelSize != nil {
-                resizeControlButton(item)
-            }
-
-            if !item.isRecompressing, let message = item.generationFailureMessage {
-                Divider()
-                    .frame(height: 16)
-                Label("重新压缩失败", systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.red)
-                    .lineLimit(1)
-                    .help(message)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 16)
-        .frame(height: 52)
-        .background(Color(nsColor: .windowBackgroundColor))
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor))
-                .frame(height: 1)
+    private func presetSymbol(_ preset: QualityPreset) -> String {
+        switch preset {
+        case .smaller: "dial.low"
+        case .balanced: "dial.medium"
+        case .clearer: "dial.high"
         }
     }
 
     @ViewBuilder
     private func jpegControls(_ item: SessionItem) -> some View {
-        Picker("质量", selection: quickPresetBinding(item)) {
-            ForEach(QualityPreset.allCases, id: \.self) { value in
-                Text(value.displayName).tag(Optional(value))
+        ForEach(QualityPreset.allCases, id: \.self) { preset in
+            let isSelected = quality.preset == preset
+            Button {
+                isAdvancedExpanded = false
+                submitQuality(.preset(preset), item: item)
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: presetSymbol(preset))
+                        .font(.system(size: 15.5, weight: isSelected ? .semibold : .regular))
+                    Text(preset.displayName)
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .lineLimit(1)
+                }
             }
-        }
-        .pickerStyle(.segmented)
-        .labelsHidden()
-        .controlSize(.large)
-        .frame(width: 256)
+            .buttonStyle(SwissDockActionButtonStyle(variant: .neutral, isActive: isSelected))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .disabled(item.isRecompressing)
+            .help("切换到\(preset.displayName)预设")
 
-        InspectorSegmentedActionButton(
-            title: quality.preset == nil ? quality.displayName : "高级",
-            symbolName: "slider.horizontal.3",
-            isSelected: quality.preset == nil || isAdvancedExpanded
-        ) {
+            inspectorDockDivider
+        }
+
+        Button {
             advancedDebounceTask?.cancel()
             isAdvancedExpanded.toggle()
             if isAdvancedExpanded {
                 advancedLevel = Double(quality.level.rawValue)
             }
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 15.5, weight: quality.preset == nil || isAdvancedExpanded ? .semibold : .regular))
+                Text(quality.preset == nil ? quality.displayName : "高级")
+                    .font(.system(size: 11.5, weight: quality.preset == nil || isAdvancedExpanded ? .semibold : .medium))
+                    .lineLimit(1)
+            }
         }
-        .controlSize(.large)
-        .fixedSize()
+        .buttonStyle(
+            SwissDockActionButtonStyle(
+                variant: .neutral,
+                isActive: quality.preset == nil || isAdvancedExpanded
+            )
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .help(quality.preset == nil ? quality.displayName : "展开 1–10 级高级质量")
         .popover(isPresented: $isAdvancedExpanded, arrowEdge: .top) {
             advancedControlsPopover(item)
@@ -811,81 +850,129 @@ struct InspectorView: View {
     private func pngControls(_ item: SessionItem) -> some View {
         switch item.pngPreparationState {
         case .idle:
-            if let candidate = displayedPNGCandidate(item) {
-                Text(pngCandidateSummary(candidate))
-                    .font(.system(size: 13))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                if let candidate = displayedPNGCandidate(item) {
+                    Text(pngCandidateSummary(candidate))
+                        .font(.system(size: 12.5))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
-            Button("进一步减小…", action: actions.preparePNGPaletteCandidates)
-                .inspectorActionButtonStyle(prominent: true)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+
+            inspectorDockDivider
+
+            Button(action: actions.preparePNGPaletteCandidates) {
+                VStack(spacing: 4) {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 15.5, weight: .semibold))
+                    Text("进一步减小")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(SwissDockActionButtonStyle(variant: .primary))
+            .frame(width: 136)
+            .frame(maxHeight: .infinity)
         case .preparing:
-            ProgressView()
-                .controlSize(.small)
-            Text("正在准备更小的 PNG 结果…")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("正在准备更小的 PNG 结果…")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         case .ready:
             if item.pngCandidates.count > 1 {
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     Text("更小")
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
-                    Slider(
-                        value: $pngCandidatePosition,
-                        in: 0 ... Double(max(0, item.pngCandidates.count - 1)),
-                        step: 1,
-                        onEditingChanged: { editing in
-                            isEditingPNGCandidate = editing
-                            pngCandidateDebounceTask?.cancel()
-                            if !editing { submitPNGCandidate(item: item) }
+                    VStack(spacing: 2) {
+                        SwissDialTicks(tickCount: item.pngCandidates.count)
+                        Slider(
+                            value: $pngCandidatePosition,
+                            in: 0 ... Double(max(0, item.pngCandidates.count - 1)),
+                            step: 1,
+                            onEditingChanged: { editing in
+                                isEditingPNGCandidate = editing
+                                pngCandidateDebounceTask?.cancel()
+                                if !editing { submitPNGCandidate(item: item) }
+                            }
+                        )
+                        .tint(SwissOptics.accent)
+                        .onChange(of: pngCandidatePosition) { _, _ in
+                            guard !isEditingPNGCandidate else { return }
+                            schedulePNGCandidateSubmission(itemID: item.id)
                         }
-                    )
-                    .frame(width: 230)
-                    .onChange(of: pngCandidatePosition) { _, _ in
-                        guard !isEditingPNGCandidate else { return }
-                        schedulePNGCandidateSubmission(itemID: item.id)
                     }
+                    .frame(maxWidth: 260)
                     Text("更清晰")
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     if let candidate = displayedPNGCandidate(item) {
                         Divider()
                             .frame(height: 16)
                         Text(pngCandidateSummary(candidate))
-                            .font(.system(size: 12.5))
+                            .font(.system(size: 12))
                             .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(SwissOptics.accent)
                             .lineLimit(1)
                     }
                 }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 HStack(spacing: 10) {
                     if let candidate = displayedPNGCandidate(item) {
                         Text(pngCandidateSummary(candidate))
-                            .font(.system(size: 13))
+                            .font(.system(size: 12.5))
                             .monospacedDigit()
                             .foregroundStyle(.primary)
                     }
                     Text("无更小且有效的调色板结果")
-                        .font(.system(size: 12.5))
+                        .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         case let .failed(message):
-            if let candidate = displayedPNGCandidate(item) {
-                Text(pngCandidateSummary(candidate))
-                    .font(.system(size: 13))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                if let candidate = displayedPNGCandidate(item) {
+                    Text(pngCandidateSummary(candidate))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Label("准备失败：\(message)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(SwissOptics.amber)
+                    .lineLimit(1)
+                    .help(message)
             }
-            Label("准备失败：\(message)", systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 12))
-                .foregroundStyle(.red)
-                .lineLimit(1)
-                .help(message)
-            Button("重试", action: actions.preparePNGPaletteCandidates)
-                .inspectorActionButtonStyle(prominent: false)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+
+            inspectorDockDivider
+
+            Button(action: actions.preparePNGPaletteCandidates) {
+                VStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15.5, weight: .medium))
+                    Text("重试")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+            }
+            .buttonStyle(SwissDockActionButtonStyle(variant: .danger))
+            .frame(width: 110)
+            .frame(maxHeight: .infinity)
         }
     }
 
@@ -894,11 +981,8 @@ struct InspectorView: View {
     }
 
     private func resizeControlButton(_ item: SessionItem) -> some View {
-        InspectorSegmentedActionButton(
-            title: item.appliedResize?.shortTitle ?? "调整尺寸",
-            symbolName: "arrow.down.right.and.arrow.up.left",
-            isSelected: item.isResized || isResizeExpanded || isCustomResizeExpanded
-        ) {
+        let active = item.isResized || isResizeExpanded || isCustomResizeExpanded
+        return Button {
             isAdvancedExpanded = false
             if isCustomResizeExpanded {
                 isCustomResizeExpanded = false
@@ -908,9 +992,17 @@ struct InspectorView: View {
             if isResizeExpanded, let originalSize = item.originalPixelSize {
                 synchronizeCustomResizeInput(from: item, originalSize: originalSize)
             }
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 14.5, weight: active ? .semibold : .regular))
+                Text(item.appliedResize?.shortTitle ?? "调整尺寸")
+                    .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                    .lineLimit(1)
+            }
         }
-        .controlSize(.large)
-        .fixedSize()
+        .buttonStyle(SwissDockActionButtonStyle(variant: .neutral, isActive: active))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .disabled(item.isRecompressing)
         .help("调整图片尺寸并重新压缩")
         .popover(isPresented: $isResizeExpanded, arrowEdge: .top) {
@@ -986,31 +1078,35 @@ struct InspectorView: View {
                 Text("高级质量")
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
-                Text("\(level.rawValue) / 10")
-                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
+                Text(String(format: "%02d / 10", level.rawValue))
+                    .font(SwissOptics.monoFont(size: 13, weight: .bold))
+                    .foregroundStyle(SwissOptics.accent)
             }
-            Slider(
-                value: $advancedLevel,
-                in: 1 ... 10,
-                step: 1,
-                onEditingChanged: { editing in
-                    isEditingAdvanced = editing
-                    advancedDebounceTask?.cancel()
-                    if !editing { submitAdvanced(level: currentAdvancedLevel, item: item) }
+            VStack(spacing: 2) {
+                SwissDialTicks(tickCount: 10)
+                Slider(
+                    value: $advancedLevel,
+                    in: 1 ... 10,
+                    step: 1,
+                    onEditingChanged: { editing in
+                        isEditingAdvanced = editing
+                        advancedDebounceTask?.cancel()
+                        if !editing { submitAdvanced(level: currentAdvancedLevel, item: item) }
+                    }
+                )
+                .tint(SwissOptics.accent)
+                .help("调整压缩质量")
+                .onChange(of: advancedLevel) { _, _ in
+                    guard AdvancedQualityInteractionPolicy.shouldScheduleSettledChange(
+                        level: currentAdvancedLevel,
+                        isEditing: isEditingAdvanced,
+                        displayedQuality: quality
+                    ) else { return }
+                    scheduleAdvancedSubmission(itemID: item.id)
                 }
-            )
-            .help("调整压缩质量")
-            .onChange(of: advancedLevel) { _, _ in
-                guard AdvancedQualityInteractionPolicy.shouldScheduleSettledChange(
-                    level: currentAdvancedLevel,
-                    isEditing: isEditingAdvanced,
-                    displayedQuality: quality
-                ) else { return }
-                scheduleAdvancedSubmission(itemID: item.id)
             }
             Text(parameterSummary(level: level, format: activeFormat(item)))
-                .font(.system(size: 12))
+                .font(SwissOptics.monoFont(size: 11.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
@@ -1319,7 +1415,8 @@ extension View {
             self
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)
-                .controlSize(.large)
+                .tint(SwissOptics.accent)
+            .controlSize(.large)
         } else {
             self
                 .buttonStyle(.bordered)
@@ -1566,7 +1663,7 @@ private struct ResizePresetButtonStyle: ButtonStyle {
 
     private func backgroundColor(isPressed: Bool) -> Color {
         if isSelected {
-            return isPressed ? Color.accentColor.opacity(0.84) : Color.accentColor
+            return isPressed ? SwissOptics.accent.opacity(0.84) : SwissOptics.accent
         }
         return isPressed ? Color.primary.opacity(0.12) : Color.primary.opacity(0.055)
     }

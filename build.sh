@@ -70,6 +70,7 @@ SOURCES=(
     AppUpdateService.swift
     ImportantUpdateWindowController.swift
     FeedbackSupport.swift
+    SwissOpticsTheme.swift
     SessionModel.swift
     CompressionAnimationState.swift
     CompressionAnimationView.swift

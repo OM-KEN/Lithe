@@ -91,7 +91,7 @@ private struct ImportantUpdatePrompt: View {
             HStack(alignment: .top, spacing: 16) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.system(size: 32))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(SwissOptics.green)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 8) {
                     Text("重要更新")
@@ -118,6 +118,7 @@ private struct ImportantUpdatePrompt: View {
                     .keyboardShortcut(.cancelAction)
                 Button("查看更新", action: onViewUpdate)
                     .buttonStyle(.borderedProminent)
+                    .tint(SwissOptics.accent)
                     .keyboardShortcut(.defaultAction)
             }
             .controlSize(.large)
