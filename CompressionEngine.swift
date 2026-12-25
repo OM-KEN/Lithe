@@ -400,7 +400,22 @@ enum ImageDecoder {
             return true
         }
         guard rendered else { return true }
-        return alpha.contains { $0 < 255 }
+        return alpha.withUnsafeBytes { raw in
+            let count = raw.count
+            let wordCount = count / MemoryLayout<UInt64>.stride
+            let words = raw.bindMemory(to: UInt64.self)
+            for i in 0 ..< wordCount {
+                if words[i] != UInt64.max {
+                    return true
+                }
+            }
+            for i in (wordCount * MemoryLayout<UInt64>.stride) ..< count {
+                if raw[i] < 255 {
+                    return true
+                }
+            }
+            return false
+        }
     }
 }
 
@@ -461,6 +476,59 @@ enum ImageEncoder {
             throw CompressionEngineError.encodeFailed(format)
         }
     }
+
+    static func encodePPM(_ decoded: DecodedImage, to outputURL: URL) throws {
+        try? FileManager.default.removeItem(at: outputURL)
+        let width = decoded.image.width
+        let height = decoded.image.height
+        guard width > 0, height > 0 else {
+            throw CompressionEngineError.encodeFailed(.jpeg)
+        }
+        let pixelCount = width * height
+        var rgba = [UInt8](repeating: 0, count: pixelCount * 4)
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Big.union(
+            CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+        ).rawValue
+        let drawn = rgba.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(
+                data: buffer.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: space,
+                bitmapInfo: bitmapInfo
+            ) else { return false }
+            context.draw(decoded.image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else {
+            throw CompressionEngineError.encodeFailed(.jpeg)
+        }
+
+        let header = Data("P6\n\(width) \(height)\n255\n".utf8)
+        let headerCount = header.count
+        var output = Data(count: headerCount + pixelCount * 3)
+        output.withUnsafeMutableBytes { outRaw in
+            guard let dst = outRaw.bindMemory(to: UInt8.self).baseAddress else { return }
+            header.copyBytes(to: dst, count: headerCount)
+            rgba.withUnsafeBufferPointer { srcBuf in
+                guard let src = srcBuf.baseAddress else { return }
+                var s = 0
+                var d = headerCount
+                let end = pixelCount * 4
+                while s < end {
+                    dst[d] = src[s]
+                    dst[d + 1] = src[s + 1]
+                    dst[d + 2] = src[s + 2]
+                    s += 4
+                    d += 3
+                }
+            }
+        }
+        try output.write(to: outputURL)
+    }
 }
 
 enum StructuralSimilarity {
@@ -479,73 +547,99 @@ enum StructuralSimilarity {
             return 0
         }
 
-        var channels = [0, 1, 2]
-        if left.hasTransparency || right.hasTransparency { channels.append(3) }
-        let scores = channels.map {
-            channelScore(
-                left.bytes,
-                right.bytes,
-                channel: $0,
-                width: target.width,
-                height: target.height
-            )
-        }
-        return scores.isEmpty ? 0 : scores.reduce(0, +) / Double(scores.count)
+        let includeAlpha = left.hasTransparency || right.hasTransparency
+        return combinedChannelScore(
+            left.bytes,
+            right.bytes,
+            includeAlpha: includeAlpha,
+            width: target.width,
+            height: target.height
+        )
     }
 
-    private static func channelScore(
+    private static func combinedChannelScore(
         _ left: [UInt8],
         _ right: [UInt8],
-        channel: Int,
+        includeAlpha: Bool,
         width: Int,
         height: Int
     ) -> Double {
-        let c1: Double = pow(0.01 * 255.0, 2.0)
-        let c2: Double = pow(0.03 * 255.0, 2.0)
+        let c1: Double = (0.01 * 255.0) * (0.01 * 255.0)
+        let c2: Double = (0.03 * 255.0) * (0.03 * 255.0)
         let blockSize = 8
-        var total = 0.0
+        let channelCount = includeAlpha ? 4 : 3
+        var totals = SIMD4<Double>(repeating: 0)
         var blockCount = 0
-        for y in stride(from: 0, to: height, by: blockSize) {
-            for x in stride(from: 0, to: width, by: blockSize) {
-                let maxX = min(x + blockSize, width)
-                let maxY = min(y + blockSize, height)
-                let count = Double((maxX - x) * (maxY - y))
-                guard count > 1 else { continue }
-                var meanL = 0.0
-                var meanR = 0.0
-                for row in y..<maxY {
-                    for column in x..<maxX {
-                        let index = (row * width + column) * 4 + channel
-                        meanL += Double(left[index])
-                        meanR += Double(right[index])
+
+        left.withUnsafeBufferPointer { leftBuf in
+            right.withUnsafeBufferPointer { rightBuf in
+                guard let lp = leftBuf.baseAddress, let rp = rightBuf.baseAddress else { return }
+                for y in stride(from: 0, to: height, by: blockSize) {
+                    let maxY = min(y + blockSize, height)
+                    for x in stride(from: 0, to: width, by: blockSize) {
+                        let maxX = min(x + blockSize, width)
+                        let n = (maxX - x) * (maxY - y)
+                        guard n > 1 else { continue }
+                        var sumL = SIMD4<Int32>(repeating: 0)
+                        var sumR = SIMD4<Int32>(repeating: 0)
+                        var sumL2 = SIMD4<Int32>(repeating: 0)
+                        var sumR2 = SIMD4<Int32>(repeating: 0)
+                        var sumLR = SIMD4<Int32>(repeating: 0)
+                        for row in y ..< maxY {
+                            var idx = (row * width + x) * 4
+                            let rowEnd = (row * width + maxX) * 4
+                            while idx < rowEnd {
+                                let lv = SIMD4<Int32>(
+                                    Int32(lp[idx]),
+                                    Int32(lp[idx + 1]),
+                                    Int32(lp[idx + 2]),
+                                    Int32(lp[idx + 3])
+                                )
+                                let rv = SIMD4<Int32>(
+                                    Int32(rp[idx]),
+                                    Int32(rp[idx + 1]),
+                                    Int32(rp[idx + 2]),
+                                    Int32(rp[idx + 3])
+                                )
+                                sumL &+= lv
+                                sumR &+= rv
+                                sumL2 &+= lv &* lv
+                                sumR2 &+= rv &* rv
+                                sumLR &+= lv &* rv
+                                idx += 4
+                            }
+                        }
+                        let count = Double(n)
+                        let invCount = 1.0 / count
+                        let invCountMinus1 = 1.0 / Double(n - 1)
+                        let dSumL = SIMD4<Double>(Double(sumL[0]), Double(sumL[1]), Double(sumL[2]), Double(sumL[3]))
+                        let dSumR = SIMD4<Double>(Double(sumR[0]), Double(sumR[1]), Double(sumR[2]), Double(sumR[3]))
+                        let meanL = dSumL * invCount
+                        let meanR = dSumR * invCount
+                        let dSumL2 = SIMD4<Double>(Double(sumL2[0]), Double(sumL2[1]), Double(sumL2[2]), Double(sumL2[3]))
+                        let dSumR2 = SIMD4<Double>(Double(sumR2[0]), Double(sumR2[1]), Double(sumR2[2]), Double(sumR2[3]))
+                        let dSumLR = SIMD4<Double>(Double(sumLR[0]), Double(sumLR[1]), Double(sumLR[2]), Double(sumLR[3]))
+                        let varL = (dSumL2 - dSumL * meanL) * invCountMinus1
+                        let varR = (dSumR2 - dSumR * meanR) * invCountMinus1
+                        let cov = (dSumLR - dSumL * meanR) * invCountMinus1
+                        let numerator = (2.0 * meanL * meanR + c1) * (2.0 * cov + c2)
+                        let denominator = (meanL * meanL + meanR * meanR + c1) * (varL + varR + c2)
+                        for ch in 0 ..< channelCount {
+                            let den = denominator[ch]
+                            totals[ch] += den == 0 ? 1.0 : numerator[ch] / den
+                        }
+                        blockCount += 1
                     }
                 }
-                meanL /= count
-                meanR /= count
-                var varianceL = 0.0
-                var varianceR = 0.0
-                var covariance = 0.0
-                for row in y..<maxY {
-                    for column in x..<maxX {
-                        let index = (row * width + column) * 4 + channel
-                        let deltaL = Double(left[index]) - meanL
-                        let deltaR = Double(right[index]) - meanR
-                        varianceL += deltaL * deltaL
-                        varianceR += deltaR * deltaR
-                        covariance += deltaL * deltaR
-                    }
-                }
-                varianceL /= count - 1
-                varianceR /= count - 1
-                covariance /= count - 1
-                let numerator = (2 * meanL * meanR + c1) * (2 * covariance + c2)
-                let denominator = (meanL * meanL + meanR * meanR + c1)
-                    * (varianceL + varianceR + c2)
-                total += denominator == 0 ? 1 : numerator / denominator
-                blockCount += 1
             }
         }
-        return blockCount == 0 ? 0 : max(0, min(1, total / Double(blockCount)))
+        guard blockCount > 0 else { return 0 }
+        let invBlocks = 1.0 / Double(blockCount)
+        var sum = 0.0
+        for ch in 0 ..< channelCount {
+            sum += max(0.0, min(1.0, totals[ch] * invBlocks))
+        }
+        return sum / Double(channelCount)
     }
 
     private static func comparisonSize(width: Int, height: Int) -> (width: Int, height: Int) {
@@ -574,14 +668,24 @@ enum StructuralSimilarity {
         context.interpolationQuality = .high
         context.clear(CGRect(x: 0, y: 0, width: width, height: height))
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let mayHaveTransparency: Bool = switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: false
+        default: true
+        }
         var hasTransparency = false
-        var offset = 3
-        while offset < bytes.count {
-            if bytes[offset] < 255 {
-                hasTransparency = true
-                break
+        if mayHaveTransparency {
+            bytes.withUnsafeBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                var offset = 3
+                let end = buf.count
+                while offset < end {
+                    if base[offset] < 255 {
+                        hasTransparency = true
+                        break
+                    }
+                    offset += 4
+                }
             }
-            offset += 4
         }
         return (bytes, hasTransparency)
     }
@@ -1325,11 +1429,37 @@ final class CompressionEngine: @unchecked Sendable {
                 return sourceURL
             }
 
-            let inputURL = try fileStore.normalizedInputURL(itemID: itemID)
-            if isReusableNormalizedInput(inputURL, decoded: decoded) {
-                return inputURL
+            let pngInputURL = try fileStore.normalizedInputURL(itemID: itemID)
+            if isReusableNormalizedInput(pngInputURL, decoded: decoded) {
+                return pngInputURL
             }
-            try? FileManager.default.removeItem(at: inputURL)
+
+            if canUseFastPPMInput(
+                decoded: decoded,
+                candidateFormats: candidateFormats,
+                fileStore: fileStore
+            ) {
+                let ppmInputURL = try fileStore.normalizedPPMInputURL(itemID: itemID)
+                if isReusableNormalizedPPMInput(ppmInputURL, decoded: decoded) {
+                    return ppmInputURL
+                }
+                try? FileManager.default.removeItem(at: ppmInputURL)
+
+                let temporaryPPMURL = try fileStore.temporaryNormalizedPPMInputURL(itemID: itemID)
+                defer { try? FileManager.default.removeItem(at: temporaryPPMURL) }
+                try ImageEncoder.encodePPM(decoded, to: temporaryPPMURL)
+                try throwIfCancelled(operation)
+                do {
+                    try FileManager.default.moveItem(at: temporaryPPMURL, to: ppmInputURL)
+                } catch {
+                    guard isReusableNormalizedPPMInput(ppmInputURL, decoded: decoded) else {
+                        throw error
+                    }
+                }
+                return ppmInputURL
+            }
+
+            try? FileManager.default.removeItem(at: pngInputURL)
 
             let temporaryURL = try fileStore.temporaryNormalizedInputURL(itemID: itemID)
             defer { try? FileManager.default.removeItem(at: temporaryURL) }
@@ -1341,15 +1471,54 @@ final class CompressionEngine: @unchecked Sendable {
             )
             try throwIfCancelled(operation)
             do {
-                try FileManager.default.moveItem(at: temporaryURL, to: inputURL)
+                try FileManager.default.moveItem(at: temporaryURL, to: pngInputURL)
             } catch {
-                guard isReusableNormalizedInput(inputURL, decoded: decoded) else { throw error }
+                guard isReusableNormalizedInput(pngInputURL, decoded: decoded) else { throw error }
             }
-            return inputURL
+            return pngInputURL
         } catch {
             try propagateCancellation(error)
             return nil
         }
+    }
+
+    private func canUseFastPPMInput(
+        decoded: DecodedImage,
+        candidateFormats: [LitheImageFormat],
+        fileStore: SessionFileStore
+    ) -> Bool {
+        guard candidateFormats == [.jpeg],
+              !decoded.hasTransparency else {
+            return false
+        }
+        let safeSRGBForPPM: Bool
+        if decoded.hasEmbeddedICCProfile {
+            safeSRGBForPPM = decoded.isStandardSRGB
+        } else {
+            safeSRGBForPPM = decoded.image.colorSpace == nil
+                || decoded.image.colorSpace?.model == .rgb
+        }
+        guard safeSRGBForPPM else { return false }
+        let expectedBytes = Int64(decoded.image.width) * Int64(decoded.image.height) * 3
+            + 32 * 1_024 * 1_024
+        return fileStore.hasAvailableTemporaryCapacity(bytes: expectedBytes)
+    }
+
+    private func isReusableNormalizedPPMInput(_ url: URL, decoded: DecodedImage) -> Bool {
+        let expectedHeader = Data("P6\n\(decoded.image.width) \(decoded.image.height)\n255\n".utf8)
+        let expectedSize = Int64(expectedHeader.count)
+            + Int64(decoded.image.width) * Int64(decoded.image.height) * 3
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let actualSize = values.fileSize,
+              Int64(actualSize) == expectedSize,
+              let handle = try? FileHandle(forReadingFrom: url) else {
+            return false
+        }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: expectedHeader.count) else {
+            return false
+        }
+        return header == expectedHeader
     }
 
     private func isReusableNormalizedInput(_ url: URL, decoded: DecodedImage) -> Bool {

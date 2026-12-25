@@ -30,6 +30,69 @@ private struct TrashRecycleAudit: Sendable {
     let restoredChangedFiles: Int
 }
 
+private final class BatchEngineRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var engines: [UUID: CompressionEngine] = [:]
+    private var cancelledAll = false
+    private var cancelledItems: Set<UUID> = []
+
+    func register(_ engine: CompressionEngine, for itemID: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelledAll, !cancelledItems.contains(itemID) else { return false }
+        engines[itemID] = engine
+        return true
+    }
+
+    func unregister(itemID: UUID, engine: CompressionEngine) {
+        lock.lock()
+        if engines[itemID] === engine {
+            engines.removeValue(forKey: itemID)
+        }
+        cancelledItems.remove(itemID)
+        lock.unlock()
+    }
+
+    func cancel(itemID: UUID) {
+        lock.lock()
+        cancelledItems.insert(itemID)
+        let engine = engines[itemID]
+        lock.unlock()
+        engine?.cancel()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        cancelledAll = true
+        let active = Array(engines.values)
+        lock.unlock()
+        for engine in active {
+            engine.cancel()
+        }
+    }
+}
+
+private final class IndexedClipboardResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var slots: [ClipboardBatchResult?]
+
+    init(count: Int) {
+        slots = Array(repeating: nil, count: count)
+    }
+
+    func set(_ value: ClipboardBatchResult, at index: Int) {
+        lock.lock()
+        slots[index] = value
+        lock.unlock()
+    }
+
+    func compactResults() -> [ClipboardBatchResult] {
+        lock.lock()
+        defer { lock.unlock() }
+        return slots.compactMap { $0 }
+    }
+}
+
 @MainActor
 final class SessionCoordinator: @unchecked Sendable {
     let model = SessionModel()
@@ -38,6 +101,8 @@ final class SessionCoordinator: @unchecked Sendable {
     nonisolated let worker = DispatchQueue(label: "com.lithe.worker", qos: .userInitiated)
     nonisolated let generationGate = GenerationCommitGate()
     nonisolated let cancellationState = SessionCancellationState()
+    private nonisolated let batchEngines = BatchEngineRegistry()
+    private nonisolated let publishLock = NSLock()
 
     private lazy var panelController = ResultPanelController(
         model: model,
@@ -155,108 +220,150 @@ final class SessionCoordinator: @unchecked Sendable {
         autoCloseTimer?.invalidate()
         cancellationState.cancel()
         generationGate.cancelAll()
+        batchEngines.cancelAll()
         compressionEngine.cancel()
         fileStore.cleanup()
     }
 
     private nonisolated func processBatch(_ jobs: [InitialCompressionJob], requestID: UUID) {
-        var clipboardResults: [ClipboardBatchResult] = []
-        for job in jobs {
-            guard !cancellationState.isCancelled else { break }
-            let generation: Int = DispatchQueue.main.sync {
-                MainActor.assumeIsolated {
-                    guard let item = self.model.item(id: job.itemID) else { return -1 }
-                    item.status = .processing
-                    let generation = self.generationGate.begin(itemID: job.itemID)
-                    item.generation = generation
-                    return generation
+        let clipboardResults = IndexedClipboardResults(count: jobs.count)
+        if jobs.count <= 1 {
+            if let job = jobs.first {
+                processSingleBatchJob(job, index: 0, clipboardResults: clipboardResults)
+            }
+        } else {
+            let maxConcurrent = min(3, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+            let semaphore = DispatchSemaphore(value: maxConcurrent)
+            let group = DispatchGroup()
+            let concurrentQueue = DispatchQueue.global(qos: .userInitiated)
+            for (index, job) in jobs.enumerated() {
+                if cancellationState.isCancelled { break }
+                semaphore.wait()
+                if cancellationState.isCancelled {
+                    semaphore.signal()
+                    break
+                }
+                group.enter()
+                concurrentQueue.async { [weak self] in
+                    defer {
+                        semaphore.signal()
+                        group.leave()
+                    }
+                    self?.processSingleBatchJob(
+                        job,
+                        index: index,
+                        clipboardResults: clipboardResults
+                    )
                 }
             }
-            guard generation >= 0 else { continue }
-            do {
-                let snapshot = try fileStore.createSnapshot(
-                    sourceURL: job.sourceURL,
-                    itemID: job.itemID
-                )
-                DispatchQueue.main.sync {
-                    MainActor.assumeIsolated {
-                        guard let item = self.model.item(id: job.itemID),
-                              item.generation == generation else { return }
-                        item.snapshotURL = snapshot
-                    }
-                }
-                let result = try compressionEngine.compress(
-                    snapshotURL: snapshot,
-                    itemID: job.itemID,
-                    generation: generation,
-                    preset: .balanced,
-                    fileStore: fileStore
-                )
-                if let selected = result.selectedCandidate {
-                    guard !cancellationState.isCancelled,
-                          let publication = try generationGate.commitIfCurrent(
-                            itemID: job.itemID,
-                            generation: generation,
-                            {
-                                try fileStore.publishInitial(
-                                    candidateURL: selected.url,
-                                    sourceURL: job.sourceURL,
-                                    format: selected.format,
-                                    fixedDestinationDirectory: job.destinationDirectory
-                                )
-                            }
-                          ) else { break }
-                    clipboardResults.append(.ready(publication.0))
-                    DispatchQueue.main.sync {
-                        MainActor.assumeIsolated {
-                            self.applyInitialResult(
-                                itemID: job.itemID,
-                                generation: generation,
-                                snapshot: snapshot,
-                                result: result,
-                                publishedURL: publication.0,
-                                fingerprint: publication.1
-                            )
-                        }
-                    }
-                    if job.automaticTrashEnabled {
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated {
-                                self.trashOriginals(itemIDs: [job.itemID], automatic: true)
-                            }
-                        }
-                    }
-                } else {
-                    clipboardResults.append(.noBenefit(job.sourceURL))
-                    DispatchQueue.main.sync {
-                        MainActor.assumeIsolated {
-                            self.applyNoBenefit(
-                                itemID: job.itemID,
-                                generation: generation,
-                                snapshot: snapshot,
-                                result: result
-                            )
-                        }
-                    }
-                }
-            } catch {
-                clipboardResults.append(.failed)
-                DispatchQueue.main.sync {
-                    MainActor.assumeIsolated {
-                        guard let item = self.model.item(id: job.itemID),
-                              item.generation == generation else { return }
-                        item.status = .failed(error.localizedDescription)
-                    }
-                }
-            }
+            group.wait()
         }
-        let finalClipboardResults = clipboardResults
+        let finalClipboardResults = clipboardResults.compactResults()
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 self.finishBatch(
                     requestID: requestID,
                     clipboardURLs: ClipboardBatchPolicy.URLs(for: finalClipboardResults)
                 )
+            }
+        }
+    }
+
+    private nonisolated func processSingleBatchJob(
+        _ job: InitialCompressionJob,
+        index: Int,
+        clipboardResults: IndexedClipboardResults
+    ) {
+        guard !cancellationState.isCancelled else { return }
+        let generation: Int = DispatchQueue.main.sync {
+            MainActor.assumeIsolated {
+                guard let item = self.model.item(id: job.itemID) else { return -1 }
+                item.status = .processing
+                let generation = self.generationGate.begin(itemID: job.itemID)
+                item.generation = generation
+                return generation
+            }
+        }
+        guard generation >= 0 else { return }
+
+        let jobEngine = CompressionEngine(
+            toolRunner: ToolRunner(toolsDirectory: compressionEngine.toolRunner.resolvedToolsDirectory)
+        )
+        guard batchEngines.register(jobEngine, for: job.itemID) else { return }
+        defer { batchEngines.unregister(itemID: job.itemID, engine: jobEngine) }
+
+        do {
+            let snapshot = try fileStore.createSnapshot(
+                sourceURL: job.sourceURL,
+                itemID: job.itemID
+            )
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let item = self.model.item(id: job.itemID),
+                          item.generation == generation else { return }
+                    item.snapshotURL = snapshot
+                }
+            }
+            let result = try jobEngine.compress(
+                snapshotURL: snapshot,
+                itemID: job.itemID,
+                generation: generation,
+                preset: .balanced,
+                fileStore: fileStore
+            )
+            if let selected = result.selectedCandidate {
+                guard !cancellationState.isCancelled,
+                      let publication = try generationGate.commitIfCurrent(
+                        itemID: job.itemID,
+                        generation: generation,
+                        {
+                            self.publishLock.lock()
+                            defer { self.publishLock.unlock() }
+                            return try self.fileStore.publishInitial(
+                                candidateURL: selected.url,
+                                sourceURL: job.sourceURL,
+                                format: selected.format,
+                                fixedDestinationDirectory: job.destinationDirectory
+                            )
+                        }
+                      ) else { return }
+                clipboardResults.set(.ready(publication.0), at: index)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.applyInitialResult(
+                            itemID: job.itemID,
+                            generation: generation,
+                            snapshot: snapshot,
+                            result: result,
+                            publishedURL: publication.0,
+                            fingerprint: publication.1
+                        )
+                        if job.automaticTrashEnabled {
+                            self.trashOriginals(itemIDs: [job.itemID], automatic: true)
+                        }
+                    }
+                }
+            } else {
+                clipboardResults.set(.noBenefit(job.sourceURL), at: index)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.applyNoBenefit(
+                            itemID: job.itemID,
+                            generation: generation,
+                            snapshot: snapshot,
+                            result: result
+                        )
+                    }
+                }
+            }
+        } catch {
+            clipboardResults.set(.failed, at: index)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let item = self.model.item(id: job.itemID),
+                          item.generation == generation else { return }
+                    item.status = .failed(error.localizedDescription)
+                }
             }
         }
     }
@@ -347,6 +454,7 @@ final class SessionCoordinator: @unchecked Sendable {
             inspectItem: { [weak self] id in self?.openInspector(for: id) },
             reveal: { [weak self] in
                 guard let self else { return }
+                self.model.refreshOutputPresence()
                 SystemActions.reveal(self.model.selectedOrAllPublishedURLs())
                 self.resetAutoCloseTimer()
             },
@@ -423,11 +531,12 @@ final class SessionCoordinator: @unchecked Sendable {
     }
 
     private func accessibleURL(for item: SessionItem) -> URL? {
+        item.refreshFilePresence()
         switch item.status {
         case .ready:
             return item.publishedOutputExists ? item.publishedURL : nil
         case .noBenefit:
-            return FileManager.default.fileExists(atPath: item.sourceURL.path) ? item.sourceURL : nil
+            return item.sourceFileExists ? item.sourceURL : nil
         default:
             return nil
         }
@@ -446,6 +555,7 @@ final class SessionCoordinator: @unchecked Sendable {
         guard !removableIDs.isEmpty else { return }
         for id in removableIDs {
             cancelPNGPreparation(itemID: id)
+            batchEngines.cancel(itemID: id)
             compressionEngine.cancel(itemID: id)
             _ = generationGate.begin(itemID: id)
         }
@@ -1185,9 +1295,18 @@ final class SessionCoordinator: @unchecked Sendable {
         item.preservedOldOutput = publication.preservedOldOutput
         item.generationFailureMessage = nil
         item.reviewRecommended = candidate.isBelowReferenceQuality
-        item.thumbnail = ImageThumbnailLoader.makeThumbnail(for: candidate.url)
-            ?? NSImage(contentsOf: candidate.url)
         item.status = .ready
+        let thumbSource = candidate.url
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let image = ImageThumbnailLoader.makeThumbnail(for: thumbSource) else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let current = self?.model.item(id: itemID),
+                          current.generation == generation else { return }
+                    current.thumbnail = image
+                }
+            }
+        }
         if publication.preservedOldOutput {
             model.bannerMessage = "旧输出已被修改，因此已保留"
             model.bannerUndoAction = nil

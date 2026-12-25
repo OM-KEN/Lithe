@@ -90,7 +90,6 @@ final class CompressionAnimationPresentation {
     private(set) var isComplete = false
     private(set) var isRevealing = false
     private(set) var brightBackground = false
-    private(set) var textOpacity = 1.0
     private(set) var revealAnchorHeight: CGFloat?
     @ObservationIgnored private var snapshot = CompressionProgress()
     @ObservationIgnored private var timeline: CompressionAnimationTimeline?
@@ -142,7 +141,6 @@ final class CompressionAnimationPresentation {
             isComplete = false
             isRevealing = false
             brightBackground = false
-            textOpacity = 1
             percent = 0
             hint = ""
             setHoldingAutoClose(true)
@@ -315,8 +313,6 @@ final class CompressionAnimationPresentation {
                 Float(Double(previousPointerPoint.x) / safeW),
                 Float(Double(previousPointerPoint.y) / safeH)
             )
-            let nextTextOpacity = max(0, 1 - age / 0.24)
-            if textOpacity != nextTextOpacity { textOpacity = nextTextOpacity }
             if age >= 0.18, blocksContent { blocksContent = false }
             if progress >= 1 { stop() }
         }
@@ -406,7 +402,8 @@ struct CompressionAnimationOverlay: View {
                     (presentation.brightBackground || colorScheme == .light
                         ? Color(red: 0.88, green: 0.92, blue: 0.96)
                         : Color(nsColor: .windowBackgroundColor))
-                        .opacity(presentation.textOpacity)
+                        .opacity(presentation.isRevealing ? 0 : 1)
+                        .animation(reducedMotion ? nil : .linear(duration: 0.24), value: presentation.isRevealing)
                         .task {
                             while !Task.isCancelled && presentation.isVisible {
                                 _ = presentation.frame(
@@ -420,11 +417,13 @@ struct CompressionAnimationOverlay: View {
                         }
                 }
                 let layoutHeight = presentation.revealAnchorHeight ?? geometry.size.height
+                let overlayTextOpacity = presentation.isRevealing ? 0.0 : 1.0
                 Text(presentation.hint)
                     .font(.system(size: 11))
                     .foregroundStyle(inkColor.opacity(0.62))
                     .position(x: geometry.size.width / 2, y: layoutHeight * 0.20)
-                    .opacity(presentation.textOpacity)
+                    .opacity(overlayTextOpacity)
+                    .animation(reducedMotion ? nil : .linear(duration: 0.24), value: presentation.isRevealing)
                 VStack(spacing: 7) {
                     CompressionProgressNumber(value: presentation.percent, size: presentation.isComplete ? 42 : 25)
                     Text(presentation.detail)
@@ -432,9 +431,10 @@ struct CompressionAnimationOverlay: View {
                 }
                 .foregroundStyle(inkColor)
                 .position(x: geometry.size.width / 2, y: layoutHeight * (presentation.isComplete ? 0.5 : 0.77))
-                .opacity(presentation.textOpacity)
+                .opacity(overlayTextOpacity)
                 .animation(reducedMotion ? nil : .easeInOut(duration: 0.55), value: presentation.isComplete)
                 .animation(reducedMotion ? nil : .easeInOut(duration: 0.22), value: presentation.brightBackground)
+                .animation(reducedMotion ? nil : .linear(duration: 0.24), value: presentation.isRevealing)
             }
         }
         .accessibilityElement(children: .ignore)

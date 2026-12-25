@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import ImageIO
 import Observation
 import SwiftUI
@@ -103,6 +104,7 @@ final class InspectorWindowController: NSObject, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        InspectorImageCache.shared.removeAll()
         onClose()
     }
 }
@@ -2099,6 +2101,7 @@ final class InspectorCanvasView: NSView {
     private let imageView = InspectorImageDocumentView()
     private var observedURL: URL?
     private var observedDisplaySize: NSSize?
+    private var decodeGeneration = 0
     private var backgroundMode: InspectorBackground = .transparent {
         didSet { needsDisplay = true }
     }
@@ -2242,11 +2245,53 @@ final class InspectorCanvasView: NSView {
         observedURL = url
         observedDisplaySize = displaySize
         suppressViewportReporting = true
+        var resolvedPixelSize: NSSize?
         if urlChanged {
-            imageView.cgImage = Self.decodedCGImage(url)
+            decodeGeneration &+= 1
+            let generation = decodeGeneration
+            if let cached = InspectorImageCache.shared.cachedImage(for: url) {
+                imageView.cgImage = cached
+                resolvedPixelSize = NSSize(width: cached.width, height: cached.height)
+            } else {
+                imageView.cgImage = nil
+                if displaySize == nil, let header = ImageHeaderInspector.inspect(url) {
+                    resolvedPixelSize = NSSize(
+                        width: header.pixelSize.width,
+                        height: header.pixelSize.height
+                    )
+                }
+                InspectorImageCache.decodeQueue.async { [weak self] in
+                    let decoded = InspectorImageCache.shared.loadImage(for: url)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            guard let self,
+                                  self.decodeGeneration == generation,
+                                  self.observedURL == url else { return }
+                            self.imageView.cgImage = decoded
+                            if self.observedDisplaySize == nil,
+                               let decoded,
+                               self.imageView.frame.size != NSSize(
+                                   width: decoded.width,
+                                   height: decoded.height
+                               ) {
+                                self.suppressViewportReporting = true
+                                self.imageView.frame = NSRect(
+                                    origin: .zero,
+                                    size: NSSize(width: decoded.width, height: decoded.height)
+                                )
+                                self.suppressViewportReporting = false
+                                self.needsLayout = true
+                                self.viewportGroup?.reapply(to: self)
+                            }
+                        }
+                    }
+                }
+            }
         }
-        let targetSize = displaySize ?? imageView.imagePixelSize ?? .zero
-        imageView.frame = NSRect(origin: .zero, size: targetSize)
+        let targetSize = displaySize ?? resolvedPixelSize ?? imageView.imagePixelSize ?? .zero
+        if imageView.frame.size != targetSize {
+            imageView.frame = NSRect(origin: .zero, size: targetSize)
+        }
         suppressViewportReporting = false
         needsLayout = true
         DispatchQueue.main.async { [weak self] in
@@ -2303,7 +2348,8 @@ final class InspectorCanvasView: NSView {
     }
 
     private func zoom(with event: NSEvent) {
-        guard imageView.cgImage != nil,
+        guard imageView.bounds.width > 0,
+              imageView.bounds.height > 0,
               event.momentumPhase.isEmpty,
               event.scrollingDeltaY != 0 else { return }
         let boundedDelta = min(20, max(-20, event.scrollingDeltaY))
@@ -2423,7 +2469,77 @@ final class InspectorCanvasView: NSView {
     }
 
     private static func decodedCGImage(_ url: URL) -> CGImage? {
-        try? ImageDecoder.decode(url).image
+        InspectorImageCache.shared.loadImage(for: url)
+    }
+}
+
+private final class InspectorImageCache: @unchecked Sendable {
+    static let shared = InspectorImageCache()
+    static let decodeQueue = DispatchQueue(
+        label: "com.lithe.inspector.decode",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    private let cache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.totalCostLimit = 256 * 1_024 * 1_024
+        cache.countLimit = 24
+        return cache
+    }()
+
+    func cachedImage(for url: URL) -> CGImage? {
+        guard let key = cacheKey(for: url) else { return nil }
+        return cache.object(forKey: key)
+    }
+
+    func loadImage(for url: URL) -> CGImage? {
+        let key = cacheKey(for: url)
+        if let key, let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let decoded = Self.decodeForDisplay(url) else { return nil }
+        if let key {
+            let cost = max(1, decoded.bytesPerRow * decoded.height)
+            cache.setObject(decoded, forKey: key, cost: cost)
+        }
+        return decoded
+    }
+
+    func removeAll() {
+        cache.removeAllObjects()
+    }
+
+    private func cacheKey(for url: URL) -> NSString? {
+        guard let values = try? url.resourceValues(forKeys: [
+            .fileSizeKey,
+            .contentModificationDateKey,
+        ]) else {
+            return url.path as NSString
+        }
+        let size = values.fileSize ?? 0
+        let mtime = values.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0
+        return "\(url.path)|\(size)|\(mtime)" as NSString
+    }
+
+    private static func decodeForDisplay(_ url: URL) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0,
+              let rawImage = CGImageSourceCreateImageAtIndex(source, 0, [
+                  kCGImageSourceShouldCacheImmediately: true,
+                  kCGImageSourceShouldAllowFloat: false,
+              ] as CFDictionary) else {
+            return nil
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientationValue = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
+        guard orientationValue != 1,
+              let orientation = CGImagePropertyOrientation(rawValue: UInt32(orientationValue)) else {
+            return rawImage
+        }
+        let ciImage = CIImage(cgImage: rawImage).oriented(orientation)
+        let context = CIContext(options: [.cacheIntermediates: false])
+        return context.createCGImage(ciImage, from: ciImage.extent) ?? rawImage
     }
 }
 

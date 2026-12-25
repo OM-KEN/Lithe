@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 enum SwissOptics {
@@ -107,8 +108,14 @@ enum SwissOptics {
 
 // MARK: - System Glass Press-Drag Specular Highlight (borderless, neutral pearlescent light)
 
+@Observable
+@MainActor
+final class SwissPointerTracker {
+    var location: CGPoint?
+}
+
 struct SwissCursorGlint: View {
-    let pointerLocation: CGPoint?
+    let pointerTracker: SwissPointerTracker
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lastLocation: CGPoint?
@@ -129,7 +136,13 @@ struct SwissCursorGlint: View {
         }
     }
 
+    static let darkGlintStops = smoothStops(peakOpacity: 0.142, decay: 2.2)
+    static let lightGlintStops = smoothStops(peakOpacity: 1.0, decay: 2.35)
+    static let darkSelectionStops = smoothStops(peakOpacity: 0.15, decay: 2.35)
+    static let lightSelectionStops = smoothStops(peakOpacity: 0.78, decay: 2.35)
+
     var body: some View {
+        let pointerLocation = pointerTracker.location
         GeometryReader { geometry in
             let isActive = !reduceMotion && pointerLocation != nil
             let anchor = pointerLocation ?? lastLocation ?? CGPoint(
@@ -140,10 +153,7 @@ struct SwissCursorGlint: View {
                 let unit = UnitPoint(x: anchor.x / geometry.size.width, y: anchor.y / geometry.size.height)
                 let radius = max(218, max(geometry.size.width, geometry.size.height) * 0.66)
                 RadialGradient(
-                    stops: Self.smoothStops(
-                        peakOpacity: colorScheme == .dark ? 0.142 : 1.0,
-                        decay: colorScheme == .dark ? 2.2 : 2.35
-                    ),
+                    stops: colorScheme == .dark ? Self.darkGlintStops : Self.lightGlintStops,
                     center: unit,
                     startRadius: 0,
                     endRadius: radius
@@ -221,13 +231,14 @@ struct SwissHorizontalScanSweep: View {
 
 struct SwissSelectionTile: View {
     var cornerRadius: CGFloat = 15
-    let pointerLocation: CGPoint?
+    let pointerTracker: SwissPointerTracker
     let coordinateSpaceName: String
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lastLocalLocation: CGPoint?
 
     var body: some View {
+        let pointerLocation = pointerTracker.location
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         GeometryReader { geometry in
             let tileFrame = geometry.frame(in: .named(coordinateSpaceName))
@@ -255,10 +266,9 @@ struct SwissSelectionTile: View {
                         y: anchor.y / geometry.size.height
                     )
                     RadialGradient(
-                        stops: SwissCursorGlint.smoothStops(
-                            peakOpacity: colorScheme == .dark ? 0.15 : 0.78,
-                            decay: 2.35
-                        ),
+                        stops: colorScheme == .dark
+                            ? SwissCursorGlint.darkSelectionStops
+                            : SwissCursorGlint.lightSelectionStops,
                         center: unit,
                         startRadius: 0,
                         endRadius: 165

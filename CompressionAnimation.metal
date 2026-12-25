@@ -112,29 +112,33 @@ inline half3 darkSmallSun(float2 delta, float invSize, float strength) {
     return half3(pow(1.0 - exp(-energy), float3(1.0 / 2.2)) * (edge * strength));
 }
 
-// Simultaneous-contrast caustic head for light backgrounds: gentle ice-blue
-// scatter ring surrounds a crisp pearl core so the center reads brighter than paper.
+// Multi-layered luminous head for light backgrounds referencing darkSmallSun:
+// compact incandescent white orb nestled inside a soft Lithe azure-cyan optical glow.
 inline void applyLightSmallSun(thread half3 &rgb, float2 delta, float invSize, float strength) {
     float2 p = delta * invSize;
     float r2 = dot(p, p);
-    if (r2 > 5200.0) {
+    if (r2 > 7600.0) {
         return;
     }
-    float edge = 1.0 - ease((length(p / float2(96.0, 72.0)) - 0.08) * (1.0 / 0.92));
+    float edge = 1.0 - ease((length(p / float2(118.0, 86.0)) - 0.1) * (1.0 / 0.9));
     float w = edge * strength;
     if (w <= 0.001) {
         return;
     }
     float px2 = p.x * p.x;
     float py2 = p.y * p.y;
-    float halo = (0.50 * exp(-(px2 * (1.0 / 240.0) + py2 * (1.0 / 125.0)))
-        + 0.16 * exp(-r2 * (1.0 / 1450.0))) * w;
-    float amberRim = 0.22 * exp(-pow((sqrt(r2) - 10.5) / 8.5, 2.0)) * w;
-    float core = saturate((exp(-(px2 * (1.0 / 10.5) + py2 * (1.0 / 5.0)))
-        + 0.65 * exp(-(px2 * (1.0 / 42.0) + py2 * (1.0 / 22.0)))) * w);
-    rgb = mix(rgb, rgb * half3(0.60h, 0.80h, 1.0h), half(saturate(halo)));
-    rgb = mix(rgb, half3(1.0h, 0.82h, 0.60h), half(saturate(amberRim * 0.52)));
-    rgb = mix(rgb, half3(1.0h, 0.996h, 0.99h), half(core));
+    float nearGlow = 0.30 * exp(-(px2 * (1.0 / 360.0) + py2 * (1.0 / 160.0)));
+    float farGlow = 0.065 * pow(1.0 + r2 * (1.0 / 480.0), -1.6) * exp(-r2 * (1.0 / 4000.0));
+    float auraL = pow(1.0 - exp(-(nearGlow + farGlow) * 2.1), 1.0 / 2.2);
+
+    float nearShare = saturate(nearGlow / max(nearGlow + farGlow, 0.0001));
+    half3 auraColor = mix(half3(0.42h, 0.72h, 1.00h), half3(0.02h, 0.62h, 0.96h), half(nearShare));
+    rgb = mix(rgb, auraColor, half(saturate(auraL * 0.50 * w)));
+
+    // Silky compact white core (pure smooth Gaussians, no hard edge).
+    float core = (0.95 * exp(-(px2 * (1.0 / 16.0) + py2 * (1.0 / 8.0)))
+        + 0.48 * exp(-(px2 * (1.0 / 64.0) + py2 * (1.0 / 32.0)))) * w;
+    rgb = mix(rgb, half3(1.0h, 0.996h, 0.990h), half(saturate(core)));
 }
 
 inline half3 darkMergedSun(float2 delta, float invSize, constant AnimationUniforms &u) {
@@ -186,36 +190,60 @@ inline half3 darkMergedSun(float2 delta, float invSize, constant AnimationUnifor
     return half3(pow(1.0 - exp(-energy), float3(1.0 / 2.2)) * strength);
 }
 
-// Iridescent prism starburst for light mode: cool sky/cerulean refraction field
-// makes the bright white core gleam while chromatic rays fan outward.
+// Multi-spectral Lithe theme light palette for light-mode rays (electric sky, glacier
+// cyan, sapphire-azure, luminous aqua, cobalt-sky) anchored to AppIcon & SwissOptics.
+constant half3 kLightRayPalette[7] = {
+    half3(0.02h, 0.58h, 0.98h), // Lithe primary azure
+    half3(0.00h, 0.80h, 0.96h), // glacier cyan
+    half3(0.12h, 0.52h, 0.99h), // luminous sapphire-azure
+    half3(0.06h, 0.82h, 0.94h), // bright aqua
+    half3(0.04h, 0.66h, 0.99h), // electric sky
+    half3(0.20h, 0.58h, 0.99h), // soft cobalt-sky
+    half3(0.00h, 0.74h, 0.98h)  // cerulean-cyan
+};
+
+// Multi-layered optical starburst for light mode referencing darkMergedSun:
+// 1) wide atmospheric ice-sky lens scatter (farGlow)
+// 2) rich multi-toned Lithe azure/cyan/sapphire inner corona (nearGlow + iridescent lobes)
+// 3) long, velvety solid-Gaussian theme-colored light rays (zero hollow double lines)
+// 4) subtle horizontal optical flare & warm sunlit champagne inner glint
+// 5) silky, radiant incandescent white core orb that blooms smoothly into the corona.
 inline void applyLightMergedSun(thread half3 &rgb, float2 delta, float invSize, constant AnimationUniforms &u) {
     float2 p = delta * invSize;
-    float2 ep = p / float2(118.0, 86.0);
+    float2 ep = p / float2(126.0, 94.0);
     float epLen2 = dot(ep, ep);
     if (epLen2 >= 1.0) {
         return;
     }
-    float edge = 1.0 - ease((sqrt(epLen2) - 0.08) * (1.0 / 0.92));
+    float edge = 1.0 - ease((sqrt(epLen2) - 0.1) * (1.0 / 0.9));
     float strength = u.starParams.z * u.starParams.w * edge;
     if (strength <= 0.001) {
         return;
     }
     float r2 = dot(p, p);
     float angle = atan2(p.y, p.x);
-    float shape = 1.0 + 0.18 * sin(angle * 3.0 + 0.7) + 0.10 * sin(angle * 7.0 - 1.3);
-    float invShape2 = 1.0 / (shape * shape);
+    float haloShape = 1.0 + 0.18 * sin(angle * 3.0 + 0.7) + 0.09 * sin(angle * 7.0 - 1.3);
+    float invHaloShape2 = 1.0 / (haloShape * haloShape);
     float px2 = p.x * p.x;
     float py2 = p.y * p.y;
-
-    // Soft simultaneous-contrast pocket in translucent cerulean-indigo.
-    float halo = (0.46 * exp(-(px2 * (1.0 / 600.0) + py2 * (1.0 / 280.0)) * invShape2)
-        + 0.24 * exp(-r2 * (1.0 / 2200.0))) * strength;
-    rgb = mix(rgb, rgb * half3(0.60h, 0.80h, 1.0h), half(saturate(halo)));
-
-    // Chromatic rays: cyan-blue near center warming into subtle apricot-gold near tip.
-    half3 rayColor = half3(0.0h);
-    float rayAlpha = 0.0;
     float pulse = u.starParams.x;
+    float mergedScale = u.starParams.y;
+    float easedExpansion = ease(u.headGeom.w);
+
+    // Layer 1 & 2: Wide atmospheric scatter + elliptical Lithe theme corona + subtle anamorphic flare.
+    float farGlow = 0.068 * pow(1.0 + r2 * (1.0 / 520.0), -1.55) * exp(-r2 * (1.0 / 4800.0));
+    float nearGlow = 0.23 * exp(-(px2 * (1.0 / 500.0) + py2 * (1.0 / 220.0)) * invHaloShape2);
+    float innerRing = 0.30 * exp(-(px2 * (1.0 / 135.0) + py2 * (1.0 / 68.0)) * invHaloShape2);
+    float anamorphic = 0.16 * exp(-(px2 * (1.0 / 1300.0) + py2 * (1.0 / 26.0)));
+
+    // Layer 3: Seven long, graceful, velvety solid-Gaussian light rays (no hollow double borders).
+    float raySum = 0.0;
+    float rayRootGlow = 0.0;
+    half3 rayColorSum = half3(0.0h);
+    float rootReach = mix(2.55, 1.05, easedExpansion);
+    float rootWidthBase = mix(1.05, 1.65, easedExpansion);
+    float rootWidthSlope = mix(0.024, 0.044, easedExpansion);
+    float rootDecayScale = mix(0.28, 0.62, easedExpansion);
     for (int i = 0; i < 7; i++) {
         float4 ray = u.rays[i].dirLen;
         float forward = p.x * ray.x + p.y * ray.y;
@@ -223,32 +251,93 @@ inline void applyLightMergedSun(thread half3 &rgb, float2 delta, float invSize, 
             continue;
         }
         float side = -p.x * ray.y + p.y * ray.x;
-        float width = 1.45 + forward * 0.044;
+        // Graceful slender optical flare tapering softly outward, matching darkMergedSun reach.
+        float width = 1.48 + forward * 0.042;
         if (abs(side) > width * 3.2) {
             continue;
         }
         float progress = forward / ray.z;
         float t = saturate(1.0 - progress);
-        float intensity = exp(-forward / max(1.0, ray.z * 0.62))
+        float r = exp(-forward / max(1.0, ray.z * 0.70))
             * gaussian(side / width)
             * ease(forward * 0.45)
             * (t * t)
-            * ray.w * pulse * 1.42;
-        // Shift cyan -> sky -> warm apricot along each ray for prism feel.
-        half3 tint = mix(half3(0.02h, 0.54h, 0.98h), half3(1.0h, 0.58h, 0.22h), half(saturate(progress * 1.25)));
-        half3 sheen = mix(tint, half3(1.0h, 0.995h, 0.975h), half(gaussian(side / (width * 0.42)) * 0.58));
-        rayColor += sheen * half(intensity);
-        rayAlpha += intensity;
-    }
-    if (rayAlpha > 0.001) {
-        half3 normalizedRay = rayColor / half(max(rayAlpha, 0.001));
-        rgb = mix(rgb, normalizedRay, half(saturate((1.0 - exp(-rayAlpha * 1.65)) * strength * 0.90)));
+            * ray.w;
+        raySum += r;
+        rayColorSum += kLightRayPalette[i] * half(r);
+
+        // Luminous white-pearl inner shaft: during flight stays nestled inside the colored
+        // corona (inner ~38% of ray) for Dark-Mode brilliance; during fog expansion extends
+        // softly across the blue morning mist just like dark mode's volumetric god-rays.
+        float rootT = saturate(1.0 - progress * rootReach);
+        if (rootT > 0.001) {
+            float rootW = rootWidthBase + forward * rootWidthSlope;
+            rayRootGlow += exp(-forward / max(1.0, ray.z * rootDecayScale))
+                * gaussian(side / rootW)
+                * ease(forward * 0.50)
+                * (rootT * rootT)
+                * ray.w;
+        }
     }
 
-    // Crisp luminous white caustic core lifted above the cerulean pocket.
-    float core = saturate((1.0 - exp(-(6.0 * exp(-(px2 * (1.0 / 16.0) + py2 * (1.0 / 7.5)) * invShape2)
-        + 1.6 * exp(-(px2 * (1.0 / 68.0) + py2 * (1.0 / 34.0)) * invShape2)))) * strength);
-    rgb = mix(rgb, half3(1.0h, 0.996h, 0.988h), half(core));
+    // Fuse atmospheric scatter, corona, anamorphic streak, and volumetric rays via darkMergedSun's
+    // exact perceptual radiance compression curve (monotonic -> impossible to double-line).
+    float rayEnergy = raySum * pulse * 1.42;
+    float auraEnergy = (farGlow + nearGlow + innerRing + anamorphic + rayEnergy) * mergedScale;
+    float auraL = pow(1.0 - exp(-auraEnergy), 1.0 / 2.2);
+
+    // Multi-layered optical spectrum:
+    // - farGlow: airy periwinkle-sky mist
+    // - nearGlow: smooth angular shimmer between deep Lithe azure & glowing glacier cyan
+    // - innerRing: bright luminous electric-aqua / sky-blue pocket that frames the white sun
+    // - anamorphic: crisp luminous aqua lens streak
+    // - rays: individual theme-colored volumetric beams
+    float prismA = 0.5 + 0.5 * sin(angle * 2.0 - 0.55);
+    float prismB = 0.5 + 0.5 * sin(angle * 3.0 + 1.4);
+    half3 farTint = half3(0.36h, 0.65h, 0.99h);
+    half3 nearTint = mix(half3(0.02h, 0.50h, 0.95h), half3(0.00h, 0.77h, 0.96h), half(prismA));
+    half3 innerTint = mix(half3(0.04h, 0.68h, 0.99h), half3(0.18h, 0.86h, 0.98h), half(prismB));
+    half3 anaTint = half3(0.12h, 0.82h, 0.99h);
+    half3 meanRayTint = raySum > 0.0001 ? (rayColorSum / half(raySum)) : nearTint;
+
+    float wFar = farGlow * 0.95;
+    float wNear = nearGlow * 1.10;
+    float wInner = innerRing * 1.25;
+    float wAna = anamorphic * 1.25;
+    float wRay = rayEnergy * 2.85;
+    float wTotal = max(wFar + wNear + wInner + wAna + wRay, 0.0001);
+    half3 auraColor = (farTint * half(wFar)
+        + nearTint * half(wNear)
+        + innerTint * half(wInner)
+        + anaTint * half(wAna)
+        + meanRayTint * half(wRay)) / half(wTotal);
+
+    // Subtle sunlit warm-gold refraction whisper on one shoulder of the inner halo.
+    float warmLobe = exp(-(px2 * (1.0 / 260.0) + py2 * (1.0 / 140.0)))
+        * (0.35 + 0.65 * saturate(sin(angle - 0.9))) * 0.24;
+    auraColor = mix(auraColor, half3(0.98h, 0.89h, 0.74h), half(saturate(warmLobe)));
+
+    // Blend the multi-layered colored light field smoothly over the background.
+    // Ease aura slightly as frosted blue fog fills in so white volumetric rays shine cleanly.
+    float fogSoften = 1.0 - 0.38 * easedExpansion;
+    float auraAlpha = saturate(pow(auraL, 1.22) * 0.72 * fogSoften) * strength;
+    rgb = mix(rgb, auraColor, half(auraAlpha));
+
+    // Layer 4: Silky, radiant incandescent white core + luminous inner ray shafts (pure smooth
+    // Gaussians — zero hard cartoon cutout, glowing effortlessly into the theme-blue corona).
+    float coreSoft = exp(-(px2 * (1.0 / 185.0) + py2 * (1.0 / 96.0)));
+    float coreMid  = exp(-(px2 * (1.0 / 58.0)  + py2 * (1.0 / 30.0)));
+    float coreHot  = exp(-(px2 * (1.0 / 16.0)  + py2 * (1.0 / 8.0)));
+    float rootL = pow(1.0 - exp(-rayRootGlow * pulse * mix(1.35, 2.6, easedExpansion)), 1.0 / 2.2);
+
+    // Luminous pale aqua-white inner bloom bridging theme cyan-blue -> blazing white.
+    float bridge = saturate(coreSoft * 0.56 + rootL * mix(0.42, 0.76, easedExpansion)) * strength;
+    rgb = mix(rgb, half3(0.88h, 0.975h, 1.00h), half(bridge));
+
+    // Blazing sunlit pearl-white heart (matching darkMergedSun's luminous brilliance).
+    float coreWhite = saturate(1.0 - exp(-(coreHot * 4.2 + coreMid * 1.45 + rootL * mix(0.65, 1.10, easedExpansion)))) * strength;
+    half3 sunHeart = mix(half3(0.985h, 0.996h, 1.00h), half3(1.00h, 0.994h, 0.980h), half(coreHot));
+    rgb = mix(rgb, sunHeart, half(coreWhite));
 }
 
 fragment half4 compressionFragment(AnimationVertex in [[stage_in]],
@@ -283,6 +372,10 @@ fragment half4 compressionFragment(AnimationVertex in [[stage_in]],
 
     if (cover < 1.0 && u.fibers[0].geom.w > 0.001) {
         float seedPhase = seed * 6.2831853;
+        float seedWave1 = seedPhase * 0.35;
+        float seedWave2 = seedPhase * 0.25;
+        float waveSpread = (1.0 - 0.965 * merge) * (0.035 + 0.52 * ease((elapsed * 1.2 - 1.5) * (1.0 / 3.5)));
+        float mergeSway = sin(p.x * (1.0 / 110.0) - motion * 1.25 + seedPhase * 0.2) * 3.0;
         half3 fibersAccum = half3(0.0h);
         half3 lightAbsorb = half3(0.0h);
         half lightSpecular = 0.0h;
@@ -303,17 +396,18 @@ fragment half4 compressionFragment(AnimationVertex in [[stage_in]],
             if (p.x <= lineFront + 3.0) {
                 float4 fp = u.fibers[slot].phase;
                 float qFront = saturate(1.0 - (lineFront - p.x) / max(lineFront + 110.0, 100.0));
+                float eqFront = ease(qFront);
                 float q = saturate((p.x + 20.0) / max(1.0, lineFront + 20.0));
-                float pWave1 = p.x / kWavelengths[slot] - fp.y + kPhases[slot] + seedPhase * 0.35;
-                float pWave2 = p.x * kInvWaves2[slot] - fp.z + kPhases[slot] * 1.7 + seedPhase * 0.25;
+                float eq = ease(q);
+                float pWave1 = p.x / kWavelengths[slot] - fp.y + kPhases[slot] + seedWave1;
+                float pWave2 = p.x * kInvWaves2[slot] - fp.z + kPhases[slot] * 1.7 + seedWave2;
                 float wave = sin(pWave1) * (kAmplitudes[slot] * 1.61) + sin(pWave2) * (7.0 * 1.61);
-                float braid = kBraidOffset[slot] * 1.35 * (1.0 - 0.3 * ease(q))
+                float braid = kBraidOffset[slot] * 1.35 * (1.0 - 0.3 * eq)
                     + sin(p.x / (68.0 + float(slot) * 9.0) - motion * (1.6 + float(slot) * 0.14) + kPhases[slot])
-                    * 2.2 * (1.0 - 0.45 * ease(q));
+                    * 2.2 * (1.0 - 0.45 * eq);
                 float cy = centerY
-                    + (fp.x + wave * (1.0 - 0.965 * merge) * (0.035 + 0.52 * ease((elapsed * 1.2 - 1.5) * (1.0 / 3.5))))
-                    * (1.0 - ease(qFront) * fp.w)
-                    + (sin(p.x * (1.0 / 110.0) - motion * 1.25 + seedPhase * 0.2) * 3.0 + braid) * merge * (1.0 - ease(qFront));
+                    + (fp.x + wave * waveSpread) * (1.0 - eqFront * fp.w)
+                    + (mergeSway + braid) * merge * (1.0 - eqFront);
 
                 // Smooth taper into the glowing head eliminates the blunt 2px cut in opening.
                 float bodyProfile = 0.52 + 0.48 * sin(min(q, 0.85) * M_PI_F * 0.88);
@@ -335,7 +429,7 @@ fragment half4 compressionFragment(AnimationVertex in [[stage_in]],
                     float packetBase = 0.5 + 0.5 * cos((p.x - motion * (106.0 + float(slot) * 7.0)) / (118.0 + float(slot) * 7.0) * (M_PI_F * 2.0) + float(slot) * 1.7 + seedPhase);
                     float packet2 = packetBase * packetBase;
                     float packet = packet2 * packet2 * packetBase;
-                    float energy = (0.38 + 0.62 * ease(q)) * (0.76 + packet * 0.62) * 1.4;
+                    float energy = (0.38 + 0.62 * eq) * (0.76 + packet * 0.62) * 1.4;
                     float reflection = (0.56 + 0.44 * sin(q * M_PI_F)) * 1.02;
 
                     if (dark) {
@@ -354,7 +448,7 @@ fragment half4 compressionFragment(AnimationVertex in [[stage_in]],
                     } else {
                         // Light mode: Beer-Lambert translucent glass ribbon + caustic dispersion.
                         float body = gaussian((v + 0.02) * (1.0 / 0.62)) * coverage;
-                        float density = body * (0.48 + 0.42 * ease(q)) * (0.85 + packet * 0.45);
+                        float density = body * (0.48 + 0.42 * eq) * (0.85 + packet * 0.45);
                         lightAbsorb += kLightAbsorption[slot] * half(density * 0.78);
                         float nearHead = ease((p.x - lineFront + 88.0) * (1.0 / 88.0));
                         float nh2 = nearHead * nearHead;

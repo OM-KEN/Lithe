@@ -403,7 +403,9 @@ final class ImageFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
 final class SessionItem: Identifiable {
     let id: UUID
     let requestID: UUID
-    var sourceURL: URL
+    var sourceURL: URL {
+        didSet { refreshFilePresence() }
+    }
     let automaticTrashEnabled: Bool
     var status: SessionItemStatus = .snapshotting
     var generation = 0
@@ -420,7 +422,9 @@ final class SessionItem: Identifiable {
     var pngPreparationGeneration = 0
     var jpegCandidate: CompressionCandidate?
     var selectedFormat: LitheImageFormat?
-    var publishedURL: URL?
+    var publishedURL: URL? {
+        didSet { refreshFilePresence() }
+    }
     var publishedFingerprint: PublishedFingerprint?
     var reviewRecommended = false
     var preservedOldOutput = false
@@ -428,6 +432,8 @@ final class SessionItem: Identifiable {
     var generationFailureMessage: String?
     var trashedURL: URL?
     var thumbnail: NSImage?
+    private(set) var publishedOutputExists = false
+    private(set) var sourceFileExists = false
 
     init(
         id: UUID = UUID(),
@@ -440,6 +446,7 @@ final class SessionItem: Identifiable {
         self.requestID = requestID
         self.sourceURL = sourceURL
         self.automaticTrashEnabled = automaticTrashEnabled
+        self.sourceFileExists = FileManager.default.fileExists(atPath: sourceURL.path)
         if loadThumbnailSynchronously {
             thumbnail = ImageThumbnailLoader.makeThumbnail(for: sourceURL)
         }
@@ -482,9 +489,15 @@ final class SessionItem: Identifiable {
         return Int(((Double(originalByteCount - resultByteCount) / Double(originalByteCount)) * 100).rounded())
     }
 
-    var publishedOutputExists: Bool {
-        guard let publishedURL else { return false }
-        return FileManager.default.fileExists(atPath: publishedURL.path)
+    func refreshFilePresence() {
+        let nextPublished = publishedURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        if publishedOutputExists != nextPublished {
+            publishedOutputExists = nextPublished
+        }
+        let nextSource = FileManager.default.fileExists(atPath: sourceURL.path)
+        if sourceFileExists != nextSource {
+            sourceFileExists = nextSource
+        }
     }
 
     var canInspect: Bool {
@@ -557,6 +570,9 @@ final class SessionModel {
     private var compressionItemIDs: Set<UUID> = []
 
     func refreshOutputPresence() {
+        for item in items {
+            item.refreshFilePresence()
+        }
         outputPresenceRevision &+= 1
     }
 
@@ -689,12 +705,12 @@ final class SessionModel {
                 return nil
             }
             let persistentURL: URL?
+            item.refreshFilePresence()
             switch item.status {
             case .ready:
                 persistentURL = item.publishedOutputExists ? item.publishedURL : nil
             case .noBenefit:
-                persistentURL = FileManager.default.fileExists(atPath: item.sourceURL.path)
-                    ? item.sourceURL : nil
+                persistentURL = item.sourceFileExists ? item.sourceURL : nil
             default:
                 persistentURL = nil
             }

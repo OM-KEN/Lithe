@@ -285,6 +285,24 @@ final class SessionFileStore: @unchecked Sendable {
             .appendingPathExtension(LitheImageFormat.png.fileExtension)
     }
 
+    func normalizedPPMInputURL(itemID: UUID) throws -> URL {
+        try itemDirectory(for: itemID)
+            .appendingPathComponent("normalized-input")
+            .appendingPathExtension("ppm")
+    }
+
+    func temporaryNormalizedPPMInputURL(itemID: UUID) throws -> URL {
+        try itemDirectory(for: itemID)
+            .appendingPathComponent(".normalized-input-\(UUID().uuidString)")
+            .appendingPathExtension("ppm")
+    }
+
+    func hasAvailableTemporaryCapacity(bytes requiredBytes: Int64) -> Bool {
+        let values = try? rootURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        let available = values?.volumeAvailableCapacityForImportantUsage ?? Int64.max
+        return available >= requiredBytes
+    }
+
     func publishInitial(
         candidateURL: URL,
         sourceURL: URL,

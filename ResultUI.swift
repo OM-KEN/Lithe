@@ -369,7 +369,7 @@ struct ResultView: View {
     var onAnimationCoveringChanged: (Bool) -> Void = { _ in }
     @State private var cardFrames: [UUID: CGRect] = [:]
     @State private var panelSize = ResultPanelController.contentSize
-    @State private var pointerPosition: CGPoint?
+    @State private var pointerTracker = SwissPointerTracker()
     @State private var activeCardResizePopoverIDs: Set<UUID> = []
     @State private var isBatchResizePopoverPresented = false
     @State private var isBatchCustomResizePopoverPresented = false
@@ -462,7 +462,8 @@ struct ResultView: View {
                             ResultImageCard(
                                 item: item,
                                 isSelected: model.selectedItemIDs.contains(item.id),
-                                pointerLocation: pointerPosition,
+                                pointerTracker: pointerTracker,
+                                allowsScanSweep: !isAnimationCoveringContent,
                                 canInspect: item.canInspect && !isProcessing,
                                 canReveal: accessible,
                                 canCopy: accessible,
@@ -559,7 +560,7 @@ struct ResultView: View {
         .background {
             ZStack {
                 SwissOptics.chassisGlaze
-                SwissCursorGlint(pointerLocation: pointerPosition)
+                SwissCursorGlint(pointerTracker: pointerTracker)
                 WindowDragHandleSurface()
             }
         }
@@ -597,20 +598,20 @@ struct ResultView: View {
         .onContinuousHover { phase in
             switch phase {
             case .active(let point):
-                pointerPosition = point
+                pointerTracker.location = point
                 compressionAnimation.pointerMoved(to: point, in: panelSize)
                 onAnimationCoveringChanged(isAnimationCoveringContent)
                 onPointerHoverChanged(true)
             case .ended:
-                pointerPosition = nil
+                pointerTracker.location = nil
                 compressionAnimation.pointerExited()
                 onPointerHoverChanged(false)
             }
         }
         .onChange(of: model.compressionProgress, initial: true) { _, progress in
             compressionAnimation.update(progress, onActivity: actions.animationActivity)
-            if let pointerPosition {
-                compressionAnimation.pointerMoved(to: pointerPosition, in: panelSize)
+            if let point = pointerTracker.location {
+                compressionAnimation.pointerMoved(to: point, in: panelSize)
             }
             onAnimationCoveringChanged(isAnimationCoveringContent)
         }
@@ -681,7 +682,7 @@ struct ResultView: View {
         case .ready:
             return item.publishedOutputExists
         case .noBenefit:
-            return FileManager.default.fileExists(atPath: item.sourceURL.path)
+            return item.sourceFileExists
         default:
             return false
         }
@@ -1043,7 +1044,8 @@ struct ResultView: View {
 private struct ResultImageCard: View {
     let item: SessionItem
     let isSelected: Bool
-    let pointerLocation: CGPoint?
+    let pointerTracker: SwissPointerTracker
+    let allowsScanSweep: Bool
     let canInspect: Bool
     let canReveal: Bool
     let canCopy: Bool
@@ -1230,7 +1232,7 @@ private struct ResultImageCard: View {
             if isSelected {
                 SwissSelectionTile(
                     cornerRadius: 15,
-                    pointerLocation: pointerLocation,
+                    pointerTracker: pointerTracker,
                     coordinateSpaceName: ResultPanelCoordinateSpace.name
                 )
                 .padding(-7)
@@ -1481,10 +1483,14 @@ private struct ResultImageCard: View {
     private var specialStatus: some View {
         switch item.status {
         case .snapshotting, .queued, .processing:
-            SwissHorizontalScanSweep()
+            if allowsScanSweep {
+                SwissHorizontalScanSweep()
+            }
         case .noBenefit:
             if item.isRecompressing {
-                SwissHorizontalScanSweep()
+                if allowsScanSweep {
+                    SwissHorizontalScanSweep()
+                }
             } else if item.generationFailureMessage != nil {
                 statusDie(
                     code: "ERR",
@@ -1520,7 +1526,9 @@ private struct ResultImageCard: View {
                     usesVeil: false
                 )
             } else if item.isRecompressing {
-                SwissHorizontalScanSweep()
+                if allowsScanSweep {
+                    SwissHorizontalScanSweep()
+                }
             } else if !item.publishedOutputExists {
                 statusDie(
                     code: "GONE",

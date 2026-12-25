@@ -110,6 +110,9 @@ struct CoreTests {
         selectionScopedActionsAndBatchResizePolicyWorkAsExpected()
         resultPanelExpansionStateExpandsOnHoverDuringAndAfterCompression()
         try inspectorCanvasUsesLayerBackedCGImageAndSkipsZeroViewportScroll()
+        try displayP3JPEGPreservesICCThroughPNGNormalizedInput()
+        vectorizedSSIMMatchesReferenceScalarFormula()
+        try sessionItemFilePresenceCacheTracksDiskMutationsOnRefresh()
         print("CoreTests: PASS")
     }
 
@@ -1898,10 +1901,16 @@ struct CoreTests {
         expect(inputs.count == 2 && inputs[0] == inputs[1], "normalized input path is stable across generations")
         let normalizedInput = URL(fileURLWithPath: inputs[0])
         let normalizedBytes = try Data(contentsOf: normalizedInput)
-        let normalizedDecoded = try ImageDecoder.decode(normalizedInput)
+        let sourceDecoded = try ImageDecoder.decode(source)
+        let expectedHeader = Data(
+            "P6\n\(sourceDecoded.image.width) \(sourceDecoded.image.height)\n255\n".utf8
+        )
         expect(
-            normalizedDecoded.format == .png && normalizedDecoded.sourceOrientation == 1,
-            "stable normalized input is a complete orientation-one PNG"
+            normalizedInput.pathExtension.lowercased() == "ppm"
+                && normalizedBytes.starts(with: expectedHeader)
+                && normalizedBytes.count
+                    == expectedHeader.count + sourceDecoded.image.width * sourceDecoded.image.height * 3,
+            "stable sRGB JPEG normalized input is a complete orientation-normalized binary PPM"
         )
 
         try Data("block".utf8).write(to: block)
@@ -1931,7 +1940,6 @@ struct CoreTests {
             (try? Data(contentsOf: normalizedInput)) == normalizedBytes,
             "cancellation cannot replace the reusable normalized input with partial data"
         )
-        _ = try ImageDecoder.decode(normalizedInput)
 
         try FileManager.default.removeItem(at: block)
         _ = try engine.recompress(
@@ -4947,9 +4955,28 @@ struct CoreTests {
             clipView.bounds.origin == .zero,
             "zero-sized canvas must not pre-scroll to document midpoint before layout"
         )
+        let deadline = Date().addingTimeInterval(2.0)
+        while docView.cgImage == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         expect(
             docView.wantsLayer && docView.wantsUpdateLayer && docView.cgImage != nil,
             "inspector document view renders CGImage directly via CALayer without CPU draw tiling"
+        )
+
+        // Switching another canvas to the same URL hits the memory cache synchronously.
+        let cachedCanvas = InspectorCanvasView(frame: NSRect(x: 0, y: 0, width: 587, height: 618))
+        cachedCanvas.update(
+            url: imageURL,
+            displaySize: NSSize(width: 1024, height: 1024),
+            background: .transparent,
+            isSelected: false,
+            onSelect: {}
+        )
+        let cachedDocView = (cachedCanvas.subviews.first as? InspectorZoomScrollView)?.documentView as? InspectorImageDocumentView
+        expect(
+            cachedDocView?.cgImage != nil,
+            "cached inspector image renders synchronously on repeat view"
         )
 
         canvas.frame = NSRect(x: 0, y: 0, width: 587, height: 618)
@@ -4959,6 +4986,216 @@ struct CoreTests {
                 && abs(canvas.viewportState.centerY - 0.5) < 0.01,
             "first non-zero layout immediately centers the image"
         )
+    }
+
+    private static func displayP3JPEGPreservesICCThroughPNGNormalizedInput() throws {
+        let base = try makeTempDir("DisplayP3JPEG")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let tools = base.appendingPathComponent("Tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: false)
+        let vendoredCJPEGli = vendoredToolsURL().appendingPathComponent("cjpegli")
+        let inputLog = base.appendingPathComponent("p3-inputs")
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            printf '%s\\n' "$1" >> '\(inputLog.path)'
+            exec '\(vendoredCJPEGli.path)' "$@"
+            """,
+            to: tools.appendingPathComponent("cjpegli")
+        )
+
+        guard let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) else {
+            expect(false, "Display P3 color space is available")
+            return
+        }
+        let image = makePhotoLikeOpaqueImage(colorSpace: displayP3)
+        let source = base.appendingPathComponent("wide-gamut.jpg")
+        guard let dest = CGImageDestinationCreateWithURL(
+            source as CFURL,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw CompressionEngineError.encodeFailed(.jpeg)
+        }
+        CGImageDestinationAddImage(
+            dest,
+            image,
+            [kCGImageDestinationLossyCompressionQuality: 0.96] as CFDictionary
+        )
+        guard CGImageDestinationFinalize(dest) else {
+            throw CompressionEngineError.encodeFailed(.jpeg)
+        }
+
+        let store = try SessionFileStore(baseDirectory: base)
+        defer { store.cleanup() }
+        let itemID = UUID()
+        let snapshot = try store.createSnapshot(sourceURL: source, itemID: itemID)
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: tools))
+        let result = try engine.compress(
+            snapshotURL: snapshot,
+            itemID: itemID,
+            generation: 1,
+            preset: .balanced,
+            fileStore: store
+        )
+
+        let inputs = try String(contentsOf: inputLog, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        expect(
+            inputs.first.map { URL(fileURLWithPath: $0).pathExtension.lowercased() == "png" } == true,
+            "Display P3 JPEG routes through PNG normalized input rather than PPM to preserve ICC"
+        )
+        guard let candidate = result.jpegCandidate else {
+            expect(false, "Display P3 JPEG produces a JPEG candidate")
+            return
+        }
+        let candidateDecoded = try ImageDecoder.decode(candidate.url)
+        expect(
+            candidate.backend == .cjpegli
+                && candidateDecoded.hasEmbeddedICCProfile
+                && !candidateDecoded.isStandardSRGB,
+            "Display P3 JPEG compressed with cjpegli retains its non-sRGB ICC profile"
+        )
+    }
+
+    private static func vectorizedSSIMMatchesReferenceScalarFormula() {
+        func referenceScalarSSIM(_ left: CGImage, _ right: CGImage) -> Double {
+            let w = left.width, h = left.height
+            func extract(_ img: CGImage) -> [UInt8] {
+                var bytes = [UInt8](repeating: 0, count: w * h * 4)
+                let alpha = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+                let ctx = CGContext(
+                    data: &bytes,
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 8,
+                    bytesPerRow: w * 4,
+                    space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                    bitmapInfo: CGBitmapInfo.byteOrder32Big.union(alpha).rawValue
+                )!
+                ctx.interpolationQuality = .high
+                ctx.clear(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return bytes
+            }
+            let lb = extract(left), rb = extract(right)
+            var hasAlpha = false
+            for idx in stride(from: 3, to: lb.count, by: 4) {
+                if lb[idx] < 255 || rb[idx] < 255 { hasAlpha = true; break }
+            }
+            let channels = hasAlpha ? [0, 1, 2, 3] : [0, 1, 2]
+            let c1 = pow(0.01 * 255.0, 2.0), c2 = pow(0.03 * 255.0, 2.0)
+            let scores = channels.map { ch -> Double in
+                var total = 0.0, blocks = 0
+                for y in stride(from: 0, to: h, by: 8) {
+                    for x in stride(from: 0, to: w, by: 8) {
+                        let maxX = min(x + 8, w), maxY = min(y + 8, h)
+                        let n = Double((maxX - x) * (maxY - y))
+                        guard n > 1 else { continue }
+                        var ml = 0.0, mr = 0.0
+                        for row in y ..< maxY {
+                            for col in x ..< maxX {
+                                let i = (row * w + col) * 4 + ch
+                                ml += Double(lb[i]); mr += Double(rb[i])
+                            }
+                        }
+                        ml /= n; mr /= n
+                        var vl = 0.0, vr = 0.0, cov = 0.0
+                        for row in y ..< maxY {
+                            for col in x ..< maxX {
+                                let i = (row * w + col) * 4 + ch
+                                let dl = Double(lb[i]) - ml, dr = Double(rb[i]) - mr
+                                vl += dl * dl; vr += dr * dr; cov += dl * dr
+                            }
+                        }
+                        vl /= n - 1; vr /= n - 1; cov /= n - 1
+                        let num = (2 * ml * mr + c1) * (2 * cov + c2)
+                        let den = (ml * ml + mr * mr + c1) * (vl + vr + c2)
+                        total += den == 0 ? 1 : num / den
+                        blocks += 1
+                    }
+                }
+                return max(0, min(1, total / Double(blocks)))
+            }
+            return scores.reduce(0, +) / Double(scores.count)
+        }
+
+        func makePerturbedPattern(transparent: Bool) -> CGImage {
+            let width = 512
+            let height = 384
+            var pixels = [UInt8](repeating: 0, count: width * height * 4)
+            for y in 0 ..< height {
+                for x in 0 ..< width {
+                    let index = (y * width + x) * 4
+                    let alpha = transparent && x < width / 4
+                        ? UInt8(min(255, (x * 255) / (width / 4) + 12))
+                        : 255
+                    let r = min(255, ((x * Int(alpha)) / width) + ((x + y) % 17))
+                    let g = max(0, ((y * Int(alpha)) / height) - ((x * 3 + y) % 13))
+                    let b = min(255, (((x ^ y) & 0xff) * Int(alpha) / 255) + (y % 9))
+                    pixels[index] = UInt8(r)
+                    pixels[index + 1] = UInt8(g)
+                    pixels[index + 2] = UInt8(b)
+                    pixels[index + 3] = alpha
+                }
+            }
+            let provider = CGDataProvider(data: Data(pixels) as CFData)!
+            return CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            )!
+        }
+
+        let opaqueA = makePatternImage(transparent: false)
+        let opaqueB = makePerturbedPattern(transparent: false)
+        let transA = makePatternImage(transparent: true)
+        let transB = makePerturbedPattern(transparent: true)
+
+        let opaqueActual = StructuralSimilarity.score(reference: opaqueA, candidate: opaqueB)
+        let opaqueRef = referenceScalarSSIM(opaqueA, opaqueB)
+        let transActual = StructuralSimilarity.score(reference: transA, candidate: transB)
+        let transRef = referenceScalarSSIM(transA, transB)
+        expect(
+            opaqueActual > 0.5 && opaqueActual < 1.0 && abs(opaqueActual - opaqueRef) < 1e-6,
+            "vectorized SSIM matches scalar reference on opaque images"
+        )
+        expect(
+            transActual > 0.5 && transActual < 1.0 && abs(transActual - transRef) < 1e-6,
+            "vectorized SSIM matches scalar reference on transparent images"
+        )
+    }
+
+    @MainActor
+    private static func sessionItemFilePresenceCacheTracksDiskMutationsOnRefresh() throws {
+        let base = try makeTempDir("FilePresenceCache")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let source = base.appendingPathComponent("src.png")
+        let published = base.appendingPathComponent("src-Lithed.png")
+        try Data("src".utf8).write(to: source)
+        try Data("out".utf8).write(to: published)
+
+        let item = SessionItem(requestID: UUID(), sourceURL: source, automaticTrashEnabled: false)
+        item.publishedURL = published
+        item.status = .ready
+        let model = SessionModel()
+        model.append([item])
+
+        expect(item.publishedOutputExists && item.sourceFileExists, "cached presence starts true when files exist")
+        try FileManager.default.removeItem(at: published)
+        expect(item.publishedOutputExists, "presence cache avoids per-read disk stat before explicit refresh")
+        model.refreshOutputPresence()
+        expect(!item.publishedOutputExists && item.sourceFileExists, "explicit refresh detects external output removal")
     }
 
     @MainActor

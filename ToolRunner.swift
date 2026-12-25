@@ -275,8 +275,6 @@ final class ToolRunner: @unchecked Sendable {
         if isCancelled(process) {
             throw ToolRunnerError.cancelled(executableURL.lastPathComponent)
         }
-        try output.synchronize()
-        try error.synchronize()
         let stdoutData = try Data(contentsOf: stdoutURL)
         let stderrData = try Data(contentsOf: stderrURL)
         if isCancelled(process) {
