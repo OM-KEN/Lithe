@@ -25,6 +25,8 @@ struct ResultActions {
     let prepareImageDrag: (UUID, NSEvent.ModifierFlags) -> [ImageDragItem]
     let applyMarqueeSelection: (Set<UUID>) -> Void
     let dragActivity: (Bool) -> Void
+    let dropTargetActivity: (Bool) -> Void
+    let dropFiles: ([URL]) -> Void
     let hoverActivity: (Bool) -> Void
     let animationActivity: (Bool) -> Void
     let menuActivity: (Bool) -> Void
@@ -60,6 +62,111 @@ private final class ResultPanelEventBridge {
     var onAnimationCoveringChanged: ((Bool) -> Void)?
 }
 
+@Observable
+@MainActor
+private final class ResultDropState {
+    var isTargeted = false
+    let pointerTracker = SwissPointerTracker()
+    var burstID = UUID()
+    var burstOrigin: CGPoint?
+    var hasActiveBurst = false
+
+    func triggerBurst(at point: CGPoint?) {
+        burstOrigin = point
+        burstID = UUID()
+        hasActiveBurst = true
+    }
+}
+
+private final class ResultDropContainerView: NSView {
+    var canAcceptExternalDrop: () -> Bool = { true }
+    var onDropTargetedChanged: ((Bool, CGPoint?) -> Void)?
+    var onDropFiles: (([URL], CGPoint?) -> Void)?
+    private var isDropTargeted = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard canAcceptExternalDrop(),
+              !externalFileURLs(from: sender).isEmpty else {
+            updateDropTargeted(false, location: nil)
+            return []
+        }
+        updateDropTargeted(true, location: swiftUILocation(for: sender))
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard canAcceptExternalDrop(),
+              !externalFileURLs(from: sender).isEmpty else {
+            updateDropTargeted(false, location: nil)
+            return []
+        }
+        updateDropTargeted(true, location: swiftUILocation(for: sender))
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        updateDropTargeted(false, location: nil)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        updateDropTargeted(false, location: nil)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        canAcceptExternalDrop() && !externalFileURLs(from: sender).isEmpty
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = externalFileURLs(from: sender)
+        let dropPoint = swiftUILocation(for: sender)
+        updateDropTargeted(false, location: nil)
+        guard canAcceptExternalDrop(), !urls.isEmpty else { return false }
+        onDropFiles?(urls, dropPoint)
+        return true
+    }
+
+    override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        updateDropTargeted(false, location: nil)
+    }
+
+    private func swiftUILocation(for sender: NSDraggingInfo) -> CGPoint {
+        let local = convert(sender.draggingLocation, from: nil)
+        let clampedX = min(max(0, local.x), bounds.width)
+        let flippedY = bounds.height - local.y
+        let clampedY = min(max(0, flippedY), bounds.height)
+        return CGPoint(x: clampedX, y: clampedY)
+    }
+
+    private func updateDropTargeted(_ targeted: Bool, location: CGPoint?) {
+        if isDropTargeted != targeted || (targeted && location != nil) {
+            isDropTargeted = targeted
+            onDropTargetedChanged?(targeted, location)
+        }
+    }
+
+    private func externalFileURLs(from sender: NSDraggingInfo) -> [URL] {
+        guard sender.draggingSource == nil else { return [] }
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [
+            .urlReadingFileURLsOnly: true,
+        ]
+        let objects = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: options
+        ) as? [URL] ?? []
+        return objects.filter(\.isFileURL)
+    }
+}
+
 @MainActor
 final class ResultPanelController: NSObject, NSWindowDelegate {
     static let contentSize = NSSize(
@@ -72,6 +179,8 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     private let actions: ResultActions
     private let eventBridge = ResultPanelEventBridge()
     private let scrollController = ResultScrollController()
+    private let dropState = ResultDropState()
+    private var lastDropOrigin: CGPoint?
     private let compressionAnimation = CompressionAnimationPresentation()
     private var sessionVisibleFrame: NSRect?
     private var expansionState = ResultPanelExpansionState()
@@ -100,6 +209,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
                 model: model,
                 actions: actions,
                 scrollController: scrollController,
+                dropState: dropState,
                 compressionAnimation: compressionAnimation,
                 updateService: resolvedUpdateService,
                 onPointerHoverChanged: { bridge.onPointerHoverChanged?($0) },
@@ -117,9 +227,35 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         }
 
         let bounds = NSRect(origin: .zero, size: Self.contentSize)
-        let container = NSView(frame: bounds)
+        let container = ResultDropContainerView(frame: bounds)
         container.wantsLayer = true
         container.layer?.backgroundColor = NSColor.clear.cgColor
+        container.canAcceptExternalDrop = { [weak self] in
+            guard let self else { return false }
+            return !self.model.isClosing && !self.model.activities.contains(.dragging)
+        }
+        container.onDropTargetedChanged = { [weak self] targeted, location in
+            guard let self else { return }
+            let stateChanged = self.dropState.isTargeted != targeted
+            if stateChanged {
+                self.dropState.isTargeted = targeted
+            }
+            self.dropState.pointerTracker.location = targeted ? location : nil
+            if targeted {
+                self.compressionAnimation.reveal()
+            }
+            if stateChanged {
+                self.actions.dropTargetActivity(targeted)
+            }
+        }
+        container.onDropFiles = { [weak self] urls, dropPoint in
+            guard let self else { return }
+            self.lastDropOrigin = dropPoint
+            if self.panel.frame.contains(NSEvent.mouseLocation) {
+                self.handlePointerHoverChanged(true)
+            }
+            self.actions.dropFiles(urls)
+        }
 
         // Use frosted behind-window material for the outer card instead of a second
         // NSGlassEffectView so inner buttons stay the sole Liquid Glass layer and
@@ -172,6 +308,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
             }
             resetToCompactHeight()
             syncCompressionAnimationBeforeDisplay()
+            updatePanelHeight(animated: false)
             positionNearCopied()
             hostingView.layoutSubtreeIfNeeded()
             panel.orderFrontRegardless()
@@ -183,6 +320,15 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         panel.orderFrontRegardless()
     }
 
+    func dismissCompressionAnimation() {
+        compressionAnimation.stop()
+        handleAnimationCoveringChanged(false)
+    }
+
+    func triggerDropOpticalBurst() {
+        dropState.triggerBurst(at: lastDropOrigin)
+    }
+
     private func syncCompressionAnimationBeforeDisplay() {
         compressionAnimation.update(model.compressionProgress, onActivity: actions.animationActivity)
         let covering = compressionAnimation.isVisible && !compressionAnimation.isRevealing
@@ -191,6 +337,12 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     }
 
     func hide(preservingPresentation: Bool = false) {
+        if dropState.isTargeted {
+            dropState.isTargeted = false
+            dropState.pointerTracker.location = nil
+            actions.dropTargetActivity(false)
+        }
+        dropState.hasActiveBurst = false
         if preservingPresentation {
             preservedScrollOffsetY = currentScrollOffsetY()
             hasPreservedPresentation = true
@@ -363,6 +515,7 @@ struct ResultView: View {
     let model: SessionModel
     let actions: ResultActions
     fileprivate let scrollController: ResultScrollController
+    fileprivate let dropState: ResultDropState
     let compressionAnimation: CompressionAnimationPresentation
     @ObservedObject var updateService: AppUpdateService
     var onPointerHoverChanged: (Bool) -> Void = { _ in }
@@ -587,6 +740,13 @@ struct ResultView: View {
         .clipShape(RoundedRectangle(cornerRadius: Self.cardCornerRadius, style: .continuous))
         .resultPanelSurface(cornerRadius: Self.cardCornerRadius)
         .overlay {
+            ResultDropOverlay(
+                dropState: dropState,
+                cornerRadius: Self.cardCornerRadius
+            )
+            .allowsHitTesting(false)
+        }
+        .overlay {
             GeometryReader { geometry in
                 ZStack {
                     if compressionAnimation.isVisible {
@@ -758,8 +918,19 @@ struct ResultView: View {
     private var header: some View {
         let metrics = summaryMetrics
         return ZStack {
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                if isHeaderSummaryHovered {
+            ZStack {
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
+                    Text(metrics.percentText)
+                        .font(SwissOptics.animationNumberFont(size: 26, weight: .semibold))
+                        .foregroundStyle(SwissOptics.ink)
+                    Text("%")
+                        .font(.system(size: 26 * 0.54, weight: .semibold, design: .rounded))
+                        .foregroundStyle(SwissOptics.accent)
+                        .padding(.leading, 1)
+                }
+                .opacity(isHeaderSummaryHovered ? 0 : 1)
+
+                HStack(alignment: .firstTextBaseline, spacing: 0) {
                     Text(metrics.savedValueText)
                         .font(SwissOptics.animationNumberFont(size: 26, weight: .semibold))
                         .foregroundStyle(SwissOptics.ink)
@@ -769,26 +940,23 @@ struct ResultView: View {
                             .foregroundStyle(SwissOptics.accent)
                             .padding(.leading, 2)
                     }
-                } else {
-                    Text(metrics.percentText)
-                        .font(SwissOptics.animationNumberFont(size: 26, weight: .semibold))
-                        .foregroundStyle(SwissOptics.ink)
-                    Text("%")
-                        .font(.system(size: 26 * 0.54, weight: .semibold, design: .rounded))
-                        .foregroundStyle(SwissOptics.accent)
-                        .padding(.leading, 1)
                 }
+                .opacity(isHeaderSummaryHovered ? 1 : 0)
             }
             .lineLimit(1)
             .minimumScaleFactor(0.72)
-            .padding(.horizontal, 10)
-            .frame(maxWidth: updateService.showsUpdateIndicator ? 116 : 184, minHeight: 32, maxHeight: 32)
-            .contentShape(Rectangle())
-            .onHover { isHeaderSummaryHovered = $0 }
+            .padding(.horizontal, 4)
+            .frame(minHeight: 32, maxHeight: 32)
             .animation(.easeOut(duration: 0.14), value: isHeaderSummaryHovered)
-            .help(model.summaryText)
+            .overlay {
+                HeaderSummaryDragHoverSurface(
+                    toolTip: model.summaryText,
+                    onHoverChanged: { isHeaderSummaryHovered = $0 }
+                )
+            }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(model.summaryText)
+            .frame(maxWidth: updateService.showsUpdateIndicator ? 116 : 184, alignment: .center)
 
             HStack(spacing: 10) {
                 ResultHeaderLogoButton(diameter: 32, action: actions.openAbout)
@@ -1131,7 +1299,7 @@ private struct ResultImageCard: View {
     }
 
     private var showsBottomOverlay: Bool {
-        isNormalReadyCard && (item.reductionPercent != nil || item.resultByteCount != nil)
+        isNormalReadyCard && (item.remainingPercent != nil || item.resultByteCount != nil)
     }
 
     private var isStatusOverlayHiddenOnHover: Bool {
@@ -1399,10 +1567,9 @@ private struct ResultImageCard: View {
                     if showHoverState, let resultBytes = item.resultByteCount {
                         Text(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))
                             .accessibilityLabel("压缩后大小 \(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))")
-                    } else if let percent = item.reductionPercent {
-                        let displayedPercent = max(0, percent)
-                        Text(displayedPercent > 0 ? "−\(displayedPercent)%" : "0%")
-                            .accessibilityLabel("压缩后减少 \(displayedPercent)%")
+                    } else if let percent = item.remainingPercent {
+                        Text("\(percent)%")
+                            .accessibilityLabel("压缩后为原图的 \(percent)%")
                     }
                 }
                 .font(.system(size: 11.5, weight: .semibold))
@@ -1413,14 +1580,13 @@ private struct ResultImageCard: View {
                 .shadow(color: .black.opacity(0.42), radius: 1.5, y: 0.5)
 
                 GeometryReader { barGeo in
-                    let fillWidth = max(6, barGeo.size.width * remaining)
+                    let barHeight: CGFloat = 5
+                    let dotSize: CGFloat = 2.5
+                    let dotTrailing = (barHeight - dotSize) / 2
+                    let fillWidth = max(8, barGeo.size.width * remaining)
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(Color.white.opacity(0.14))
-                            .overlay {
-                                Capsule()
-                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
-                            }
+                            .fill(Color.white.opacity(0.22))
                         Capsule()
                             .fill(
                                 LinearGradient(
@@ -1434,15 +1600,26 @@ private struct ResultImageCard: View {
                             )
                             .frame(width: min(barGeo.size.width, fillWidth))
                             .overlay(alignment: .trailing) {
-                                Circle()
-                                    .fill(Color.white.opacity(0.95))
-                                    .frame(width: 2.5, height: 2.5)
-                                    .padding(.trailing, 0.5)
+                                ZStack {
+                                    Circle()
+                                        .fill(Color(red: 0.50, green: 0.90, blue: 1.0).opacity(0.55))
+                                        .frame(width: 7, height: 7)
+                                        .blur(radius: 2.2)
+                                    Circle()
+                                        .fill(Color.white.opacity(0.96))
+                                        .frame(width: dotSize, height: dotSize)
+                                        .shadow(color: Color.white.opacity(0.92), radius: 2.2)
+                                        .shadow(
+                                            color: Color(red: 0.110, green: 0.690, blue: 0.965).opacity(0.85),
+                                            radius: 4.5
+                                        )
+                                }
+                                .frame(width: dotSize, height: dotSize)
+                                .padding(.trailing, dotTrailing)
                             }
-                            .shadow(color: SwissOptics.accent.opacity(0.60), radius: 3, y: 0)
                     }
                 }
-                .frame(height: 3.5)
+                .frame(height: 5)
             }
             .padding(.horizontal, 6)
             .padding(.bottom, 5)
@@ -1737,6 +1914,88 @@ private final class WindowDragHandleView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.performDrag(with: event)
+    }
+}
+
+private struct HeaderSummaryDragHoverSurface: NSViewRepresentable {
+    let toolTip: String
+    let onHoverChanged: (Bool) -> Void
+
+    func makeNSView(context: Context) -> HeaderSummaryDragHoverView {
+        let view = HeaderSummaryDragHoverView()
+        view.toolTip = toolTip
+        view.onHoverChanged = onHoverChanged
+        return view
+    }
+
+    func updateNSView(_ nsView: HeaderSummaryDragHoverView, context: Context) {
+        if nsView.toolTip != toolTip {
+            nsView.toolTip = toolTip
+        }
+        nsView.onHoverChanged = onHoverChanged
+    }
+}
+
+private final class HeaderSummaryDragHoverView: NSView {
+    var onHoverChanged: ((Bool) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+    private var isHovered = false
+
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+        syncHoverWithCurrentPointer()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            setHovered(false)
+        } else {
+            syncHoverWithCurrentPointer()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        setHovered(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHovered(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+        syncHoverWithCurrentPointer()
+    }
+
+    private func syncHoverWithCurrentPointer() {
+        guard let window else {
+            setHovered(false)
+            return
+        }
+        let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let localPoint = convert(windowPoint, from: nil)
+        setHovered(bounds.contains(localPoint))
+    }
+
+    private func setHovered(_ hovered: Bool) {
+        guard isHovered != hovered else { return }
+        isHovered = hovered
+        onHoverChanged?(hovered)
     }
 }
 
@@ -2450,6 +2709,257 @@ private struct ZipResultCard: View {
                 formattedSize = (formatted, "")
             }
         }
+    }
+}
+
+private struct ResultDropOverlay: View {
+    let dropState: ResultDropState
+    let cornerRadius: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var burstProgress: CGFloat = 0
+    @State private var isBurstAnimating = false
+    @State private var burstEndTask: Task<Void, Never>?
+
+    private var surfaceShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    }
+
+    private var primaryInk: Color {
+        colorScheme == .dark
+            ? Color.white
+            : Color(red: 0.071, green: 0.125, blue: 0.212) // matches CompressionAnimationOverlay #122036
+    }
+
+    private var secondaryInk: Color {
+        primaryInk.opacity(colorScheme == .dark ? 0.72 : 0.64)
+    }
+
+    private var backdropGradient: LinearGradient {
+        LinearGradient(
+            colors: colorScheme == .dark
+                ? [
+                    Color(red: 16.0 / 255.0, green: 23.0 / 255.0, blue: 38.0 / 255.0).opacity(0.84),
+                    Color(red: 11.0 / 255.0, green: 15.0 / 255.0, blue: 26.0 / 255.0).opacity(0.90),
+                ]
+                : [
+                    Color(red: 247.0 / 255.0, green: 250.0 / 255.0, blue: 255.0 / 255.0).opacity(0.86),
+                    Color(red: 224.0 / 255.0, green: 235.0 / 255.0, blue: 247.0 / 255.0).opacity(0.92),
+                ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+
+            ZStack {
+                // Heavy frosted optical veil + unified SwissCursorGlint + crisp direct-on-surface typography.
+                if dropState.isTargeted {
+                    let dashedInset: CGFloat = 6
+                    ZStack {
+                        surfaceShape
+                            .fill(.ultraThinMaterial)
+                        surfaceShape
+                            .fill(backdropGradient)
+
+                        SwissCursorGlint(pointerTracker: dropState.pointerTracker)
+
+                        RoundedRectangle(
+                            cornerRadius: cornerRadius,
+                            style: .continuous
+                        )
+                        .inset(by: dashedInset)
+                        .stroke(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.42, green: 0.84, blue: 1.00)
+                                        .opacity(colorScheme == .dark ? 0.72 : 0.68),
+                                    SwissOptics.accent
+                                        .opacity(colorScheme == .dark ? 0.84 : 0.78),
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: [6, 6])
+                        )
+
+                        VStack(spacing: 8) {
+                            LitheMenuIconView(pointSize: 34)
+                                .foregroundStyle(SwissOptics.accent)
+                                .shadow(
+                                    color: SwissOptics.accent.opacity(colorScheme == .dark ? 0.48 : 0.24),
+                                    radius: 10
+                                )
+
+                            Text("松开以压缩图片")
+                                .font(.system(size: 18, weight: .semibold, design: .rounded))
+                                .foregroundStyle(primaryInk)
+                                .shadow(
+                                    color: colorScheme == .dark
+                                        ? Color.black.opacity(0.45)
+                                        : Color.white.opacity(0.60),
+                                    radius: 4,
+                                    y: 1
+                                )
+
+                            Text("支持 JPG、PNG")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(secondaryInk)
+                        }
+                        .padding(.horizontal, 24)
+                    }
+                    .clipShape(surfaceShape)
+                    .transition(.opacity)
+                }
+
+                // Luminous radial dispersion burst on drop release (matched to main reveal duration 1.35s).
+                if isBurstAnimating {
+                    let origin = dropState.burstOrigin ?? center
+                    let maxRadius = hypot(
+                        max(origin.x, size.width - origin.x),
+                        max(origin.y, size.height - origin.y)
+                    ) * 1.18
+                    DropOpticalBurstView(
+                        origin: origin,
+                        maxRadius: max(180, maxRadius),
+                        progress: burstProgress,
+                        isDark: colorScheme == .dark
+                    )
+                    .clipShape(surfaceShape)
+                }
+            }
+            .animation(.easeOut(duration: 0.16), value: dropState.isTargeted)
+            .onChange(of: dropState.burstID) { _, _ in
+                guard dropState.hasActiveBurst else { return }
+                startOpticalBurst()
+            }
+            .onDisappear {
+                burstEndTask?.cancel()
+                burstEndTask = nil
+                isBurstAnimating = false
+                burstProgress = 0
+            }
+        }
+    }
+
+    private func startOpticalBurst() {
+        burstEndTask?.cancel()
+        if reduceMotion {
+            isBurstAnimating = true
+            burstProgress = 0.45
+            burstEndTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    isBurstAnimating = false
+                }
+                dropState.hasActiveBurst = false
+            }
+            return
+        }
+        burstProgress = 0
+        isBurstAnimating = true
+        // Matches CompressionAnimationPresentation reveal duration (1.35s); cubic ease-out is applied inside Canvas.
+        withAnimation(.linear(duration: 1.35)) {
+            burstProgress = 1
+        }
+        burstEndTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_390_000_000)
+            guard !Task.isCancelled else { return }
+            isBurstAnimating = false
+            burstProgress = 0
+            dropState.hasActiveBurst = false
+        }
+    }
+}
+
+private struct DropOpticalBurstView: View, Animatable {
+    let origin: CGPoint
+    let maxRadius: CGFloat
+    var progress: CGFloat
+    let isDark: Bool
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            let rawP = max(0, min(1, Double(progress)))
+            guard rawP < 0.999 else { return }
+
+            // Same cubic ease-out curve (1 - (1 - t)^3) as CompressionAnimationPresentation reveal.
+            let eased = 1.0 - pow(1.0 - rawP, 3.0)
+            let fadeOut = pow(1.0 - rawP, 1.35)
+            let ringRadius = max(12.0, Double(maxRadius) * (0.06 + 0.94 * eased))
+            let bandHalfWidth = max(28.0, Double(maxRadius) * (0.14 + 0.22 * eased))
+            let outerR = ringRadius + bandHalfWidth
+            let innerNorm = max(0.0, (ringRadius - bandHalfWidth) / max(outerR, 1.0))
+            let midNorm = min(0.99, ringRadius / max(outerR, 1.0))
+
+            // 1. Expanding luminous wave ring (electric sky -> cyan -> soft ice)
+            let ringOpacity = (isDark ? 0.56 : 0.44) * fadeOut
+            let ringGradient = Gradient(stops: [
+                .init(color: .clear, location: max(0, innerNorm)),
+                .init(
+                    color: Color(red: 0.039, green: 0.604, blue: 1.000).opacity(ringOpacity * 0.55),
+                    location: innerNorm + (midNorm - innerNorm) * 0.45
+                ),
+                .init(
+                    color: Color(red: 0.671, green: 0.867, blue: 0.980).opacity(ringOpacity),
+                    location: midNorm
+                ),
+                .init(
+                    color: Color(red: 0.000, green: 0.788, blue: 0.941).opacity(ringOpacity * 0.62),
+                    location: min(0.995, midNorm + (1.0 - midNorm) * 0.55)
+                ),
+                .init(color: .clear, location: 1.0),
+            ])
+            let fullRect = CGRect(origin: .zero, size: size)
+            context.fill(
+                Path(fullRect),
+                with: .radialGradient(
+                    ringGradient,
+                    center: origin,
+                    startRadius: 0,
+                    endRadius: CGFloat(outerR)
+                )
+            )
+
+            // 2. Soft incandescent core bloom that gently dissolves into mist
+            let coreFade = pow(max(0.0, 1.0 - rawP * 1.30), 1.65)
+            if coreFade > 0.004 {
+                let coreRadius = CGFloat(max(44.0, Double(maxRadius) * (0.18 + 0.34 * eased)))
+                let coreGradient = Gradient(stops: [
+                    .init(
+                        color: (isDark ? Color.white : Color(red: 0.78, green: 0.93, blue: 1.0))
+                            .opacity((isDark ? 0.62 : 0.48) * coreFade),
+                        location: 0.0
+                    ),
+                    .init(
+                        color: Color(red: 0.039, green: 0.604, blue: 1.000)
+                            .opacity((isDark ? 0.30 : 0.24) * coreFade),
+                        location: 0.45
+                    ),
+                    .init(color: .clear, location: 1.0),
+                ])
+                context.fill(
+                    Path(fullRect),
+                    with: .radialGradient(
+                        coreGradient,
+                        center: origin,
+                        startRadius: 0,
+                        endRadius: coreRadius
+                    )
+                )
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 

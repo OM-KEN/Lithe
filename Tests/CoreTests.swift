@@ -115,6 +115,8 @@ struct CoreTests {
         try sessionItemFilePresenceCacheTracksDiskMutationsOnRefresh()
         inspectorReviewRecommendationClearsAfterInspectionAndSelectionDropsOnClear()
         imageDragPreviewPreservesAspectRatioAndIncludesShadowPadding()
+        resultCardRemainingPercentAndSingleRowBannerHeightWork()
+        panelDropIntakeClassifiesSupportedDuplicatesAndUnsupportedFiles()
         print("CoreTests: PASS")
     }
 
@@ -5451,6 +5453,182 @@ struct CoreTests {
             dragItems.count == 1 && dragItems[0].thumbnail === wideImage,
             "prepareImageDrag preserves each item's own thumbnail for multi-item previews"
         )
+    }
+
+    @MainActor
+    private static func resultCardRemainingPercentAndSingleRowBannerHeightWork() {
+        let item = SessionItem(
+            requestID: UUID(),
+            sourceURL: URL(fileURLWithPath: "/tmp/sample.png"),
+            automaticTrashEnabled: false
+        )
+        item.originalByteCount = 100_000
+        let candidate95 = CompressionCandidate(
+            format: .jpeg,
+            url: URL(fileURLWithPath: "/tmp/sample-Lithed.jpg"),
+            byteCount: 5_000,
+            ssim: 0.992,
+            preset: .balanced,
+            backend: .cjpegli
+        )
+        item.jpegCandidate = candidate95
+        item.selectedFormat = .jpeg
+        item.status = .ready
+        expect(item.reductionPercent == 95, "95% reduction stays accurate")
+        expect(item.remainingPercent == 5, "95% reduction displays as 5% remaining")
+
+        let tinyCandidate = CompressionCandidate(
+            format: .jpeg,
+            url: URL(fileURLWithPath: "/tmp/tiny-Lithed.jpg"),
+            byteCount: 200,
+            ssim: 0.99,
+            preset: .balanced,
+            backend: .cjpegli
+        )
+        item.jpegCandidate = tinyCandidate
+        expect(item.remainingPercent == 1, "non-empty compressed output clamps to at least 1% instead of 0%")
+
+        item.selectedFormat = nil
+        item.status = .noBenefit
+        expect(item.remainingPercent == 100, "no-benefit item remains at 100%")
+
+        let compact = ResultPanelHeightPolicy.compactHeight
+        let bannerExtra = ResultPanelHeightPolicy.bannerExtraHeight
+        expect(
+            ResultPanelHeightPolicy.targetHeight(cardCount: 1, hasBanner: true, isScrollExpanded: false)
+                == compact + bannerExtra,
+            "single-row panel grows by bannerExtraHeight when banner is shown"
+        )
+        expect(
+            ResultPanelHeightPolicy.targetHeight(cardCount: 3, hasBanner: true, isScrollExpanded: true)
+                == compact + bannerExtra,
+            "3-card single-row panel still reserves banner space"
+        )
+        expect(
+            ResultPanelHeightPolicy.targetHeight(cardCount: 6, hasBanner: true, isScrollExpanded: false)
+                == compact + bannerExtra,
+            "unexpanded multi-row panel also reserves banner space"
+        )
+        expect(
+            ResultPanelHeightPolicy.targetHeight(
+                cardCount: 1,
+                hasBanner: true,
+                isScrollExpanded: false,
+                availableHeight: compact + 20
+            ) == compact,
+            "single-row banner height still clamps to available screen height"
+        )
+    }
+
+    @MainActor
+    private static func panelDropIntakeClassifiesSupportedDuplicatesAndUnsupportedFiles() {
+        expect(
+            OutputNaming.isCompressedOutputName(URL(fileURLWithPath: "/tmp/photo-Lithed.jpg")),
+            "detects standard -Lithed output name"
+        )
+        expect(
+            OutputNaming.isCompressedOutputName(URL(fileURLWithPath: "/tmp/photo-Lithed-2.png")),
+            "detects numbered -Lithed-2 output name"
+        )
+        expect(
+            !OutputNaming.isCompressedOutputName(URL(fileURLWithPath: "/tmp/photo.jpg")),
+            "plain image name is not treated as already compressed"
+        )
+        expect(
+            !OutputNaming.isCompressedOutputName(URL(fileURLWithPath: "/tmp/photo-Lithed-edit.jpg")),
+            "custom suffixed name is not falsely flagged"
+        )
+
+        let published = URL(fileURLWithPath: "/tmp/custom-output-name.jpg")
+        let fresh = URL(fileURLWithPath: "/tmp/fresh.png")
+        let lithed = URL(fileURLWithPath: "/tmp/card-Lithed.jpg")
+        let pdf = URL(fileURLWithPath: "/tmp/doc.pdf")
+        let isSupported: (URL) -> Bool = {
+            ["jpg", "jpeg", "png"].contains($0.pathExtension.lowercased())
+        }
+
+        let singleDup = PanelDropIntakePolicy.classify(
+            urls: [published],
+            existingPublishedURLs: [published],
+            isSupportedImage: isSupported
+        )
+        expect(
+            singleDup.compressibleURLs.isEmpty
+                && singleDup.alreadyCompressedURLs == [published]
+                && singleDup.bannerMessage == "图片已压缩",
+            "dropping current session output reports concise already-compressed notice"
+        )
+
+        let multiDup = PanelDropIntakePolicy.classify(
+            urls: [published, lithed],
+            existingPublishedURLs: [published],
+            isSupportedImage: isSupported
+        )
+        expect(
+            multiDup.compressibleURLs.isEmpty
+                && multiDup.alreadyCompressedURLs.count == 2
+                && multiDup.bannerMessage == "图片已压缩",
+            "dropping multiple compressed results uses unified notice"
+        )
+
+        let unsupportedOnly = PanelDropIntakePolicy.classify(
+            urls: [pdf],
+            existingPublishedURLs: [],
+            isSupportedImage: isSupported
+        )
+        expect(
+            unsupportedOnly.compressibleURLs.isEmpty
+                && unsupportedOnly.unsupportedURLs == [pdf]
+                && unsupportedOnly.bannerMessage == "不支持此格式",
+            "dropping unsupported file reports concise format notice"
+        )
+
+        let dupAndUnsupported = PanelDropIntakePolicy.classify(
+            urls: [lithed, pdf],
+            existingPublishedURLs: [],
+            isSupportedImage: isSupported
+        )
+        expect(
+            dupAndUnsupported.compressibleURLs.isEmpty
+                && dupAndUnsupported.bannerMessage == "图片已压缩或格式不支持",
+            "dropping mixed duplicate and unsupported files reports combined notice"
+        )
+
+        let mixed = PanelDropIntakePolicy.classify(
+            urls: [fresh, fresh, lithed, pdf],
+            existingPublishedURLs: [published],
+            isSupportedImage: isSupported
+        )
+        expect(
+            mixed.compressibleURLs == [fresh]
+                && mixed.alreadyCompressedURLs == [lithed]
+                && mixed.unsupportedURLs == [pdf]
+                && mixed.bannerMessage == "已跳过 1 张已压缩图片、1 个不支持文件",
+            "mixed drop keeps fresh image, deduplicates, and summarizes skipped files"
+        )
+
+        let viewportGroup = SynchronizedViewportGroup()
+        expect(!viewportGroup.isPanning, "viewport group starts without active panning")
+        viewportGroup.setPanning(true)
+        expect(viewportGroup.isPanning, "viewport group tracks active canvas drag to hide floating pills")
+        viewportGroup.setPanning(false)
+        expect(!viewportGroup.isPanning, "viewport group clears panning on drag end")
+
+        let model = SessionModel()
+        let stubItem = SessionItem(
+            requestID: UUID(),
+            sourceURL: fresh,
+            automaticTrashEnabled: false
+        )
+        model.beginCompressionPresentation(for: [stubItem])
+        expect(model.compressionProgress.cycleID != nil, "normal intake starts animation cycle")
+        model.suppressCompressionPresentation()
+        expect(
+            model.compressionProgress.cycleID == nil && model.compressionProgress.total == 0,
+            "dropped intake suppresses full-panel animation cycle"
+        )
+        model.activities.insert(.dropTarget)
+        expect(model.shouldPauseAutoClose && !model.isBusy, "drop target pauses auto-close without blocking")
     }
 }
 

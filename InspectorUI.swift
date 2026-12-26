@@ -170,8 +170,6 @@ struct InspectorView: View {
     @State private var viewportGroup = SynchronizedViewportGroup()
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var initialSidebarWidth: CGFloat = InspectorSidebarWidthPolicy.load()
-    @State private var observedSidebarWidth: CGFloat = InspectorSidebarWidthPolicy.load()
-    @State private var sidebarWidthSaveTask: Task<Void, Never>?
 
     var body: some View {
         Group {
@@ -215,8 +213,8 @@ struct InspectorView: View {
             }
             .allowsHitTesting(false)
         }
-        .navigationTitle(item.sourceURL.lastPathComponent)
-        .navigationSubtitle(positionText(item))
+        .navigationTitle("")
+        .navigationSubtitle("")
         .toolbar {
             inspectorToolbar(item)
         }
@@ -264,11 +262,6 @@ struct InspectorView: View {
         .onDisappear {
             advancedDebounceTask?.cancel()
             pngCandidateDebounceTask?.cancel()
-            sidebarWidthSaveTask?.cancel()
-            if columnVisibility != .detailOnly,
-               observedSidebarWidth >= InspectorSidebarWidthPolicy.minWidth {
-                InspectorSidebarWidthPolicy.save(observedSidebarWidth)
-            }
         }
     }
 
@@ -322,18 +315,10 @@ struct InspectorView: View {
                 max: InspectorSidebarWidthPolicy.maxWidth
             )
             .background {
-                GeometryReader { proxy in
-                    Color.clear
-                        .onChange(of: proxy.size.width) { _, width in
-                            guard columnVisibility != .detailOnly,
-                                  width >= InspectorSidebarWidthPolicy.minWidth else {
-                                sidebarWidthSaveTask?.cancel()
-                                return
-                            }
-                            observedSidebarWidth = width
-                            scheduleSidebarWidthSave(width)
-                        }
-                }
+                InspectorSidebarWidthBridge(
+                    initialWidth: initialSidebarWidth,
+                    isSidebarVisible: columnVisibility != .detailOnly
+                )
             }
             .onAppear {
                 proxy.scrollTo(selectedItemID, anchor: .center)
@@ -343,19 +328,6 @@ struct InspectorView: View {
                     proxy.scrollTo(newID, anchor: .center)
                 }
             }
-        }
-    }
-
-    private func scheduleSidebarWidthSave(_ width: CGFloat) {
-        sidebarWidthSaveTask?.cancel()
-        sidebarWidthSaveTask = Task { @MainActor in
-            do {
-                try await Task.sleep(nanoseconds: 250_000_000)
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, columnVisibility != .detailOnly else { return }
-            InspectorSidebarWidthPolicy.save(width)
         }
     }
 
@@ -463,6 +435,8 @@ struct InspectorView: View {
 
     @ToolbarContentBuilder
     private func inspectorToolbar(_ item: SessionItem) -> some ToolbarContent {
+        inspectorTitleToolbarItem(item)
+
         if item.reviewRecommended {
             ToolbarItem(placement: .automatic) {
                 reviewRecommendedBadge
@@ -517,6 +491,54 @@ struct InspectorView: View {
             }
             .help("适应窗口 (⌘9)")
         }
+    }
+
+    @ToolbarContentBuilder
+    private func inspectorTitleToolbarItem(_ item: SessionItem) -> some ToolbarContent {
+        let titleContent = VStack(alignment: .leading, spacing: 1) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(item.sourceURL.lastPathComponent)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(item.sourceURL.lastPathComponent)
+                if let originalSize = item.originalPixelSize {
+                    Text(originalSize.compactDisplayText)
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .layoutPriority(1)
+                        .help("原图尺寸 \(originalSize.compactDisplayText)")
+                }
+            }
+            Text(positionText(item))
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.leading, canNavigateItems ? 10 : 6)
+        .frame(maxWidth: 420, alignment: .leading)
+
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            ToolbarItem(placement: .navigation) {
+                titleContent
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .navigation) {
+                titleContent
+            }
+        }
+        #else
+        ToolbarItem(placement: .navigation) {
+            titleContent
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -581,11 +603,7 @@ struct InspectorView: View {
         let syncedDisplaySize = item.originalPixelSize.map {
             NSSize(width: $0.width, height: $0.height)
         }
-        let sourceDetail: String = if item.isResized, let originalSize = item.originalPixelSize {
-            "\(originalSize.compactDisplayText) · \(byteString(item.originalByteCount))"
-        } else {
-            byteString(item.originalByteCount)
-        }
+        let sourceDetail = byteString(item.originalByteCount)
         return HStack(spacing: 0) {
             if let snapshot = item.snapshotURL {
                 comparisonColumn(
@@ -651,35 +669,22 @@ struct InspectorView: View {
     }
 
     private var columnDivider: some View {
-        VStack(spacing: 0) {
-            ZStack {
-                Color(nsColor: .windowBackgroundColor)
+        ZStack {
+            switch background {
+            case .transparent:
+                Color.clear
+            case .black:
+                Color.black
+            case .white:
+                Color.white
+            }
+            switch background {
+            case .transparent:
                 SwissOptics.hairline
-            }
-            .frame(height: 38)
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(height: 1)
-            }
-
-            ZStack {
-                switch background {
-                case .transparent:
-                    Color.clear
-                case .black:
-                    Color.black
-                case .white:
-                    Color.white
-                }
-                switch background {
-                case .transparent:
-                    SwissOptics.hairline
-                case .black:
-                    SwissOptics.darkHairline
-                case .white:
-                    SwissOptics.lightHairline
-                }
+            case .black:
+                SwissOptics.darkHairline
+            case .white:
+                SwissOptics.lightHairline
             }
         }
         .frame(width: 1)
@@ -704,54 +709,7 @@ struct InspectorView: View {
                 actions.selectCandidate(format)
             }
         }
-        return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Text(title)
-                    .fontWeight(.semibold)
-                if isSelected {
-                    Text("已选用")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(SwissOptics.accent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .swissNativeGlassCapsule()
-                }
-                if let qualityWarning {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(warningIconColor)
-                        .help(qualityWarning)
-                        .accessibilityLabel(qualityWarning)
-                }
-                Spacer(minLength: 6)
-                Text(detail)
-                    .foregroundStyle(isSelected ? AnyShapeStyle(SwissOptics.accent) : AnyShapeStyle(.secondary))
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.86)
-                    .truncationMode(.tail)
-            }
-            .font(.system(size: 13))
-            .padding(.horizontal, 12)
-            .frame(height: 38)
-            .background(Color(nsColor: .windowBackgroundColor))
-            .overlay(alignment: .top) {
-                if isSelected {
-                    Rectangle()
-                        .fill(SwissOptics.accent)
-                        .frame(height: 2)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                Rectangle()
-                    .fill(Color(nsColor: .separatorColor))
-                    .frame(height: 1)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                selectIfNeeded()
-            }
-            .help(format != nil && !isSelected ? "点击切换为 \(title) 结果" : "")
-
+        return ZStack(alignment: .top) {
             SynchronizedImageCanvas(
                 url: url,
                 displaySize: displaySize,
@@ -781,6 +739,26 @@ struct InspectorView: View {
                     .allowsHitTesting(false)
                 }
             }
+
+            if isSelected {
+                Rectangle()
+                    .fill(SwissOptics.accent)
+                    .frame(height: 2)
+                    .allowsHitTesting(false)
+            }
+
+            InspectorFloatingColumnPill(
+                title: title,
+                detail: detail,
+                isSelected: isSelected,
+                isSelectable: format != nil && !isSelected,
+                isPanning: viewportGroup.isPanning,
+                qualityWarning: qualityWarning,
+                warningIconColor: warningIconColor,
+                onSelect: selectIfNeeded
+            )
+            .padding(.top, 10)
+            .padding(.horizontal, 10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
@@ -1337,13 +1315,292 @@ struct InspectorView: View {
     }
 }
 
+private struct InspectorFloatingColumnPill: View {
+    let title: String
+    let detail: String
+    let isSelected: Bool
+    let isSelectable: Bool
+    let isPanning: Bool
+    let qualityWarning: String?
+    let warningIconColor: Color
+    let onSelect: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    private var pillOpacity: Double {
+        if isPanning { return 0 }
+        return isHovered ? 0.25 : 1
+    }
+
+    private var pillBackdropTint: Color {
+        if isSelected {
+            return colorScheme == .dark
+                ? Color(red: 0.055, green: 0.145, blue: 0.215).opacity(0.80)
+                : Color(red: 0.915, green: 0.968, blue: 1.000).opacity(0.88)
+        }
+        return colorScheme == .dark
+            ? Color(red: 0.085, green: 0.098, blue: 0.122).opacity(0.72)
+            : Color(red: 0.975, green: 0.980, blue: 0.988).opacity(0.84)
+    }
+
+    private var titleColor: Color {
+        if isSelected {
+            return colorScheme == .dark ? .white : SwissOptics.accentHoverInk
+        }
+        return SwissOptics.ink
+    }
+
+    private var detailColor: Color {
+        if isSelected {
+            return colorScheme == .dark
+                ? Color(red: 0.72, green: 0.92, blue: 1.00)
+                : SwissOptics.accentHoverInk.opacity(0.88)
+        }
+        return SwissOptics.ink.opacity(0.80)
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(SwissOptics.accent)
+                    .accessibilityLabel("已选用")
+            }
+            Text(title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(titleColor)
+                .fixedSize()
+            if let qualityWarning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(warningIconColor)
+                    .help(qualityWarning)
+                    .accessibilityLabel(qualityWarning)
+            }
+            Text("·")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(detailColor.opacity(0.6))
+                .fixedSize()
+            Text(detail)
+                .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                .foregroundStyle(detailColor)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.84)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 5.5)
+        .background(pillBackdropTint, in: Capsule())
+        .swissNativeGlassCapsule()
+        .overlay {
+            Capsule()
+                .strokeBorder(
+                    isSelected
+                        ? SwissOptics.accent.opacity(colorScheme == .dark ? 0.72 : 0.62)
+                        : Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10),
+                    lineWidth: isSelected ? 1 : 0.6
+                )
+                .allowsHitTesting(false)
+        }
+        .shadow(
+            color: .black.opacity(colorScheme == .dark ? 0.30 : 0.12),
+            radius: 7,
+            y: 2
+        )
+        .contentShape(Capsule())
+        .opacity(pillOpacity)
+        .allowsHitTesting(!isPanning)
+        .animation(.easeOut(duration: 0.14), value: isPanning)
+        .animation(.easeOut(duration: 0.14), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onTapGesture {
+            if isSelectable {
+                onSelect()
+            }
+        }
+        .help(isSelectable ? "点击切换为 \(title) 结果" : "")
+    }
+}
+
+private struct InspectorSidebarWidthBridge: NSViewRepresentable {
+    let initialWidth: CGFloat
+    let isSidebarVisible: Bool
+
+    func makeNSView(context: Context) -> InspectorSidebarWidthProbeView {
+        InspectorSidebarWidthProbeView(
+            initialWidth: initialWidth,
+            isSidebarVisible: isSidebarVisible
+        )
+    }
+
+    func updateNSView(_ nsView: InspectorSidebarWidthProbeView, context: Context) {
+        nsView.isSidebarVisible = isSidebarVisible
+        nsView.attachToSplitViewIfNeeded()
+    }
+}
+
+@MainActor
+private final class InspectorSidebarWidthProbeView: NSView {
+    private let initialWidth: CGFloat
+    var isSidebarVisible: Bool
+    private weak var observedSplitView: NSSplitView?
+    private var resizeObserver: NSObjectProtocol?
+    private var saveWorkItem: DispatchWorkItem?
+    private var hasAppliedInitialWidth = false
+    private var isApplyingStoredWidth = false
+    private var lastConfirmedWidth: CGFloat?
+
+    init(initialWidth: CGFloat, isSidebarVisible: Bool) {
+        self.initialWidth = initialWidth
+        self.isSidebarVisible = isSidebarVisible
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    deinit {
+        saveWorkItem?.cancel()
+        if let resizeObserver {
+            NotificationCenter.default.removeObserver(resizeObserver)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            flushPendingSave()
+            detachObserver()
+        } else {
+            attachToSplitViewIfNeeded()
+        }
+    }
+
+    func attachToSplitViewIfNeeded() {
+        guard window != nil else { return }
+        guard let splitView = findEnclosingSidebarSplitView() else {
+            DispatchQueue.main.async { [weak self] in
+                self?.attachToSplitViewIfNeeded()
+            }
+            return
+        }
+        if observedSplitView !== splitView {
+            detachObserver()
+            observedSplitView = splitView
+            resizeObserver = NotificationCenter.default.addObserver(
+                forName: NSSplitView.didResizeSubviewsNotification,
+                object: splitView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleSplitViewDidResize()
+                }
+            }
+        }
+        if !hasAppliedInitialWidth {
+            hasAppliedInitialWidth = true
+            applyInitialWidth(to: splitView)
+            DispatchQueue.main.async { [weak self, weak splitView] in
+                guard let self, let splitView, self.observedSplitView === splitView else { return }
+                self.applyInitialWidth(to: splitView)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak splitView] in
+                guard let self, let splitView, self.observedSplitView === splitView else { return }
+                self.applyInitialWidth(to: splitView)
+            }
+        }
+    }
+
+    private func applyInitialWidth(to splitView: NSSplitView) {
+        guard isSidebarVisible,
+              let first = splitView.arrangedSubviews.first,
+              !splitView.isSubviewCollapsed(first) else { return }
+        let target = InspectorSidebarWidthPolicy.clamped(initialWidth)
+        guard abs(first.frame.width - target) > 1 else {
+            lastConfirmedWidth = first.frame.width
+            return
+        }
+        isApplyingStoredWidth = true
+        defer { isApplyingStoredWidth = false }
+        splitView.setPosition(target, ofDividerAt: 0)
+        lastConfirmedWidth = first.frame.width
+    }
+
+    private func handleSplitViewDidResize() {
+        guard !isApplyingStoredWidth,
+              isSidebarVisible,
+              let splitView = observedSplitView,
+              let first = splitView.arrangedSubviews.first,
+              !splitView.isSubviewCollapsed(first) else { return }
+        let width = first.frame.width
+        guard width >= InspectorSidebarWidthPolicy.minWidth else { return }
+        if let lastConfirmedWidth, abs(width - lastConfirmedWidth) < 0.5 {
+            return
+        }
+        lastConfirmedWidth = width
+        scheduleSave(width)
+    }
+
+    private func scheduleSave(_ width: CGFloat) {
+        saveWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.isSidebarVisible else { return }
+            InspectorSidebarWidthPolicy.save(width)
+        }
+        saveWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: workItem)
+    }
+
+    private func flushPendingSave() {
+        saveWorkItem?.cancel()
+        saveWorkItem = nil
+        if let width = lastConfirmedWidth,
+           width >= InspectorSidebarWidthPolicy.minWidth,
+           abs(width - initialWidth) > 1 {
+            InspectorSidebarWidthPolicy.save(width)
+        }
+    }
+
+    private func detachObserver() {
+        if let resizeObserver {
+            NotificationCenter.default.removeObserver(resizeObserver)
+            self.resizeObserver = nil
+        }
+        observedSplitView = nil
+    }
+
+    private func findEnclosingSidebarSplitView() -> NSSplitView? {
+        var current: NSView? = superview
+        while let view = current {
+            if let splitView = view as? NSSplitView,
+               splitView.isVertical,
+               splitView.arrangedSubviews.count >= 2 {
+                return splitView
+            }
+            current = view.superview
+        }
+        return nil
+    }
+}
+
 @Observable
 @MainActor
 final class SynchronizedViewportGroup {
     private(set) var magnification: CGFloat = 1
+    private(set) var isPanning = false
     @ObservationIgnored private var canvases: [WeakCanvas] = []
     @ObservationIgnored private var isSynchronizing = false
     @ObservationIgnored private var currentState = ViewportState(magnification: 1, centerX: 0.5, centerY: 0.5)
+
+    func setPanning(_ active: Bool) {
+        if isPanning != active {
+            isPanning = active
+        }
+    }
 
     func register(_ canvas: InspectorCanvasView) {
         canvases.removeAll { $0.value == nil }
@@ -2457,6 +2714,7 @@ final class InspectorCanvasView: NSView {
               let startState = panStartViewportState,
               imageView.bounds.width > 0,
               imageView.bounds.height > 0 else { return }
+        viewportGroup?.setPanning(true)
         let scale = max(startState.magnification, 0.0001)
         let deltaX = (event.locationInWindow.x - start.x) / scale
         let deltaY = (event.locationInWindow.y - start.y) / scale
@@ -2475,6 +2733,7 @@ final class InspectorCanvasView: NSView {
     private func endPanning() {
         panStartWindowPoint = nil
         panStartViewportState = nil
+        viewportGroup?.setPanning(false)
         NSCursor.openHand.set()
     }
 

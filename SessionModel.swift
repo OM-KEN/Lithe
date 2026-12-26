@@ -28,7 +28,7 @@ enum LitheDefaults {
     static let autoTrashConfirmationSeen = "autoTrashConfirmationSeen"
     static let autoCloseInterval = "autoCloseInterval"
     static let fixedOutputDirectory = "fixedOutputDirectory"
-    static let inspectorSidebarWidth = "inspectorSidebarWidth"
+    static let inspectorSidebarWidth = "inspectorSidebarColumnWidth"
     static let resizeReminderWidthEnabled = "resizeReminderWidthEnabled"
     static let resizeReminderWidthPixels = "resizeReminderWidthPixels"
     static let resizeReminderHeightEnabled = "resizeReminderHeightEnabled"
@@ -106,9 +106,9 @@ enum LitheDefaults {
 }
 
 enum InspectorSidebarWidthPolicy {
-    static let defaultWidth: CGFloat = 236
-    static let minWidth: CGFloat = 180
-    static let maxWidth: CGFloat = 420
+    static let defaultWidth: CGFloat = 272
+    static let minWidth: CGFloat = 200
+    static let maxWidth: CGFloat = 460
 
     static func clamped(_ width: CGFloat) -> CGFloat {
         min(maxWidth, max(minWidth, width.rounded()))
@@ -137,6 +137,7 @@ enum SessionActivity: Hashable {
     case recompressing
     case zipping
     case dragging
+    case dropTarget
     case inspector
     case settings
     case updatePrompt
@@ -351,6 +352,76 @@ enum BatchResizePolicy {
     }
 }
 
+enum PanelDropIntakePolicy {
+    struct Classification: Equatable {
+        let compressibleURLs: [URL]
+        let alreadyCompressedURLs: [URL]
+        let unsupportedURLs: [URL]
+
+        var bannerMessage: String? {
+            if compressibleURLs.isEmpty {
+                if !alreadyCompressedURLs.isEmpty, unsupportedURLs.isEmpty {
+                    return "图片已压缩"
+                }
+                if alreadyCompressedURLs.isEmpty, !unsupportedURLs.isEmpty {
+                    return "不支持此格式"
+                }
+                if !alreadyCompressedURLs.isEmpty, !unsupportedURLs.isEmpty {
+                    return "图片已压缩或格式不支持"
+                }
+                return nil
+            }
+            if !alreadyCompressedURLs.isEmpty, !unsupportedURLs.isEmpty {
+                return "已跳过 \(alreadyCompressedURLs.count) 张已压缩图片、\(unsupportedURLs.count) 个不支持文件"
+            }
+            if !alreadyCompressedURLs.isEmpty {
+                return "已跳过 \(alreadyCompressedURLs.count) 张已压缩图片"
+            }
+            if !unsupportedURLs.isEmpty {
+                return "已跳过 \(unsupportedURLs.count) 个不支持的文件"
+            }
+            return nil
+        }
+    }
+
+    static func classify(
+        urls: [URL],
+        existingPublishedURLs: Set<URL>,
+        isSupportedImage: (URL) -> Bool
+    ) -> Classification {
+        let normalizedPublished: Set<URL> = Set(existingPublishedURLs.flatMap { url in
+            let standardized = url.standardizedFileURL
+            return [standardized, standardized.resolvingSymlinksInPath()]
+        })
+        var seen: Set<URL> = []
+        var compressible: [URL] = []
+        var alreadyCompressed: [URL] = []
+        var unsupported: [URL] = []
+
+        for url in urls {
+            let standardized = url.standardizedFileURL
+            guard seen.insert(standardized).inserted else { continue }
+            guard isSupportedImage(standardized) else {
+                unsupported.append(standardized)
+                continue
+            }
+            let resolved = standardized.resolvingSymlinksInPath()
+            if normalizedPublished.contains(standardized)
+                || normalizedPublished.contains(resolved)
+                || OutputNaming.isCompressedOutputName(standardized) {
+                alreadyCompressed.append(standardized)
+            } else {
+                compressible.append(standardized)
+            }
+        }
+        return Classification(
+            compressibleURLs: compressible,
+            alreadyCompressedURLs: alreadyCompressed,
+            unsupportedURLs: unsupported
+        )
+    }
+}
+
 enum ResultPanelHeightPolicy {
     static let panelWidth: CGFloat = 368
     static let compactHeight: CGFloat = 280
@@ -374,8 +445,14 @@ enum ResultPanelHeightPolicy {
         isScrollExpanded: Bool,
         availableHeight: CGFloat? = nil
     ) -> CGFloat {
+        let bannerHeight = hasBanner ? bannerExtraHeight : 0
+        let baseCompactHeight = compactHeight + bannerHeight
         guard isScrollExpanded, canExpand(cardCount: cardCount) else {
-            return compactHeight
+            if let availableHeight {
+                let maxAllowed = max(compactHeight, floor(availableHeight - screenEdgeMargin * 2))
+                return min(baseCompactHeight, maxAllowed)
+            }
+            return baseCompactHeight
         }
         let rows = (cardCount + cardsPerRow - 1) / cardsPerRow
         let fullRowsHeight =
@@ -391,8 +468,8 @@ enum ResultPanelHeightPolicy {
         let viewportHeight = rows >= 4
             ? threeAndHalfRowsHeight
             : min(fullRowsHeight, threeAndHalfRowsHeight)
-        let chromeHeight = topBarHeight + bottomBarHeight + (hasBanner ? bannerExtraHeight : 0)
-        var height = max(compactHeight, ceil(chromeHeight + viewportHeight))
+        let chromeHeight = topBarHeight + bottomBarHeight + bannerHeight
+        var height = max(baseCompactHeight, ceil(chromeHeight + viewportHeight))
         if let availableHeight {
             let maxAllowed = max(compactHeight, floor(availableHeight - screenEdgeMargin * 2))
             height = min(height, maxAllowed)
@@ -610,6 +687,15 @@ final class SessionItem: Identifiable {
         return Int(((Double(originalByteCount - resultByteCount) / Double(originalByteCount)) * 100).rounded())
     }
 
+    var remainingPercent: Int? {
+        guard originalByteCount > 0, let resultByteCount else { return nil }
+        let rounded = Int(((Double(resultByteCount) / Double(originalByteCount)) * 100).rounded())
+        if resultByteCount > 0, rounded == 0 {
+            return 1
+        }
+        return max(0, rounded)
+    }
+
     func refreshFilePresence() {
         let nextPublished = publishedURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         if publishedOutputExists != nextPublished {
@@ -714,6 +800,11 @@ final class SessionModel {
             compressionItemIDs.removeAll()
         }
         compressionItemIDs.formUnion(newItems.map(\.id))
+    }
+
+    func suppressCompressionPresentation() {
+        compressionCycleID = nil
+        compressionItemIDs.removeAll()
     }
 
     var activeImageItems: [SessionItem] { items }

@@ -160,8 +160,45 @@ final class SessionCoordinator: @unchecked Sendable {
             resetAutoCloseTimer()
             return
         }
+        enqueueCompression(
+            urls: supported,
+            animateOverlay: true,
+            bannerMessage: nil
+        )
+    }
+
+    func receiveDropped(urls: [URL]) {
+        guard !model.isClosing, !urls.isEmpty else { return }
+        let existingPublishedURLs = Set(model.items.compactMap(\.publishedURL))
+        let classification = PanelDropIntakePolicy.classify(
+            urls: urls,
+            existingPublishedURLs: existingPublishedURLs,
+            isSupportedImage: Self.isSupportedRegularImage
+        )
+        guard !classification.compressibleURLs.isEmpty else {
+            if let message = classification.bannerMessage {
+                model.bannerMessage = message
+                model.bannerUndoAction = nil
+            }
+            showPanel()
+            resetAutoCloseTimer()
+            return
+        }
+        enqueueCompression(
+            urls: classification.compressibleURLs,
+            animateOverlay: false,
+            bannerMessage: classification.bannerMessage
+        )
+        panelController.triggerDropOpticalBurst()
+    }
+
+    private func enqueueCompression(
+        urls: [URL],
+        animateOverlay: Bool,
+        bannerMessage: String?
+    ) {
         do {
-            try fileStore.ensureTemporaryCapacity(for: supported)
+            try fileStore.ensureTemporaryCapacity(for: urls)
         } catch {
             model.bannerMessage = error.localizedDescription
             model.bannerUndoAction = nil
@@ -173,16 +210,21 @@ final class SessionCoordinator: @unchecked Sendable {
         let requestID = UUID()
         let automaticTrash = UserDefaults.standard.bool(forKey: LitheDefaults.autoTrashOriginals)
         let destinationDirectory = fixedDestinationDirectory()
-        let newItems = supported.map {
+        let newItems = urls.map {
             SessionItem(
                 requestID: requestID,
                 sourceURL: $0,
                 automaticTrashEnabled: automaticTrash
             )
         }
-        model.beginCompressionPresentation(for: newItems)
+        if animateOverlay {
+            model.beginCompressionPresentation(for: newItems)
+        } else {
+            model.suppressCompressionPresentation()
+            panelController.dismissCompressionAnimation()
+        }
         model.append(newItems)
-        model.bannerMessage = nil
+        model.bannerMessage = bannerMessage
         model.bannerUndoAction = nil
         pendingBatchCount += 1
         model.activities.insert(.processing)
@@ -498,6 +540,8 @@ final class SessionCoordinator: @unchecked Sendable {
                 self?.resetAutoCloseTimer()
             },
             dragActivity: { [weak self] active in self?.setActivity(.dragging, active: active) },
+            dropTargetActivity: { [weak self] active in self?.setActivity(.dropTarget, active: active) },
+            dropFiles: { [weak self] urls in self?.receiveDropped(urls: urls) },
             hoverActivity: { [weak self] active in
                 if active { self?.model.refreshOutputPresence() }
                 self?.setActivity(.hovering, active: active)

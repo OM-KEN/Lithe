@@ -45,6 +45,28 @@ enum OutputNaming {
         }
     }
 
+    static func isCompressedOutputName(_ url: URL) -> Bool {
+        let stem = url.deletingPathExtension().lastPathComponent
+        let marker = "-Lithed"
+        guard let range = stem.range(of: marker, options: .backwards),
+              range.lowerBound > stem.startIndex else {
+            return false
+        }
+        let trailing = stem[range.upperBound...]
+        if trailing.isEmpty {
+            return true
+        }
+        guard trailing.first == "-" else { return false }
+        let numberPart = trailing.dropFirst()
+        guard !numberPart.isEmpty,
+              numberPart.allSatisfy(\.isASCII),
+              let number = Int(numberPart),
+              number >= 2 else {
+            return false
+        }
+        return true
+    }
+
     static func restoredURL(
         originalURL: URL,
         fileExists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }

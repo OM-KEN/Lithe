@@ -467,6 +467,45 @@ extension View {
     }
 }
 
+struct LitheMenuIconView: View {
+    var pointSize: CGFloat = 34
+
+    var body: some View {
+        if let image = LitheMenuIconLoader.templateImage {
+            Image(nsImage: image)
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
+                .frame(width: pointSize, height: pointSize)
+        } else {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: pointSize * 0.82, weight: .light))
+        }
+    }
+}
+
+private enum LitheMenuIconLoader {
+    static let templateImage: NSImage? = loadTemplateImage()
+
+    private static func loadTemplateImage() -> NSImage? {
+        let candidates: [URL?] = [
+            Bundle.main.url(forResource: "LitheMenuIcon", withExtension: "pdf"),
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("FinderSyncExtension/LitheMenuIcon.pdf"),
+        ]
+        for case let url? in candidates {
+            guard FileManager.default.fileExists(atPath: url.path),
+                  let image = NSImage(contentsOf: url) else {
+                continue
+            }
+            image.isTemplate = true
+            return image
+        }
+        return nil
+    }
+}
+
 struct LitheLogoMarkView: View {
     var pointSize: CGFloat = 32
     @Environment(\.colorScheme) private var colorScheme
