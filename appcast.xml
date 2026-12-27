@@ -1,0 +1,39 @@
+<?xml version="1.0" standalone="yes"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Lithe</title>
+        <link>https://github.com/OM-KEN/Lithe/releases</link>
+        <language>zh-Hans</language>
+        <item>
+            <title>1.5.1</title>
+            <pubDate>Sun, 27 Dec 2026 21:01:25 +0800</pubDate>
+            <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.5.1</link>
+            <sparkle:version>1.5.1</sparkle:version>
+            <sparkle:shortVersionString>1.5.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# Lithe 1.5.1
+
+## 新功能
+
+- **应用内自动更新**：内置 Sparkle 自动更新体验，支持检查更新、查看更新说明、应用内下载与一键安装重启；从本版本之后的升级将支持增量更新。更新重启后会自动打开「关于」页确认当前版本。
+
+## 改进与修复
+
+- **访达右键扩展自动同步**：修复安装或覆盖新版本后「用 Lithe 压缩」右键入口丢失、需要手动关闭再重新开启开关的问题；启动时自动清理残留重复注册并同步最新扩展，同时尊重你主动关闭的偏好设置。
+
+安装时请打开 DMG，将 Lithe 拖入“应用程序”并替换旧版本。如果 macOS 首次打开时显示提示，请右键 Lithe 并选择“打开”。
+
+## What's New
+
+- **Built-in automatic updates**: Powered by Sparkle for in-app update checks, release notes, downloading, and one-click install and relaunch, with incremental updates for releases going forward. After an update relaunches Lithe, it opens directly to the **About** tab.
+
+## Improvements & Fixes
+
+- **Automatic Finder context menu refresh**: Fixed an issue where the **Compress with Lithe** Finder menu item disappeared after installing or replacing a newer version until toggled off and back on. Lithe now cleans up stale duplicate registrations and refreshes the extension automatically on launch while respecting manual opt-out.
+
+Open the DMG, drag Lithe into Applications, and replace the previous version. If macOS shows a warning on first launch, right-click Lithe and choose **Open**.
+]]></description>
+            <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.1/Lithe-1.5.1.dmg" length="12865846" type="application/octet-stream" sparkle:edSignature="OusPQMIpCIvB9gSbK+7LEBOophhaCgXwbnf33c1Nu1hO/yozs2rirtnkANNEiNM3DL1W3ySusn+ril6Z9thNAQ=="/>
+        </item>
+    </channel>
+</rss>
