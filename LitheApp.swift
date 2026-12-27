@@ -241,10 +241,10 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
         isPresentingFinderExtensionPrompt = true
         let alert = NSAlert()
         alert.alertStyle = .informational
-        alert.messageText = "在访达右键菜单中添加「用 Lithe 压缩」？"
-        alert.informativeText = "开启后，在访达中选中支持的图片右键即可直接压缩。可在设置中关闭。"
-        alert.addButton(withTitle: "开启")
-        alert.addButton(withTitle: "暂不")
+        alert.messageText = L10n.tr("finder.prompt.title", fallback: "在访达右键菜单中添加「用 Lithe 压缩」？")
+        alert.informativeText = L10n.tr("finder.prompt.body", fallback: "开启后，在访达中选中支持的图片右键即可直接压缩。可在设置中关闭。")
+        alert.addButton(withTitle: L10n.tr("common.enable", fallback: "开启"))
+        alert.addButton(withTitle: L10n.tr("common.notNow", fallback: "暂不"))
         alert.beginSheetModal(for: window) { [weak self] response in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -272,15 +272,16 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
                     case let .needsManualEnablement(detail):
                         self.presentManualFinderExtensionAlert(
                             on: window,
-                            message: "未能自动开启访达扩展",
-                            detail: detail.map { "\($0)\n\n请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。" }
-                                ?? "请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。"
+                            message: L10n.tr("finder.prompt.manualTitle", fallback: "未能自动开启访达扩展"),
+                            detail: detail.map {
+                                L10n.fmt("finder.prompt.manualBodyWithDetail", fallback: "%@\n\n请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。", $0)
+                            } ?? L10n.tr("finder.prompt.manualBody", fallback: "请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。")
                         )
                     case let .failed(message):
                         self.presentManualFinderExtensionAlert(
                             on: window,
-                            message: "开启访达扩展失败",
-                            detail: "\(message)\n\n你也可以在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动开启。"
+                            message: L10n.tr("finder.prompt.failedTitle", fallback: "开启访达扩展失败"),
+                            detail: L10n.fmt("finder.prompt.failedBody", fallback: "%@\n\n你也可以在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动开启。", message)
                         )
                     }
                 }
@@ -297,8 +298,8 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
         alert.alertStyle = .informational
         alert.messageText = message
         alert.informativeText = detail
-        alert.addButton(withTitle: "打开系统设置")
-        alert.addButton(withTitle: "好")
+        alert.addButton(withTitle: L10n.tr("finder.action.openSystemSettings", fallback: "打开系统设置"))
+        alert.addButton(withTitle: L10n.tr("common.ok", fallback: "好"))
         alert.beginSheetModal(for: window) { response in
             if response == .alertFirstButtonReturn {
                 Task { @MainActor in

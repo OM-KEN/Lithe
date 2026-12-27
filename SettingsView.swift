@@ -12,9 +12,9 @@ enum LitheSettingsTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .general: "通用"
-        case .resize: "调整尺寸"
-        case .about: "关于"
+        case .general: L10n.tr("settings.tab.general", fallback: "通用")
+        case .resize: L10n.tr("settings.tab.resize", fallback: "调整尺寸")
+        case .about: L10n.tr("settings.tab.about", fallback: "关于")
         }
     }
 
@@ -92,7 +92,14 @@ enum LitheAIOnboardingPrompt {
         let setupGuidePath = "\(normalizedPath)/Contents/Resources/AI/ai-setup.md"
         let cliPath = "\(normalizedPath)/Contents/Helpers/lithe"
         let skillPath = "\(normalizedPath)/Contents/Resources/AI/SKILL.md"
-        return "请先阅读本机内置的 Lithe AI 接入指南 \"\(setupGuidePath)\"（如需查看最新客户端路径说明可补充参考 \(onlineSetupGuideURL)），并结合你当前运行的环境，帮我配置本机的 Lithe（可执行文件：\"\(cliPath)\"，Skill 文件：\"\(skillPath)\"），让你以后压缩或缩放本地 JPG/PNG 图片时直接调用它。"
+        return L10n.fmt(
+            "settings.ai.prompt",
+            fallback: "请先阅读本机内置的 Lithe AI 接入指南 \"%@\"（如需查看最新客户端路径说明可补充参考 %@），并结合你当前运行的环境，帮我配置本机的 Lithe（可执行文件：\"%@\"，Skill 文件：\"%@\"），让你以后压缩或缩放本地 JPG/PNG 图片时直接调用它。",
+            setupGuidePath,
+            onlineSetupGuideURL,
+            cliPath,
+            skillPath
+        )
     }
 }
 
@@ -111,9 +118,9 @@ struct LitheGeneralSettingsTab: View {
 
     var body: some View {
         Form {
-            Section("完成后") {
-                Toggle("把压缩结果复制到剪贴板", isOn: $autoCopyResults)
-                Toggle("把原图移到废纸篓", isOn: Binding(
+            Section(L10n.tr("settings.general.afterCompletion", fallback: "完成后")) {
+                Toggle(L10n.tr("settings.general.autoCopy", fallback: "把压缩结果复制到剪贴板"), isOn: $autoCopyResults)
+                Toggle(L10n.tr("settings.general.autoTrash", fallback: "把原图移到废纸篓"), isOn: Binding(
                     get: { autoTrashOriginals },
                     set: { value in
                         if value, !confirmationSeen {
@@ -123,21 +130,21 @@ struct LitheGeneralSettingsTab: View {
                         }
                     }
                 ))
-                Picker("结果窗口自动关闭", selection: $autoCloseInterval) {
-                    Text("10 秒").tag(10.0)
-                    Text("30 秒").tag(30.0)
-                    Text("永不").tag(0.0)
+                Picker(L10n.tr("settings.general.autoClose", fallback: "结果窗口自动关闭"), selection: $autoCloseInterval) {
+                    Text(L10n.tr("settings.general.autoClose.10s", fallback: "10 秒")).tag(10.0)
+                    Text(L10n.tr("settings.general.autoClose.30s", fallback: "30 秒")).tag(30.0)
+                    Text(L10n.tr("settings.general.autoClose.never", fallback: "永不")).tag(0.0)
                 }
             }
 
-            Section("输出位置") {
-                LabeledContent("保存位置") {
+            Section(L10n.tr("settings.general.outputLocation", fallback: "输出位置")) {
+                LabeledContent(L10n.tr("settings.general.saveLocation", fallback: "保存位置")) {
                     Menu {
                         Button {
                             fixedOutputDirectory = ""
                         } label: {
                             HStack {
-                                Text("与原图相同")
+                                Text(L10n.tr("settings.general.sameAsOriginal", fallback: "与原图相同"))
                                 if fixedOutputDirectory.isEmpty {
                                     Image(systemName: "checkmark")
                                 }
@@ -154,10 +161,10 @@ struct LitheGeneralSettingsTab: View {
                             }
                         }
                         Divider()
-                        Button("选择文件夹…") { chooseOutputDirectory() }
+                        Button(L10n.tr("settings.general.chooseFolder", fallback: "选择文件夹…")) { chooseOutputDirectory() }
                     } label: {
                         Label(
-                            fixedOutputDirectory.isEmpty ? "与原图相同" : outputDirectoryDisplayName,
+                            fixedOutputDirectory.isEmpty ? L10n.tr("settings.general.sameAsOriginal", fallback: "与原图相同") : outputDirectoryDisplayName,
                             systemImage: fixedOutputDirectory.isEmpty ? "doc.on.doc" : "folder"
                         )
                     }
@@ -172,7 +179,7 @@ struct LitheGeneralSettingsTab: View {
                             .truncationMode(.middle)
                             .help(fixedOutputDirectory)
                         Spacer()
-                        Button("在 Finder 中显示") {
+                        Button(L10n.tr("common.showInFinder", fallback: "在 Finder 中显示")) {
                             NSWorkspace.shared.activateFileViewerSelecting([
                                 URL(fileURLWithPath: fixedOutputDirectory, isDirectory: true)
                             ])
@@ -183,9 +190,9 @@ struct LitheGeneralSettingsTab: View {
                 }
             }
 
-            Section("访达") {
+            Section(L10n.tr("settings.general.finder", fallback: "访达")) {
                 Toggle(
-                    "在右键菜单显示「用 Lithe 压缩」",
+                    L10n.tr("settings.general.finder.toggle", fallback: "在右键菜单显示「用 Lithe 压缩」"),
                     isOn: Binding(
                         get: { finderExtensionState.status.isEnabled },
                         set: { finderExtensionState.setEnabled($0) }
@@ -202,7 +209,7 @@ struct LitheGeneralSettingsTab: View {
                             .fixedSize(horizontal: false, vertical: true)
 
                         if finderExtensionState.needsManualSetup || isFinderExtensionError {
-                            Button("打开系统设置…") {
+                            Button(L10n.tr("settings.general.finder.openSettings", fallback: "打开系统设置…")) {
                                 FinderExtensionManager.shared.openSystemSettings()
                             }
                             .buttonStyle(.link)
@@ -212,25 +219,27 @@ struct LitheGeneralSettingsTab: View {
                 }
             }
 
-            Section("AI 与命令行") {
+            Section(L10n.tr("settings.general.aiCLI", fallback: "AI 与命令行")) {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 12) {
-                        Text("接入配置")
+                        Text(L10n.tr("settings.general.aiCLI.setup", fallback: "接入配置"))
                         Spacer()
                         Button {
                             copyAIPrompt()
                         } label: {
                             Label(
-                                didCopyAIPrompt ? "已复制" : "复制配置提示词",
+                                didCopyAIPrompt
+                                    ? L10n.tr("settings.general.aiCLI.copied", fallback: "已复制")
+                                    : L10n.tr("settings.general.aiCLI.copyPrompt", fallback: "复制配置提示词"),
                                 systemImage: didCopyAIPrompt ? "checkmark" : "doc.on.doc"
                             )
                             .labelStyle(.titleAndIcon)
                         }
                         .fixedSize()
-                        .help("复制包含当前 Lithe 路径的 AI 配置提示词")
+                        .help(L10n.tr("settings.general.aiCLI.copyPrompt.help", fallback: "复制包含当前 Lithe 路径的 AI 配置提示词"))
                     }
 
-                    Text("将提示词发送给 AI 助手，让它直接使用 Lithe。")
+                    Text(L10n.tr("settings.general.aiCLI.description", fallback: "将提示词发送给 AI 助手，让它直接使用 Lithe。"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -261,14 +270,14 @@ struct LitheGeneralSettingsTab: View {
         .onDisappear {
             resetCopyFeedback()
         }
-        .alert("自动移到废纸篓", isPresented: $showingTrashConfirmation) {
-            Button("取消", role: .cancel) { autoTrashOriginals = false }
-            Button("开启") {
+        .alert(L10n.tr("settings.general.autoTrash.alertTitle", fallback: "自动移到废纸篓"), isPresented: $showingTrashConfirmation) {
+            Button(L10n.tr("common.cancel", fallback: "取消"), role: .cancel) { autoTrashOriginals = false }
+            Button(L10n.tr("common.enable", fallback: "开启")) {
                 confirmationSeen = true
                 autoTrashOriginals = true
             }
         } message: {
-            Text("压缩成功后，原图会移到系统废纸篓。你可以在结果窗口当前会话内撤销。")
+            Text(L10n.tr("settings.general.autoTrash.alertBody", fallback: "压缩成功后，原图会移到系统废纸篓。你可以在结果窗口当前会话内撤销。"))
         }
     }
 
@@ -329,9 +338,9 @@ struct LitheGeneralSettingsTab: View {
         case .enabled, .disabled, .notRegistered:
             return nil
         case .unavailable:
-            return "当前构建未包含访达扩展插件。"
+            return L10n.tr("settings.general.finder.unavailable", fallback: "当前构建未包含访达扩展插件。")
         case let .error(message):
-            return "无法读取访达扩展状态：\(message)"
+            return L10n.fmt("settings.general.finder.statusError", fallback: "无法读取访达扩展状态：%@", message)
         }
     }
 }
@@ -361,7 +370,7 @@ struct LitheResizeSettingsTab: View {
         Form {
             Section {
                 HStack(spacing: 10) {
-                    Toggle("宽度 (w) ≥", isOn: $reminderWidthEnabled)
+                    Toggle(L10n.tr("settings.resize.widthAtLeast", fallback: "宽度 (w) ≥"), isOn: $reminderWidthEnabled)
                         .toggleStyle(.checkbox)
                     Spacer()
                     TextField("", text: $widthThresholdText, prompt: Text("3000"))
@@ -386,7 +395,7 @@ struct LitheResizeSettingsTab: View {
                 }
 
                 HStack(spacing: 10) {
-                    Toggle("高度 (h) ≥", isOn: $reminderHeightEnabled)
+                    Toggle(L10n.tr("settings.resize.heightAtLeast", fallback: "高度 (h) ≥"), isOn: $reminderHeightEnabled)
                         .toggleStyle(.checkbox)
                     Spacer()
                     TextField("", text: $heightThresholdText, prompt: Text("3000"))
@@ -411,7 +420,7 @@ struct LitheResizeSettingsTab: View {
                 }
 
                 HStack(spacing: 10) {
-                    Toggle("文件体积 ≥", isOn: $reminderFileSizeEnabled)
+                    Toggle(L10n.tr("settings.resize.fileSizeAtLeast", fallback: "文件体积 ≥"), isOn: $reminderFileSizeEnabled)
                         .toggleStyle(.checkbox)
                     Spacer()
                     TextField("", text: $fileSizeThresholdText, prompt: Text("2"))
@@ -435,15 +444,15 @@ struct LitheResizeSettingsTab: View {
                         .opacity(reminderFileSizeEnabled ? 1 : 0.45)
                 }
             } header: {
-                Text("尺寸提醒")
+                Text(L10n.tr("settings.resize.reminders.header", fallback: "尺寸提醒"))
             } footer: {
-                Text("满足任一条件时，在图片上直接显示尺寸，提醒你按需缩小。")
+                Text(L10n.tr("settings.resize.reminders.footer", fallback: "满足任一条件时，在图片上直接显示尺寸，提醒你按需缩小。"))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("快捷选项") {
+            Section(L10n.tr("settings.resize.presets.header", fallback: "快捷选项")) {
                 ForEach(Array(presets.enumerated()), id: \.element.id) { index, preset in
                     HStack(spacing: 8) {
                         Image(systemName: "line.3.horizontal")
@@ -451,7 +460,7 @@ struct LitheResizeSettingsTab: View {
                             .foregroundStyle(.tertiary)
                             .frame(width: 16, height: 22)
                             .contentShape(Rectangle())
-                            .help("拖动调整顺序")
+                            .help(L10n.tr("settings.resize.presets.dragHelp", fallback: "拖动调整顺序"))
                             .onDrag {
                                 draggedPresetID = preset.id
                                 return NSItemProvider(object: preset.id.uuidString as NSString)
@@ -467,7 +476,7 @@ struct LitheResizeSettingsTab: View {
                         }
                         .labelsHidden()
                         .fixedSize()
-                        .frame(width: 108, alignment: .leading)
+                        .frame(minWidth: 108, alignment: .leading)
 
                         TextField(
                             "",
@@ -500,8 +509,8 @@ struct LitheResizeSettingsTab: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(index == 0)
-                            .help("上移")
-                            .accessibilityLabel("上移")
+                            .help(L10n.tr("settings.resize.presets.moveUp", fallback: "上移"))
+                            .accessibilityLabel(L10n.tr("settings.resize.presets.moveUp", fallback: "上移"))
 
                             Button {
                                 movePreset(from: index, by: 1)
@@ -512,8 +521,8 @@ struct LitheResizeSettingsTab: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(index >= presets.count - 1)
-                            .help("下移")
-                            .accessibilityLabel("下移")
+                            .help(L10n.tr("settings.resize.presets.moveDown", fallback: "下移"))
+                            .accessibilityLabel(L10n.tr("settings.resize.presets.moveDown", fallback: "下移"))
 
                             Button {
                                 removePreset(id: preset.id)
@@ -524,8 +533,8 @@ struct LitheResizeSettingsTab: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(presets.count <= ResizePresetItem.minimumCount)
-                            .help("删除选项")
-                            .accessibilityLabel("删除选项")
+                            .help(L10n.tr("settings.resize.presets.remove", fallback: "删除选项"))
+                            .accessibilityLabel(L10n.tr("settings.resize.presets.remove", fallback: "删除选项"))
                         }
                     }
                     .opacity(draggedPresetID == preset.id ? 0.55 : 1)
@@ -544,7 +553,7 @@ struct LitheResizeSettingsTab: View {
                     Button {
                         addPreset()
                     } label: {
-                        Label("添加选项", systemImage: "plus")
+                        Label(L10n.tr("settings.resize.presets.add", fallback: "添加选项"), systemImage: "plus")
                     }
                     .controlSize(.small)
                     .disabled(presets.count >= ResizePresetItem.maximumCount)
@@ -732,7 +741,7 @@ struct LitheAboutSettingsTab: View {
                     Text("Lithe")
                         .font(.title2.weight(.semibold))
                     HStack(spacing: 4) {
-                        Text("版本")
+                        Text(L10n.tr("settings.about.version", fallback: "版本"))
                         Text(verbatim: LitheAppVersion.currentString)
                             .monospacedDigit()
                     }
@@ -745,7 +754,7 @@ struct LitheAboutSettingsTab: View {
             .padding(.bottom, 4)
 
             Form {
-                Section("软件更新") {
+                Section(L10n.tr("settings.about.updates", fallback: "软件更新")) {
                     HStack(spacing: 8) {
                         Image(systemName: updateStatusSymbol)
                             .foregroundStyle(updateStatusColor)
@@ -760,12 +769,12 @@ struct LitheAboutSettingsTab: View {
                     }
 
                     if !updateService.usesSparkle, let release = updateService.availableRelease {
-                        Button("前往 GitHub 更新") {
+                        Button(L10n.tr("settings.about.updates.openGitHub", fallback: "前往 GitHub 更新")) {
                             NSWorkspace.shared.open(release.pageURL)
                         }
                     }
 
-                    Toggle("更新提醒", isOn: Binding(
+                    Toggle(L10n.tr("settings.about.updates.reminders", fallback: "更新提醒"), isOn: Binding(
                         get: { automaticUpdateRemindersEnabled },
                         set: { enabled in
                             automaticUpdateRemindersEnabled = enabled
@@ -774,7 +783,7 @@ struct LitheAboutSettingsTab: View {
                     ))
 
                     if updateService.usesSparkle {
-                        Toggle("自动下载并准备更新", isOn: Binding(
+                        Toggle(L10n.tr("settings.about.updates.autoDownload", fallback: "自动下载并准备更新"), isOn: Binding(
                             get: { updateService.automaticallyDownloadsUpdates },
                             set: { enabled in
                                 updateService.setAutomaticallyDownloadsUpdates(enabled)
@@ -783,14 +792,14 @@ struct LitheAboutSettingsTab: View {
                     }
                 }
 
-                Section("支持与反馈") {
+                Section(L10n.tr("settings.about.support", fallback: "支持与反馈")) {
                     Button {
                         showFeedbackOptions = true
                     } label: {
                         HStack {
-                            Label("问题反馈…", systemImage: "exclamationmark.bubble")
+                            Label(L10n.tr("settings.about.feedback", fallback: "问题反馈…"), systemImage: "exclamationmark.bubble")
                             Spacer()
-                            Text("邮件或 GitHub")
+                            Text(L10n.tr("settings.about.feedbackChannels", fallback: "邮件或 GitHub"))
                                 .foregroundStyle(.secondary)
                         }
                         .contentShape(Rectangle())
@@ -798,16 +807,16 @@ struct LitheAboutSettingsTab: View {
                     .buttonStyle(.plain)
                 }
 
-                Section("许可与声明") {
-                    LabeledContent("文档") {
+                Section(L10n.tr("settings.about.legal", fallback: "许可与声明")) {
+                    LabeledContent(L10n.tr("settings.about.documents", fallback: "文档")) {
                         HStack(spacing: 8) {
-                            Button("查看许可证") { openResource(name: "LICENSE", fileExtension: nil) }
-                            Button("第三方声明") {
+                            Button(L10n.tr("settings.about.license", fallback: "查看许可证")) { openResource(name: "LICENSE", fileExtension: nil) }
+                            Button(L10n.tr("settings.about.notices", fallback: "第三方声明")) {
                                 openResource(name: "THIRD_PARTY_NOTICES", fileExtension: "md")
                             }
                         }
                     }
-                    Text("GPL-3.0-or-later · 本软件不提供任何担保")
+                    Text(L10n.tr("settings.about.warranty", fallback: "GPL-3.0-or-later · 本软件不提供任何担保"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -827,24 +836,24 @@ struct LitheAboutSettingsTab: View {
             onLayoutChange()
         }
         .confirmationDialog(
-            "选择反馈方式",
+            L10n.tr("settings.about.feedback.dialogTitle", fallback: "选择反馈方式"),
             isPresented: $showFeedbackOptions,
             titleVisibility: .visible
         ) {
-            Button("发送邮件") { openFeedbackEmail() }
-            Button("提交 GitHub Issue") { openGitHubFeedback() }
-            Button("取消", role: .cancel) {}
+            Button(L10n.tr("settings.about.feedback.email", fallback: "发送邮件")) { openFeedbackEmail() }
+            Button(L10n.tr("settings.about.feedback.github", fallback: "提交 GitHub Issue")) { openGitHubFeedback() }
+            Button(L10n.tr("common.cancel", fallback: "取消"), role: .cancel) {}
         } message: {
-            Text("邮件适合不便公开的信息；GitHub Issue 适合公开追踪的问题和建议。")
+            Text(L10n.tr("settings.about.feedback.dialogMessage", fallback: "邮件适合不便公开的信息；GitHub Issue 适合公开追踪的问题和建议。"))
         }
         .alert(
-            "无法打开反馈渠道",
+            L10n.tr("settings.about.feedback.errorTitle", fallback: "无法打开反馈渠道"),
             isPresented: Binding(
                 get: { feedbackOpenErrorMessage != nil },
                 set: { if !$0 { feedbackOpenErrorMessage = nil } }
             )
         ) {
-            Button("好", role: .cancel) {}
+            Button(L10n.tr("common.ok", fallback: "好"), role: .cancel) {}
         } message: {
             Text(verbatim: feedbackOpenErrorMessage ?? "")
         }
@@ -852,38 +861,38 @@ struct LitheAboutSettingsTab: View {
 
     private var updateActionButtonTitle: String {
         if updateService.status == .checking {
-            return "正在检查…"
+            return L10n.tr("settings.about.updates.checkingShort", fallback: "正在检查…")
         }
         if updateService.usesSparkle, updateService.availableRelease != nil {
-            return "查看更新"
+            return L10n.tr("update.action.view", fallback: "查看更新")
         }
-        return "检查更新"
+        return L10n.tr("settings.about.updates.check", fallback: "检查更新")
     }
 
     private var updateStatusText: String {
         switch updateService.status {
         case .idle:
             if let lastCheck = updateService.lastUpdateCheckDate {
-                return "上次检查：\(Self.formatLastCheckDate(lastCheck))"
+                return L10n.fmt("settings.about.updates.lastChecked", fallback: "上次检查：%@", Self.formatLastCheckDate(lastCheck))
             }
-            return "尚未检查更新"
+            return L10n.tr("settings.about.updates.neverChecked", fallback: "尚未检查更新")
         case .checking:
-            return "正在检查更新…"
+            return L10n.tr("settings.about.updates.checking", fallback: "正在检查更新…")
         case .upToDate:
             if let lastCheck = updateService.lastUpdateCheckDate {
-                return "上次检查：\(Self.formatLastCheckDate(lastCheck))"
+                return L10n.fmt("settings.about.updates.lastChecked", fallback: "上次检查：%@", Self.formatLastCheckDate(lastCheck))
             }
-            return "已是最新版本"
+            return L10n.tr("settings.about.updates.upToDate", fallback: "已是最新版本")
         case .noStableRelease:
-            return "当前没有稳定版本"
+            return L10n.tr("settings.about.updates.noStableRelease", fallback: "当前没有稳定版本")
         case let .updateAvailable(version):
-            return "发现新版本 \(version.description)"
+            return L10n.fmt("update.important.version", fallback: "发现新版本 %@", version.description)
         case let .manualFailure(message):
-            return "检查更新失败：\(message)"
+            return L10n.fmt("settings.about.updates.failed", fallback: "检查更新失败：%@", message)
         }
     }
 
-    static func formatLastCheckDate(_ date: Date, locale: Locale = Locale(identifier: "zh_Hans_CN")) -> String {
+    static func formatLastCheckDate(_ date: Date, locale: Locale = L10n.activeLocale) -> String {
         let formatter = DateFormatter()
         formatter.locale = locale
         formatter.dateStyle = .medium
@@ -915,14 +924,14 @@ struct LitheAboutSettingsTab: View {
         let environment = FeedbackEnvironment.current(appVersion: LitheAppVersion.currentString)
         guard let url = FeedbackSupport.emailURL(for: environment),
               NSWorkspace.shared.open(url) else {
-            feedbackOpenErrorMessage = "无法打开邮件应用，请手动发送至 \(FeedbackSupport.recipient)。"
+            feedbackOpenErrorMessage = L10n.fmt("settings.about.feedback.emailError", fallback: "无法打开邮件应用，请手动发送至 %@。", FeedbackSupport.recipient)
             return
         }
     }
 
     private func openGitHubFeedback() {
         guard NSWorkspace.shared.open(FeedbackSupport.githubIssueChooserURL) else {
-            feedbackOpenErrorMessage = "无法打开 GitHub，请稍后重试。"
+            feedbackOpenErrorMessage = L10n.tr("settings.about.feedback.githubError", fallback: "无法打开 GitHub，请稍后重试。")
             return
         }
     }

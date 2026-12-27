@@ -16,10 +16,14 @@ enum ToolRunnerError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case let .unavailable(name): "未内嵌压缩工具：\(name)"
-        case let .failed(name, code, stderr): "\(name) 失败（\(code)）：\(stderr)"
-        case let .timedOut(name): "\(name) 执行超时"
-        case let .cancelled(name): "\(name) 已取消"
+        case let .unavailable(name):
+            L10n.fmt("error.tool.unavailable", fallback: "未内嵌压缩工具：%@", name)
+        case let .failed(name, code, stderr):
+            L10n.fmt("error.tool.failed", fallback: "%@ 失败（%d）：%@", name, code, stderr)
+        case let .timedOut(name):
+            L10n.fmt("error.tool.timedOut", fallback: "%@ 执行超时", name)
+        case let .cancelled(name):
+            L10n.fmt("error.tool.cancelled", fallback: "%@ 已取消", name)
         }
     }
 }

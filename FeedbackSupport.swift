@@ -32,30 +32,36 @@ enum FeedbackSupport {
     )!
 
     static func emailURL(for environment: FeedbackEnvironment) -> URL? {
-        let subject = "[Lithe][问题反馈] v\(environment.appVersion)"
-        let body = """
-        请在下方描述问题或建议：
+        let subject = L10n.fmt("feedback.email.subject", fallback: "[Lithe][问题反馈] v%@", environment.appVersion)
+        let body = L10n.fmt(
+            "feedback.email.body",
+            fallback: """
+            请在下方描述问题或建议：
 
-        【问题描述】
-
-
-        【复现步骤（如适用）】
-        1.
-        2.
-
-        【预期结果】
+            【问题描述】
 
 
-        【补充信息】
+            【复现步骤（如适用）】
+            1.
+            2.
+
+            【预期结果】
 
 
-        ---
-        以下信息由 Lithe 自动生成：
-        Lithe 版本：\(environment.appVersion)
-        macOS 版本：\(environment.macOSVersion)
-        芯片架构：\(environment.architecture)
-        不包含图片内容、文件路径、设置或日志。
-        """
+            【补充信息】
+
+
+            ---
+            以下信息由 Lithe 自动生成：
+            Lithe 版本：%@
+            macOS 版本：%@
+            芯片架构：%@
+            不包含图片内容、文件路径、设置或日志。
+            """,
+            environment.appVersion,
+            environment.macOSVersion,
+            environment.architecture
+        )
 
         var components = URLComponents()
         components.scheme = "mailto"

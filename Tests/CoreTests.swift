@@ -119,6 +119,7 @@ struct CoreTests {
         panelDropIntakeClassifiesSupportedDuplicatesAndUnsupportedFiles()
         try finderExtensionReconcileCleansDuplicatesAndReloadsSafely()
         try sparkleConfigurationAndPostUpdateDetectionWork()
+        try localizationBundlesHaveParityMatchingSpecifiersAndResolve()
         print("CoreTests: PASS")
     }
 
@@ -5859,6 +5860,126 @@ struct CoreTests {
         relaunchedNewApp.stopForTesting()
         lateManualOpen.stopForTesting()
         sameVersionOpen.stopForTesting()
+    }
+
+    private static func localizationBundlesHaveParityMatchingSpecifiersAndResolve() throws {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        let languages = ["zh-Hans", "zh-Hant", "en"]
+        let specRegex = try NSRegularExpression(
+            pattern: #"%(?:%|(?:\d+\$)?[-+# 0]*\d*(?:\.\d+)?(?:ll|l|h|hh|z|t|j)?[@dDuUxXoOfeEgGcCsSp])"#
+        )
+
+        func extractSpecifiers(from value: String) -> [String] {
+            let range = NSRange(value.startIndex..<value.endIndex, in: value)
+            return specRegex.matches(in: value, range: range).compactMap { match in
+                guard let swiftRange = Range(match.range, in: value) else { return nil }
+                let token = String(value[swiftRange])
+                return token == "%%" ? nil : token
+            }
+        }
+
+        func verifyTables(baseDirectory: URL, label: String) {
+            for tableName in ["Localizable.strings", "InfoPlist.strings"] {
+                var dicts: [String: [String: String]] = [:]
+                for lang in languages {
+                    let fileURL = baseDirectory
+                        .appendingPathComponent("\(lang).lproj", isDirectory: true)
+                        .appendingPathComponent(tableName)
+                    expect(
+                        FileManager.default.fileExists(atPath: fileURL.path),
+                        "\(label) \(lang).lproj/\(tableName) exists"
+                    )
+                    guard let raw = NSDictionary(contentsOf: fileURL) as? [String: String] else {
+                        expect(false, "\(label) \(lang).lproj/\(tableName) parses as [String: String]")
+                        return
+                    }
+                    expect(!raw.isEmpty, "\(label) \(lang).lproj/\(tableName) is non-empty")
+                    for (key, value) in raw {
+                        expect(!value.isEmpty, "\(label) \(lang).lproj/\(tableName) value for \(key) is non-empty")
+                    }
+                    dicts[lang] = raw
+                }
+                let baselineKeys = Set(dicts["zh-Hans"]!.keys)
+                for lang in ["zh-Hant", "en"] {
+                    let otherKeys = Set(dicts[lang]!.keys)
+                    expect(
+                        otherKeys == baselineKeys,
+                        "\(label) \(tableName) has 100% key parity for \(lang)"
+                    )
+                }
+                for key in baselineKeys.sorted() {
+                    let baseSpecs = extractSpecifiers(from: dicts["zh-Hans"]![key]!)
+                    for lang in ["zh-Hant", "en"] {
+                        let otherSpecs = extractSpecifiers(from: dicts[lang]![key]!)
+                        expect(
+                            otherSpecs == baseSpecs,
+                            "\(label) \(tableName) format specifiers match for \(key) in \(lang)"
+                        )
+                    }
+                }
+            }
+        }
+
+        let appL10nDir = root.appendingPathComponent("Resources", isDirectory: true)
+        let extL10nDir = root.appendingPathComponent("FinderSyncExtension/Resources", isDirectory: true)
+        verifyTables(baseDirectory: appL10nDir, label: "App")
+        verifyTables(baseDirectory: extL10nDir, label: "FinderSyncExtension")
+
+        // Verify Info.plist CFBundleLocalizations declarations
+        for plistRel in ["Info.plist", "FinderSyncExtension/Info.plist"] {
+            let plistURL = root.appendingPathComponent(plistRel)
+            let plist = NSDictionary(contentsOf: plistURL) as? [String: Any]
+            let declared = plist?["CFBundleLocalizations"] as? [String]
+            expect(
+                declared == languages,
+                "\(plistRel) declares CFBundleLocalizations = \(languages)"
+            )
+        }
+
+        // Verify L10n resolves strings from each .lproj bundle directly (including formatting)
+        let zhHansBundle = Bundle(url: appL10nDir.appendingPathComponent("zh-Hans.lproj", isDirectory: true))!
+        let zhHantBundle = Bundle(url: appL10nDir.appendingPathComponent("zh-Hant.lproj", isDirectory: true))!
+        let enBundle = Bundle(url: appL10nDir.appendingPathComponent("en.lproj", isDirectory: true))!
+
+        L10n.withBundle(zhHansBundle) {
+            expect(L10n.tr("result.dock.inspect", fallback: "") == "对照检查", "zh-Hans dock inspect label")
+            expect(L10n.tr("settings.tab.general", fallback: "") == "通用", "zh-Hans general tab")
+            expect(L10n.fmt("session.summary", fallback: "", 3, 42) == "3 张图片 · 共减少 42%", "zh-Hans summary format")
+        }
+        L10n.withBundle(zhHantBundle) {
+            expect(L10n.tr("result.dock.inspect", fallback: "") == "對照檢查", "zh-Hant dock inspect label")
+            expect(L10n.tr("settings.tab.general", fallback: "") == "一般", "zh-Hant general tab")
+            expect(L10n.tr("result.dock.trash", fallback: "") == "刪除原圖", "zh-Hant trash label")
+            expect(L10n.tr("settings.general.autoCopy", fallback: "").contains("剪貼簿"), "zh-Hant uses 剪貼簿")
+            expect(L10n.tr("settings.general.autoTrash", fallback: "").contains("垃圾桶"), "zh-Hant uses 垃圾桶")
+            expect(L10n.fmt("session.summary", fallback: "", 3, 42) == "3 張圖片 · 共減少 42%", "zh-Hant summary format")
+        }
+        L10n.withBundle(enBundle) {
+            expect(L10n.tr("result.dock.inspect", fallback: "") == "Inspect", "en dock inspect label")
+            expect(L10n.tr("result.dock.reveal", fallback: "") == "Reveal", "en dock reveal label")
+            expect(L10n.tr("result.dock.zipAll", fallback: "") == "Zip All", "en dock zip all label")
+            expect(L10n.tr("result.dock.trash", fallback: "") == "Trash", "en dock trash label")
+            expect(L10n.tr("settings.tab.general", fallback: "") == "General", "en general tab")
+            expect(L10n.fmt("session.summary", fallback: "", 3, 42) == "3 image(s) · 42% smaller", "en summary format")
+        }
+
+        // Verify FinderSyncExtension menu title resolves cleanly per locale
+        let expectedExtTitles: [String: String] = [
+            "zh-Hans": "用 Lithe 压缩",
+            "zh-Hant": "使用 Lithe 壓縮",
+            "en": "Compress with Lithe",
+        ]
+        for (lang, expected) in expectedExtTitles {
+            let bundle = Bundle(url: extL10nDir.appendingPathComponent("\(lang).lproj", isDirectory: true))!
+            let title = bundle.localizedString(forKey: "finder.menu.compress", value: "", table: nil)
+            expect(title == expected, "FinderSyncExtension \(lang) menu title matches \(expected)")
+        }
+
+        // Verify fallback still works cleanly when no Localizable.strings exists (e.g. CLI helper)
+        expect(
+            L10n.tr("result.dock.inspect", fallback: "对照检查") == "对照检查",
+            "L10n returns fallback outside app bundle"
+        )
     }
 }
 

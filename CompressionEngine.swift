@@ -14,12 +14,18 @@ enum CompressionEngineError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .unsupportedFormat: "仅支持静态 JPG、JPEG 和 PNG"
-        case .animatedPNG: "暂不支持动态 PNG"
-        case .decodeFailed: "图片无法解码"
-        case let .encodeFailed(format): "无法生成 \(format.displayName)"
-        case let .validationFailed(reason): "图片验证失败：\(reason)"
-        case .cancelled: "压缩已取消"
+        case .unsupportedFormat:
+            L10n.tr("error.engine.unsupportedFormat", fallback: "仅支持静态 JPG、JPEG 和 PNG")
+        case .animatedPNG:
+            L10n.tr("error.engine.animatedPNG", fallback: "暂不支持动态 PNG")
+        case .decodeFailed:
+            L10n.tr("error.engine.decodeFailed", fallback: "图片无法解码")
+        case let .encodeFailed(format):
+            L10n.fmt("error.engine.encodeFailed", fallback: "无法生成 %@", format.displayName)
+        case let .validationFailed(reason):
+            L10n.fmt("error.engine.validationFailed", fallback: "图片验证失败：%@", reason)
+        case .cancelled:
+            L10n.tr("error.engine.cancelled", fallback: "压缩已取消")
         }
     }
 }
@@ -129,7 +135,7 @@ enum JPEGChromaSubsamplingDetector {
 enum ImageResizer {
     static func resize(_ decoded: DecodedImage, to targetSize: ImagePixelSize) throws -> DecodedImage {
         guard targetSize.isValid else {
-            throw CompressionEngineError.validationFailed("目标尺寸无效")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.invalidTargetSize", fallback: "目标尺寸无效"))
         }
         if decoded.image.width == targetSize.width, decoded.image.height == targetSize.height {
             return decoded
@@ -167,7 +173,7 @@ enum ImageResizer {
             bitmapInfo: bitmapInfo
         )
         guard let context else {
-            throw CompressionEngineError.validationFailed("无法创建缩放画布")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.resizeCanvasFailed", fallback: "无法创建缩放画布"))
         }
         context.interpolationQuality = .high
         context.clear(CGRect(x: 0, y: 0, width: targetSize.width, height: targetSize.height))
@@ -176,7 +182,7 @@ enum ImageResizer {
             in: CGRect(x: 0, y: 0, width: targetSize.width, height: targetSize.height)
         )
         guard let resizedImage = context.makeImage() else {
-            throw CompressionEngineError.validationFailed("图片缩放失败")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.resizeFailed", fallback: "图片缩放失败"))
         }
         return DecodedImage(
             image: resizedImage,
@@ -293,7 +299,7 @@ enum PNGRenderingMetadataRestorer {
     private static func chunks(in data: Data) throws -> [Chunk] {
         guard data.count >= signature.count,
               data.prefix(signature.count) == signature else {
-            throw CompressionEngineError.validationFailed("PNG 签名无效")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.invalidPNGSignature", fallback: "PNG 签名无效"))
         }
         var chunks: [Chunk] = []
         var offset = signature.count
@@ -305,14 +311,14 @@ enum PNGRenderingMetadataRestorer {
                     data: data[(offset + 4) ..< (offset + 8)],
                     encoding: .ascii
                   ) else {
-                throw CompressionEngineError.validationFailed("PNG 数据块无效")
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.invalidPNGChunk", fallback: "PNG 数据块无效"))
             }
             chunks.append(Chunk(type: type, range: offset ..< end))
             offset = end
             if type == "IEND" { break }
         }
         guard chunks.last?.type == "IEND", offset == data.count else {
-            throw CompressionEngineError.validationFailed("PNG 数据不完整")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.incompletePNG", fallback: "PNG 数据不完整"))
         }
         return chunks
     }
@@ -810,7 +816,7 @@ final class CompressionEngine: @unchecked Sendable {
                     }
                 } catch {
                     try propagateCancellation(error)
-                    candidateFailures.append("JPEG 无损优化：\(error.localizedDescription)")
+                    candidateFailures.append(L10n.fmt("error.engine.jpegLosslessFailed", fallback: "JPEG 无损优化：%@", error.localizedDescription))
                 }
             }
             guard !candidates.isEmpty else {
@@ -951,7 +957,7 @@ final class CompressionEngine: @unchecked Sendable {
         let isResized = targetPixelSize != nil
         let decoded = try targetPixelSize.map { try ImageResizer.resize(rawDecoded, to: $0) } ?? rawDecoded
         if format == .jpeg, decoded.hasTransparency {
-            throw CompressionEngineError.validationFailed("透明图片不能转为 JPEG")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.transparentToJPEG", fallback: "透明图片不能转为 JPEG"))
         }
         let toolInputURL = try toolInputIfNeeded(
             decoded: decoded,
@@ -989,7 +995,7 @@ final class CompressionEngine: @unchecked Sendable {
 
         let rawDecoded = try ImageDecoder.decode(snapshotURL)
         guard rawDecoded.format == .png else {
-            throw CompressionEngineError.validationFailed("只有 PNG 可以准备调色板候选")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.palettePNGOnly", fallback: "只有 PNG 可以准备调色板候选"))
         }
         let targetPixelSize = resize?.targetSize(for: rawDecoded.pixelSize)
         let isResized = targetPixelSize != nil
@@ -1009,7 +1015,7 @@ final class CompressionEngine: @unchecked Sendable {
             isResized: isResized,
             fileStore: fileStore
         ) else {
-            throw CompressionEngineError.validationFailed("缺少规范化工具输入")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.missingNormalizedInput", fallback: "缺少规范化工具输入"))
         }
         var candidates: [CompressionCandidate] = []
         var failures: [String] = []
@@ -1029,13 +1035,15 @@ final class CompressionEngine: @unchecked Sendable {
                 ))
             } catch {
                 try propagateCancellation(error)
-                failures.append("\(maximumColors) 色探测：\(error.localizedDescription)")
+                failures.append(L10n.fmt("error.engine.paletteProbeFailed", fallback: "%lld 色探测：%@", maximumColors, error.localizedDescription))
             }
         }
         try throwIfCancelled(operation)
         guard !candidates.isEmpty else {
             throw CompressionEngineError.validationFailed(
-                failures.isEmpty ? "没有生成新的 PNG 候选" : failures.joined(separator: "；")
+                failures.isEmpty
+                    ? L10n.tr("error.engine.noNewPNGCandidate", fallback: "没有生成新的 PNG 候选")
+                    : failures.joined(separator: L10n.tr("common.listSeparator", fallback: "；"))
             )
         }
         return candidates
@@ -1148,7 +1156,7 @@ final class CompressionEngine: @unchecked Sendable {
                 ))
             } catch {
                 try propagateCancellation(error)
-                failures.append("PNG 无损优化：\(error.localizedDescription)")
+                failures.append(L10n.fmt("error.engine.pngLosslessFailed", fallback: "PNG 无损优化：%@", error.localizedDescription))
             }
         }
         return CandidateBranchResult(
@@ -1218,7 +1226,7 @@ final class CompressionEngine: @unchecked Sendable {
             || (format == .jpeg && toolRunner.bundledTool(named: "cjpegli") != nil) {
             do {
                 guard let toolInputURL else {
-                    throw CompressionEngineError.validationFailed("缺少规范化工具输入")
+                    throw CompressionEngineError.validationFailed(L10n.tr("error.engine.missingNormalizedInput", fallback: "缺少规范化工具输入"))
                 }
                 switch format {
                 case .png:
@@ -1333,7 +1341,7 @@ final class CompressionEngine: @unchecked Sendable {
             operation: operation
         )
         guard encoded else {
-            throw CompressionEngineError.validationFailed("pngquant 或 OxiPNG 编码失败")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.pngToolsFailed", fallback: "pngquant 或 OxiPNG 编码失败"))
         }
         return try validatedCandidate(
             decoded: decoded,
@@ -1355,39 +1363,39 @@ final class CompressionEngine: @unchecked Sendable {
     ) throws -> CompressionCandidate {
         let candidateDecoded = try ImageDecoder.decode(outputURL)
         guard candidateDecoded.format == format else {
-            throw CompressionEngineError.validationFailed("格式与扩展名不一致")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.formatMismatch", fallback: "格式与扩展名不一致"))
         }
         guard candidateDecoded.image.width == decoded.image.width,
               candidateDecoded.image.height == decoded.image.height else {
-            throw CompressionEngineError.validationFailed("像素尺寸发生变化")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.dimensionsChanged", fallback: "像素尺寸发生变化"))
         }
         if decoded.hasTransparency, !candidateDecoded.hasTransparency {
-            throw CompressionEngineError.validationFailed("透明区域丢失")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.transparencyLost", fallback: "透明区域丢失"))
         }
         guard candidateDecoded.sourceOrientation == 1 else {
-            throw CompressionEngineError.validationFailed("输出方向未规范化")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.orientationNotNormalized", fallback: "输出方向未规范化"))
         }
         if decoded.hasEmbeddedICCProfile {
             if decoded.isStandardSRGB {
                 let preservesEmbeddedProfile = candidateDecoded.hasEmbeddedICCProfile
                     && candidateDecoded.iccProfile != nil
                 guard preservesEmbeddedProfile || candidateDecoded.isStandardSRGB else {
-                    throw CompressionEngineError.validationFailed("ICC 色彩配置丢失")
+                    throw CompressionEngineError.validationFailed(L10n.tr("error.engine.iccLost", fallback: "ICC 色彩配置丢失"))
                 }
             } else {
                 guard candidateDecoded.hasEmbeddedICCProfile,
                       candidateDecoded.iccProfile != nil else {
-                    throw CompressionEngineError.validationFailed("ICC 色彩配置丢失")
+                    throw CompressionEngineError.validationFailed(L10n.tr("error.engine.iccLost", fallback: "ICC 色彩配置丢失"))
                 }
             }
         }
         if let sourceDPI = decoded.dpiWidth,
            candidateDecoded.dpiWidth.map({ abs(sourceDPI - $0) > 0.5 }) != false {
-            throw CompressionEngineError.validationFailed("水平像素密度发生变化")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.dpiXChanged", fallback: "水平像素密度发生变化"))
         }
         if let sourceDPI = decoded.dpiHeight,
            candidateDecoded.dpiHeight.map({ abs(sourceDPI - $0) > 0.5 }) != false {
-            throw CompressionEngineError.validationFailed("垂直像素密度发生变化")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.dpiYChanged", fallback: "垂直像素密度发生变化"))
         }
         let score = StructuralSimilarity.score(
             reference: decoded.image,
@@ -1793,7 +1801,7 @@ enum JPEGMetadataSanitizer {
     ) throws {
         let bytes = [UInt8](try Data(contentsOf: url, options: [.mappedIfSafe]))
         guard bytes.count >= 4, bytes[0] == 0xff, bytes[1] == 0xd8 else {
-            throw CompressionEngineError.validationFailed("JPEG 标记无效")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.invalidJPEGMarker", fallback: "JPEG 标记无效"))
         }
 
         let replacementJFIF = makeJFIF(dpiWidth: dpiWidth, dpiHeight: dpiHeight)
@@ -1803,11 +1811,11 @@ enum JPEGMetadataSanitizer {
         while cursor < bytes.count {
             let markerStart = cursor
             guard bytes[cursor] == 0xff else {
-                throw CompressionEngineError.validationFailed("JPEG 标记边界无效")
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.invalidJPEGMarkerBoundary", fallback: "JPEG 标记边界无效"))
             }
             while cursor < bytes.count, bytes[cursor] == 0xff { cursor += 1 }
             guard cursor < bytes.count else {
-                throw CompressionEngineError.validationFailed("JPEG 标记不完整")
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.incompleteJPEGMarker", fallback: "JPEG 标记不完整"))
             }
             let marker = bytes[cursor]
             cursor += 1
@@ -1823,11 +1831,11 @@ enum JPEGMetadataSanitizer {
             }
 
             guard cursor + 1 < bytes.count else {
-                throw CompressionEngineError.validationFailed("JPEG 段长度缺失")
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.missingJPEGSegmentLength", fallback: "JPEG 段长度缺失"))
             }
             let length = Int(bytes[cursor]) << 8 | Int(bytes[cursor + 1])
             guard length >= 2, cursor + length <= bytes.count else {
-                throw CompressionEngineError.validationFailed("JPEG 段长度无效")
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.invalidJPEGSegmentLength", fallback: "JPEG 段长度无效"))
             }
             let segmentEnd = cursor + length
             if marker == 0xda {
@@ -1845,7 +1853,7 @@ enum JPEGMetadataSanitizer {
         }
 
         guard cursor == bytes.count else {
-            throw CompressionEngineError.validationFailed("JPEG 数据不完整")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.incompleteJPEG", fallback: "JPEG 数据不完整"))
         }
         try Data(output).write(to: url, options: .atomic)
     }

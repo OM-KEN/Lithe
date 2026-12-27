@@ -158,7 +158,7 @@ final class SessionCoordinator: @unchecked Sendable {
             return standardized
         }
         guard !supported.isEmpty else {
-            model.bannerMessage = "仅支持本地 JPG、JPEG 和静态 PNG 文件"
+            model.bannerMessage = L10n.tr("session.banner.supportedFormatsOnly", fallback: "仅支持本地 JPG、JPEG 和静态 PNG 文件")
             model.bannerUndoAction = nil
             showPanel()
             resetAutoCloseTimer()
@@ -574,7 +574,7 @@ final class SessionCoordinator: @unchecked Sendable {
         guard let item = model.item(id: id),
               let url = accessibleURL(for: item) else { return }
         LithePasteboard.write(fileURLs: [url], requestID: UUID())
-        model.bannerMessage = "已复制到剪贴板"
+        model.bannerMessage = L10n.tr("session.banner.copied", fallback: "已复制到剪贴板")
         model.bannerUndoAction = nil
         resetAutoCloseTimer()
     }
@@ -1007,7 +1007,7 @@ final class SessionCoordinator: @unchecked Sendable {
             resultBytes: candidate.byteCount,
             isResized: isResized
         ) else {
-            throw CompressionEngineError.validationFailed("重新压缩结果并未小于原图")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.recompress.notSmaller", fallback: "重新压缩结果并未小于原图"))
         }
     }
 
@@ -1021,7 +1021,7 @@ final class SessionCoordinator: @unchecked Sendable {
             resultBytes: candidate.byteCount,
             isResized: isResized
         ) else {
-            throw CompressionEngineError.validationFailed("所选结果并未小于原图")
+            throw CompressionEngineError.validationFailed(L10n.tr("error.selection.notSmaller", fallback: "所选结果并未小于原图"))
         }
     }
 
@@ -1226,7 +1226,7 @@ final class SessionCoordinator: @unchecked Sendable {
             }
         }
         if publication.preservedOldOutput {
-            model.bannerMessage = "旧输出已被修改，因此已保留"
+            model.bannerMessage = L10n.tr("session.banner.oldOutputPreserved", fallback: "旧输出已被修改，因此已保留")
             model.bannerUndoAction = nil
         }
         needsClipboardRefreshAfterRecompression = true
@@ -1282,7 +1282,7 @@ final class SessionCoordinator: @unchecked Sendable {
             }
         }
         if preservedOldOutput {
-            model.bannerMessage = "旧输出已被修改，因此已保留"
+            model.bannerMessage = L10n.tr("session.banner.oldOutputPreserved", fallback: "旧输出已被修改，因此已保留")
             model.bannerUndoAction = nil
         }
         needsClipboardRefreshAfterRecompression = true
@@ -1360,7 +1360,7 @@ final class SessionCoordinator: @unchecked Sendable {
             }
         }
         if publication.preservedOldOutput {
-            model.bannerMessage = "旧输出已被修改，因此已保留"
+            model.bannerMessage = L10n.tr("session.banner.oldOutputPreserved", fallback: "旧输出已被修改，因此已保留")
             model.bannerUndoAction = nil
         }
         needsClipboardRefreshAfterRecompression = true
@@ -1458,7 +1458,7 @@ final class SessionCoordinator: @unchecked Sendable {
                     MainActor.assumeIsolated {
                         self.model.zipItems.append(SessionZipItem(artifact: artifact))
                         self.model.activities.remove(.zipping)
-                        self.model.bannerMessage = "已打包 \(packedCount) 张图片"
+                        self.model.bannerMessage = L10n.fmt("session.banner.zippedCount", fallback: "已打包 %lld 张图片", packedCount)
                         self.model.bannerUndoAction = .zip(artifact.id)
                         if UserDefaults.standard.bool(forKey: LitheDefaults.autoCopyResults) {
                             LithePasteboard.write(fileURLs: [published], requestID: UUID())
@@ -1471,7 +1471,7 @@ final class SessionCoordinator: @unchecked Sendable {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         self.model.activities.remove(.zipping)
-                        self.model.bannerMessage = "ZIP 失败：\(error.localizedDescription)"
+                        self.model.bannerMessage = L10n.fmt("session.banner.zipFailed", fallback: "ZIP 失败：%@", error.localizedDescription)
                         self.model.bannerUndoAction = nil
                         self.showPanel()
                         self.resetAutoCloseTimer()
@@ -1503,7 +1503,7 @@ final class SessionCoordinator: @unchecked Sendable {
         let artifact = zipItem.artifact
         guard let expectedFingerprint = artifact.publishedFingerprint else {
             model.removeZipRecord(id: artifact.id)
-            model.bannerMessage = "无法校验压缩包，已仅移除记录"
+            model.bannerMessage = L10n.tr("session.banner.zipUnverifiable", fallback: "无法校验压缩包，已仅移除记录")
             model.bannerUndoAction = nil
             resetAutoCloseTimer()
             return
@@ -1525,19 +1525,19 @@ final class SessionCoordinator: @unchecked Sendable {
                     switch outcome {
                     case .removed:
                         self.model.removeZipRecord(id: artifact.id)
-                        self.model.bannerMessage = "已撤销打包"
+                        self.model.bannerMessage = L10n.tr("session.banner.zipUndone", fallback: "已撤销打包")
                         self.model.bannerUndoAction = nil
                         self.refreshClipboardAfterInspectorChange()
                     case .alreadyMissing:
                         self.model.removeZipRecord(id: artifact.id)
-                        self.model.bannerMessage = "压缩包已不存在，已移除记录"
+                        self.model.bannerMessage = L10n.tr("session.banner.zipMissing", fallback: "压缩包已不存在，已移除记录")
                         self.model.bannerUndoAction = nil
                         self.refreshClipboardAfterInspectorChange()
                     case .preservedChanged:
-                        self.model.bannerMessage = "压缩包已被修改，已保留文件"
+                        self.model.bannerMessage = L10n.tr("session.banner.zipPreservedChanged", fallback: "压缩包已被修改，已保留文件")
                         self.model.bannerUndoAction = nil
                     case .failed:
-                        self.model.bannerMessage = "撤销打包失败"
+                        self.model.bannerMessage = L10n.tr("session.banner.zipUndoFailed", fallback: "撤销打包失败")
                     }
                     self.showPanel()
                     self.resetAutoCloseTimer()
@@ -1571,7 +1571,7 @@ final class SessionCoordinator: @unchecked Sendable {
         }
         guard !candidates.isEmpty else {
             if !automatic {
-                model.bannerMessage = "没有可移到废纸篓的原图"
+                model.bannerMessage = L10n.tr("session.banner.noTrashable", fallback: "没有可移到废纸篓的原图")
                 model.bannerUndoAction = nil
             }
             return
@@ -1707,11 +1707,11 @@ final class SessionCoordinator: @unchecked Sendable {
         let skipped = max(0, requestedSourceCount - acceptedCount)
         let message: String?
         if !audit.unresolved.isEmpty {
-            message = "检测到文件变化；\(audit.unresolved.count) 个恢复失败，可点击撤销"
+            message = L10n.fmt("session.banner.trashUnresolved", fallback: "检测到文件变化；%lld 个恢复失败，可点击撤销", audit.unresolved.count)
         } else if audit.restoredChangedFiles > 0 {
-            message = "检测到文件变化，已安全恢复 \(audit.restoredChangedFiles) 个文件"
+            message = L10n.fmt("session.banner.trashRestoredChanged", fallback: "检测到文件变化，已安全恢复 %lld 个文件", audit.restoredChangedFiles)
         } else if let recycleError, acceptedCount == 0 {
-            message = "移到废纸篓失败：\(recycleError.localizedDescription)"
+            message = L10n.fmt("session.banner.trashFailed", fallback: "移到废纸篓失败：%@", recycleError.localizedDescription)
         } else {
             message = nil
         }
@@ -1739,11 +1739,11 @@ final class SessionCoordinator: @unchecked Sendable {
             model.bannerUndoAction = model.trashRecords.isEmpty ? nil : .trash
         } else if count > 0 {
             model.bannerMessage = skipped > 0
-                ? "已将 \(count) 个原文件移到废纸篓，跳过 \(skipped) 个"
-                : "已将 \(count) 个原文件移到废纸篓"
+                ? L10n.fmt("session.banner.trashedWithSkipped", fallback: "已将 %lld 个原文件移到废纸篓，跳过 %lld 个", count, skipped)
+                : L10n.fmt("session.banner.trashed", fallback: "已将 %lld 个原文件移到废纸篓", count)
             model.bannerUndoAction = model.trashRecords.isEmpty ? nil : .trash
         } else if !automatic, model.bannerMessage == nil {
-            model.bannerMessage = "原图或输出已变化，未执行操作"
+            model.bannerMessage = L10n.tr("session.banner.trashSkippedChanged", fallback: "原图或输出已变化，未执行操作")
             model.bannerUndoAction = nil
         }
         showPanel()
@@ -1757,10 +1757,10 @@ final class SessionCoordinator: @unchecked Sendable {
             if FileManager.default.fileExists(atPath: record.originalURL.path) {
                 model.activities.insert(.systemPanel)
                 let alert = NSAlert()
-                alert.messageText = "原位置已有同名文件"
-                alert.informativeText = "是否将 \(record.originalURL.lastPathComponent) 恢复为新名称？"
-                alert.addButton(withTitle: "恢复为新名称")
-                alert.addButton(withTitle: "取消")
+                alert.messageText = L10n.tr("alert.restoreConflict.title", fallback: "原位置已有同名文件")
+                alert.informativeText = L10n.fmt("alert.restoreConflict.body", fallback: "是否将 %@ 恢复为新名称？", record.originalURL.lastPathComponent)
+                alert.addButton(withTitle: L10n.tr("alert.restoreConflict.confirm", fallback: "恢复为新名称"))
+                alert.addButton(withTitle: L10n.tr("common.cancel", fallback: "取消"))
                 let response = alert.runModal()
                 model.activities.remove(.systemPanel)
                 guard response == .alertFirstButtonReturn else { continue }
@@ -1808,8 +1808,8 @@ final class SessionCoordinator: @unchecked Sendable {
                     self.model.trashRecords.removeAll { succeededSet.contains($0.id) }
                     self.model.activities.remove(.undoing)
                     self.model.bannerMessage = finalFailureCount == 0
-                        ? "已恢复 \(finalRestoredDestinations.count) 个原文件"
-                        : "已恢复 \(finalRestoredDestinations.count) 个，\(finalFailureCount) 个失败"
+                        ? L10n.fmt("session.banner.restored", fallback: "已恢复 %lld 个原文件", finalRestoredDestinations.count)
+                        : L10n.fmt("session.banner.restoredWithFailures", fallback: "已恢复 %lld 个，%lld 个失败", finalRestoredDestinations.count, finalFailureCount)
                     self.model.bannerUndoAction = self.model.trashRecords.isEmpty ? nil : .trash
                     self.showPanel()
                     self.resetAutoCloseTimer()
@@ -1821,9 +1821,9 @@ final class SessionCoordinator: @unchecked Sendable {
     private func requestClose() {
         if model.activities.contains(.trashing) || model.activities.contains(.undoing) {
             let alert = NSAlert()
-            alert.messageText = "文件操作正在进行"
-            alert.informativeText = "请等待废纸篓或恢复操作完成后再关闭。"
-            alert.addButton(withTitle: "好")
+            alert.messageText = L10n.tr("alert.fileOpInProgress.title", fallback: "文件操作正在进行")
+            alert.informativeText = L10n.tr("alert.fileOpInProgress.body", fallback: "请等待废纸篓或恢复操作完成后再关闭。")
+            alert.addButton(withTitle: L10n.tr("common.ok", fallback: "好"))
             alert.runModal()
             resetAutoCloseTimer()
             return
@@ -1831,10 +1831,10 @@ final class SessionCoordinator: @unchecked Sendable {
         if model.isBusy {
             model.activities.insert(.systemPanel)
             let alert = NSAlert()
-            alert.messageText = "停止任务并关闭？"
-            alert.informativeText = "尚未完成的压缩或文件操作会停止。已发布的文件不会删除。"
-            alert.addButton(withTitle: "停止并关闭")
-            alert.addButton(withTitle: "继续等待")
+            alert.messageText = L10n.tr("alert.stopAndClose.title", fallback: "停止任务并关闭？")
+            alert.informativeText = L10n.tr("alert.stopAndClose.body", fallback: "尚未完成的压缩或文件操作会停止。已发布的文件不会删除。")
+            alert.addButton(withTitle: L10n.tr("alert.stopAndClose.confirm", fallback: "停止并关闭"))
+            alert.addButton(withTitle: L10n.tr("alert.stopAndClose.cancel", fallback: "继续等待"))
             let response = alert.runModal()
             model.activities.remove(.systemPanel)
             guard response == .alertFirstButtonReturn else {

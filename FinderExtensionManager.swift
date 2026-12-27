@@ -541,7 +541,7 @@ final class FinderExtensionState {
                         case .needsManualEnablement:
                             self.status = .disabled
                             self.needsManualSetup = true
-                            self.message = "未能自动开启，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。"
+                            self.message = L10n.tr("finder.enable.manualHint", fallback: "未能自动开启，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中手动勾选 Lithe 访达扩展。")
                         case .unavailable:
                             self.status = .unavailable
                             self.needsManualSetup = false
@@ -549,7 +549,7 @@ final class FinderExtensionState {
                         case let .failed(errorMessage):
                             self.status = .error(errorMessage)
                             self.needsManualSetup = true
-                            self.message = "开启失败：\(errorMessage)"
+                            self.message = L10n.fmt("finder.enable.failed", fallback: "开启失败：%@", errorMessage)
                         }
                     }
                 }
@@ -563,7 +563,7 @@ final class FinderExtensionState {
                         self.status = latest
                         self.needsManualSetup = latest.isEnabled
                         self.message = latest.isEnabled
-                            ? "未能自动关闭，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中取消勾选。"
+                            ? L10n.tr("finder.disable.manualHint", fallback: "未能自动关闭，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中取消勾选。")
                             : nil
                     }
                 }

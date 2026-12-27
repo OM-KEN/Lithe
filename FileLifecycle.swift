@@ -14,13 +14,13 @@ enum FileLifecycleError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case let .insufficientTemporarySpace(required, available):
-            "临时空间不足（需要 \(required) 字节，可用 \(available) 字节）"
+            L10n.fmt("error.file.insufficientSpace", fallback: "临时空间不足（需要 %lld 字节，可用 %lld 字节）", required, available)
         case let .sourceMissing(url):
-            "找不到原文件：\(url.lastPathComponent)"
+            L10n.fmt("error.file.sourceMissing", fallback: "找不到原文件：%@", url.lastPathComponent)
         case let .destinationChanged(url):
-            "输出文件已被修改：\(url.lastPathComponent)"
+            L10n.fmt("error.file.destinationChanged", fallback: "输出文件已被修改：%@", url.lastPathComponent)
         case let .invalidFile(url):
-            "文件无效：\(url.lastPathComponent)"
+            L10n.fmt("error.file.invalidFile", fallback: "文件无效：%@", url.lastPathComponent)
         }
     }
 }

@@ -361,24 +361,24 @@ enum PanelDropIntakePolicy {
         var bannerMessage: String? {
             if compressibleURLs.isEmpty {
                 if !alreadyCompressedURLs.isEmpty, unsupportedURLs.isEmpty {
-                    return "图片已压缩"
+                    return L10n.tr("drop.banner.alreadyCompressed", fallback: "图片已压缩")
                 }
                 if alreadyCompressedURLs.isEmpty, !unsupportedURLs.isEmpty {
-                    return "不支持此格式"
+                    return L10n.tr("drop.banner.unsupportedFormat", fallback: "不支持此格式")
                 }
                 if !alreadyCompressedURLs.isEmpty, !unsupportedURLs.isEmpty {
-                    return "图片已压缩或格式不支持"
+                    return L10n.tr("drop.banner.compressedOrUnsupported", fallback: "图片已压缩或格式不支持")
                 }
                 return nil
             }
             if !alreadyCompressedURLs.isEmpty, !unsupportedURLs.isEmpty {
-                return "已跳过 \(alreadyCompressedURLs.count) 张已压缩图片、\(unsupportedURLs.count) 个不支持文件"
+                return L10n.fmt("drop.banner.skippedBoth", fallback: "已跳过 %lld 张已压缩图片、%lld 个不支持文件", alreadyCompressedURLs.count, unsupportedURLs.count)
             }
             if !alreadyCompressedURLs.isEmpty {
-                return "已跳过 \(alreadyCompressedURLs.count) 张已压缩图片"
+                return L10n.fmt("drop.banner.skippedCompressed", fallback: "已跳过 %lld 张已压缩图片", alreadyCompressedURLs.count)
             }
             if !unsupportedURLs.isEmpty {
-                return "已跳过 \(unsupportedURLs.count) 个不支持的文件"
+                return L10n.fmt("drop.banner.skippedUnsupported", fallback: "已跳过 %lld 个不支持的文件", unsupportedURLs.count)
             }
             return nil
         }
@@ -820,8 +820,8 @@ final class SessionModel {
         let percent = original > 0
             ? max(0, Int((Double(original - result) / Double(original) * 100).rounded()))
             : 0
-        var text = "\(count) 张图片 · 共减少 \(percent)%"
-        if failed > 0 { text += " · \(failed) 个失败" }
+        var text = L10n.fmt("session.summary", fallback: "%lld 张图片 · 共减少 %lld%%", count, percent)
+        if failed > 0 { text += L10n.fmt("session.summary.failedSuffix", fallback: " · %lld 个失败", failed) }
         return text
     }
 

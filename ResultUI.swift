@@ -690,7 +690,7 @@ struct ResultView: View {
                         .font(.system(size: 12))
                         .help(banner)
                     if let undoAction = model.bannerUndoAction {
-                        Button("撤销") { actions.undoBannerAction(undoAction) }
+                        Button(L10n.tr("common.undo", fallback: "撤销")) { actions.undoBannerAction(undoAction) }
                             .buttonStyle(.link)
                             .tint(SwissOptics.accent)
                             .font(.system(size: 12, weight: .semibold))
@@ -704,8 +704,8 @@ struct ResultView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.borderless)
-                    .help("关闭提示")
-                    .accessibilityLabel("关闭提示")
+                    .help(L10n.tr("result.banner.dismiss", fallback: "关闭提示"))
+                    .accessibilityLabel(L10n.tr("result.banner.dismiss", fallback: "关闭提示"))
                 }
                 .padding(.leading, 11)
                 .padding(.trailing, 8)
@@ -960,8 +960,8 @@ struct ResultView: View {
 
             HStack(spacing: 10) {
                 ResultHeaderLogoButton(diameter: 32, action: actions.openAbout)
-                    .help("关于 Lithe")
-                    .accessibilityLabel("关于 Lithe")
+                    .help(L10n.tr("result.header.about", fallback: "关于 Lithe"))
+                    .accessibilityLabel(L10n.tr("result.header.about", fallback: "关于 Lithe"))
 
                 Spacer(minLength: 4)
 
@@ -984,12 +984,12 @@ struct ResultView: View {
                         }
                         headerIconButton(
                             symbol: "gearshape",
-                            help: "设置",
+                            help: L10n.tr("result.header.settings", fallback: "设置"),
                             action: actions.openSettings
                         )
                         headerIconButton(
                             symbol: "xmark",
-                            help: "关闭",
+                            help: L10n.tr("common.close", fallback: "关闭"),
                             action: actions.close
                         )
                     }
@@ -1001,9 +1001,9 @@ struct ResultView: View {
 
     private var updateIndicatorHelpText: String {
         if let version = updateService.availableRelease?.version.description {
-            return "发现新版本 \(version)，点击查看更新"
+            return L10n.fmt("result.update.indicatorVersion", fallback: "发现新版本 %@，点击查看更新", version)
         }
-        return "发现新版本，点击查看更新"
+        return L10n.tr("result.update.indicator", fallback: "发现新版本，点击查看更新")
     }
 
     private var toolbar: some View {
@@ -1023,36 +1023,36 @@ struct ResultView: View {
         let packable = model.selectedOrAllEffectiveItems()
         let trashable = model.selectedOrAllTrashableItems()
         toolbarActionButton(
-            title: "对照检查",
+            title: L10n.tr("result.dock.inspect", fallback: "对照检查"),
             symbol: "rectangle.split.2x1",
-            help: "对照检查压缩前后 (空格)",
+            help: L10n.tr("result.dock.inspect.help", fallback: "对照检查压缩前后 (空格)"),
             variant: .primary,
             disabled: model.inspectableItems.isEmpty || isProcessing,
             action: actions.inspect
         )
         dockDivider
         toolbarActionButton(
-            title: "定位文件",
+            title: L10n.tr("result.dock.reveal", fallback: "定位文件"),
             symbol: "folder",
-            help: "在 Finder 中定位结果文件",
+            help: L10n.tr("result.dock.reveal.help", fallback: "在 Finder 中定位结果文件"),
             variant: .neutral,
             disabled: model.selectedOrAllPublishedURLs().isEmpty,
             action: actions.reveal
         )
         dockDivider
         toolbarActionButton(
-            title: "全部打包",
+            title: L10n.tr("result.dock.zipAll", fallback: "全部打包"),
             symbol: "archivebox",
-            help: "将结果全部打包为 ZIP",
+            help: L10n.tr("result.dock.zipAll.help", fallback: "将结果全部打包为 ZIP"),
             variant: .neutral,
             disabled: packable.isEmpty || packable.contains(where: \.isRecompressing),
             action: actions.zip
         )
         dockDivider
         toolbarActionButton(
-            title: "删除原图",
+            title: L10n.tr("result.dock.trash", fallback: "删除原图"),
             symbol: "trash",
-            help: "将全部成功项的原图移到废纸篓",
+            help: L10n.tr("result.dock.trash.help", fallback: "将全部成功项的原图移到废纸篓"),
             variant: .danger,
             disabled: trashable.isEmpty,
             role: .destructive,
@@ -1072,9 +1072,11 @@ struct ResultView: View {
         let resizeDisabled = resizable.isEmpty || isProcessing
 
         toolbarActionButton(
-            title: "调整尺寸",
+            title: L10n.tr("result.dock.resize", fallback: "调整尺寸"),
             symbol: "arrow.down.right.and.arrow.up.left",
-            help: isSingle ? "调整选中图片的尺寸" : "统一调整选中图片的尺寸",
+            help: isSingle
+                ? L10n.tr("result.dock.resize.helpSingle", fallback: "调整选中图片的尺寸")
+                : L10n.tr("result.dock.resize.helpMultiple", fallback: "统一调整选中图片的尺寸"),
             variant: .neutral,
             isActive: isAnySelectionResizePopoverActive,
             badgeCount: resizeDisabled ? nil : resizable.count,
@@ -1116,9 +1118,11 @@ struct ResultView: View {
         }
         dockDivider
         toolbarActionButton(
-            title: "打包",
+            title: L10n.tr("result.dock.zip", fallback: "打包"),
             symbol: "archivebox",
-            help: isSingle ? "将选中图片打包为 ZIP" : "将选中的 \(packable.count) 张图片打包为 ZIP",
+            help: isSingle
+                ? L10n.tr("result.dock.zip.helpSingle", fallback: "将选中图片打包为 ZIP")
+                : L10n.fmt("result.dock.zip.helpMultiple", fallback: "将选中的 %lld 张图片打包为 ZIP", packable.count),
             variant: .neutral,
             badgeCount: packDisabled ? nil : packable.count,
             disabled: packDisabled,
@@ -1126,9 +1130,11 @@ struct ResultView: View {
         )
         dockDivider
         toolbarActionButton(
-            title: "移除",
+            title: L10n.tr("result.dock.remove", fallback: "移除"),
             symbol: "xmark.circle",
-            help: isSingle ? "从结果中移除选中图片" : "从结果中移除选中的 \(removable.count) 张图片",
+            help: isSingle
+                ? L10n.tr("result.dock.remove.helpSingle", fallback: "从结果中移除选中图片")
+                : L10n.fmt("result.dock.remove.helpMultiple", fallback: "从结果中移除选中的 %lld 张图片", removable.count),
             variant: .neutral,
             badgeCount: removable.isEmpty ? nil : removable.count,
             disabled: removable.isEmpty,
@@ -1136,9 +1142,11 @@ struct ResultView: View {
         )
         dockDivider
         toolbarActionButton(
-            title: "删除原图",
+            title: L10n.tr("result.dock.trash", fallback: "删除原图"),
             symbol: "trash",
-            help: isSingle ? "将选中图片的原图移到废纸篓" : "将选中成功项的原图移到废纸篓",
+            help: isSingle
+                ? L10n.tr("result.dock.trash.helpSingle", fallback: "将选中图片的原图移到废纸篓")
+                : L10n.tr("result.dock.trash.helpMultiple", fallback: "将选中成功项的原图移到废纸篓"),
             variant: .danger,
             badgeCount: trashable.isEmpty ? nil : trashable.count,
             disabled: trashable.isEmpty,
@@ -1228,6 +1236,7 @@ struct ResultView: View {
                 Text(title)
                     .font(.system(size: 11.5, weight: variant == .primary || isActive ? .semibold : .medium))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
         }
         .buttonStyle(SwissDockActionButtonStyle(variant: variant, isActive: isActive, badgeCount: badgeCount))
@@ -1551,8 +1560,8 @@ private struct ResultImageCard: View {
                     }
                     .buttonStyle(.plain)
                     .onHover { isResizeButtonHovered = $0 }
-                    .help("调整尺寸")
-                    .accessibilityLabel("调整尺寸")
+                    .help(L10n.tr("result.dock.resize", fallback: "调整尺寸"))
+                    .accessibilityLabel(L10n.tr("result.dock.resize", fallback: "调整尺寸"))
                 }
             }
             .padding(.horizontal, 5)
@@ -1571,11 +1580,12 @@ private struct ResultImageCard: View {
             VStack(spacing: 3.5) {
                 Group {
                     if showHoverState, let resultBytes = item.resultByteCount {
-                        Text(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))
-                            .accessibilityLabel("压缩后大小 \(ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file))")
+                        let sizeText = ByteCountFormatter.string(fromByteCount: resultBytes, countStyle: .file)
+                        Text(sizeText)
+                            .accessibilityLabel(L10n.fmt("result.card.compressedSize.a11y", fallback: "压缩后大小 %@", sizeText))
                     } else if let percent = item.remainingPercent {
                         Text("\(percent)%")
-                            .accessibilityLabel("压缩后为原图的 \(percent)%")
+                            .accessibilityLabel(L10n.fmt("result.card.remainingPercent.a11y", fallback: "压缩后为原图的 %lld%%", percent))
                     }
                 }
                 .font(.system(size: 11.5, weight: .semibold))
@@ -1706,7 +1716,7 @@ private struct ResultImageCard: View {
             } else if item.generationFailureMessage != nil {
                 statusDie(
                     code: "ERR",
-                    label: "生成失败",
+                    label: L10n.tr("result.status.generationFailed", fallback: "生成失败"),
                     codeColor: SwissOptics.amber,
                     labelColor: SwissOptics.amber,
                     usesVeil: false
@@ -1714,7 +1724,7 @@ private struct ResultImageCard: View {
             } else {
                 statusDie(
                     code: "NO-OP",
-                    label: "无需压缩",
+                    label: L10n.tr("result.status.noBenefit", fallback: "无需压缩"),
                     codeColor: SwissOptics.inkTertiary,
                     labelColor: SwissOptics.inkSecondary,
                     usesVeil: true
@@ -1723,7 +1733,7 @@ private struct ResultImageCard: View {
         case .failed:
             statusDie(
                 code: "ERR",
-                label: "失败",
+                label: L10n.tr("result.status.failed", fallback: "失败"),
                 codeColor: SwissOptics.amber,
                 labelColor: SwissOptics.amber,
                 usesVeil: false
@@ -1732,7 +1742,7 @@ private struct ResultImageCard: View {
             if item.generationFailureMessage != nil {
                 statusDie(
                     code: "ERR",
-                    label: "生成失败",
+                    label: L10n.tr("result.status.generationFailed", fallback: "生成失败"),
                     codeColor: SwissOptics.amber,
                     labelColor: SwissOptics.amber,
                     usesVeil: false
@@ -1744,7 +1754,7 @@ private struct ResultImageCard: View {
             } else if !item.publishedOutputExists {
                 statusDie(
                     code: "GONE",
-                    label: "已移除",
+                    label: L10n.tr("result.status.removed", fallback: "已移除"),
                     codeColor: SwissOptics.inkTertiary,
                     labelColor: SwissOptics.inkSecondary,
                     usesVeil: false
@@ -1752,7 +1762,7 @@ private struct ResultImageCard: View {
             } else if item.reviewRecommended {
                 statusDie(
                     code: "CHK",
-                    label: "建议检查",
+                    label: L10n.tr("result.status.reviewRecommended", fallback: "建议检查"),
                     codeColor: SwissOptics.amber,
                     labelColor: SwissOptics.amber,
                     usesVeil: true
@@ -1784,6 +1794,9 @@ private struct ResultImageCard: View {
                 Text(label)
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(labelColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.horizontal, 6)
             }
         }
         .frame(width: 96, height: 96)
@@ -2152,7 +2165,7 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
         var addedPrimary = false
         if canInspect {
             let item = NSMenuItem(
-                title: "检查压缩前后",
+                title: L10n.tr("result.menu.inspect", fallback: "检查压缩前后"),
                 action: #selector(inspectRecord),
                 keyEquivalent: ""
             )
@@ -2163,7 +2176,7 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
         }
         if canReveal {
             let item = NSMenuItem(
-                title: "在 Finder 中显示",
+                title: L10n.tr("common.showInFinder", fallback: "在 Finder 中显示"),
                 action: #selector(revealRecord),
                 keyEquivalent: ""
             )
@@ -2174,7 +2187,7 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
         }
         if canCopy {
             let item = NSMenuItem(
-                title: "拷贝结果",
+                title: L10n.tr("result.menu.copyResult", fallback: "拷贝结果"),
                 action: #selector(copyRecord),
                 keyEquivalent: ""
             )
@@ -2188,7 +2201,7 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
             for preset in resizePresets {
                 let target = preset.option.targetSize(for: originalSize)
                 let title = target.map { "\(preset.label) · \($0.compactDisplayText)" }
-                    ?? "\(preset.label) · 大于原尺寸"
+                    ?? L10n.fmt("resize.preset.largerThanOriginal", fallback: "%@ · 大于原尺寸", preset.label)
                 let optionItem = NSMenuItem(
                     title: title,
                     action: target != nil ? #selector(applyResizePreset(_:)) : nil,
@@ -2205,7 +2218,7 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
             if appliedResize != nil {
                 submenu.addItem(.separator())
                 let restoreItem = NSMenuItem(
-                    title: "恢复原尺寸 · \(originalSize.compactDisplayText)",
+                    title: L10n.fmt("resize.menu.restoreOriginal", fallback: "恢复原尺寸 · %@", originalSize.compactDisplayText),
                     action: #selector(restoreOriginalSize),
                     keyEquivalent: ""
                 )
@@ -2214,7 +2227,7 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
             }
             submenu.addItem(.separator())
             let customItem = NSMenuItem(
-                title: "自定义…",
+                title: L10n.tr("resize.custom.ellipsis", fallback: "自定义…"),
                 action: #selector(openCustomResize),
                 keyEquivalent: ""
             )
@@ -2222,7 +2235,7 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
             customItem.target = self
             submenu.addItem(customItem)
 
-            let resizeMenuItem = NSMenuItem(title: "调整尺寸", action: nil, keyEquivalent: "")
+            let resizeMenuItem = NSMenuItem(title: L10n.tr("result.dock.resize", fallback: "调整尺寸"), action: nil, keyEquivalent: "")
             resizeMenuItem.image = NSImage(
                 systemSymbolName: "arrow.down.right.and.arrow.up.left",
                 accessibilityDescription: nil
@@ -2234,7 +2247,7 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
         if canRemove {
             if addedPrimary { menu.addItem(.separator()) }
             let item = NSMenuItem(
-                title: "从结果中移除",
+                title: L10n.tr("result.menu.remove", fallback: "从结果中移除"),
                 action: #selector(removeRecord),
                 keyEquivalent: ""
             )
@@ -2675,9 +2688,9 @@ private struct ZipResultCard: View {
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .onTapGesture(count: 2, perform: onReveal)
             .contextMenu {
-                Button("在 Finder 中显示", systemImage: "folder", action: onReveal)
+                Button(L10n.tr("common.showInFinder", fallback: "在 Finder 中显示"), systemImage: "folder", action: onReveal)
                 Divider()
-                Button("从结果中移除", systemImage: "xmark.circle", action: onRemove)
+                Button(L10n.tr("result.menu.remove", fallback: "从结果中移除"), systemImage: "xmark.circle", action: onRemove)
             }
             .onDrag {
                 DragActivityMonitor.shared.begin(onActivityChanged: onDragActivity)
@@ -2801,7 +2814,7 @@ private struct ResultDropOverlay: View {
                                     radius: 10
                                 )
 
-                            Text("松开以压缩图片")
+                            Text(L10n.tr("result.drop.title", fallback: "松开以压缩图片"))
                                 .font(.system(size: 18, weight: .semibold, design: .rounded))
                                 .foregroundStyle(primaryInk)
                                 .shadow(
@@ -2812,7 +2825,7 @@ private struct ResultDropOverlay: View {
                                     y: 1
                                 )
 
-                            Text("支持 JPG、PNG")
+                            Text(L10n.tr("result.drop.subtitle", fallback: "支持 JPG、PNG"))
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(secondaryInk)
                         }

@@ -52,6 +52,7 @@ verify_image() {
 mkdir -p .build/tests
 
 swiftc -parse-as-library \
+    Localization.swift \
     LitheModels.swift \
     FileLifecycle.swift \
     ToolRunner.swift \
@@ -86,6 +87,7 @@ swiftc -parse-as-library \
 
 swiftc \
     -O \
+    Localization.swift \
     LitheModels.swift \
     FileLifecycle.swift \
     ToolRunner.swift \

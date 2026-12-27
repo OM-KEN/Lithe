@@ -374,7 +374,7 @@ final class AppUpdateService: ObservableObject {
         }
         guard let httpResponse = response as? HTTPURLResponse else {
             recordSchedule(.failure)
-            if manual { status = .manualFailure("无效的服务器响应") }
+            if manual { status = .manualFailure(L10n.tr("update.error.invalidResponse", fallback: "无效的服务器响应")) }
             return
         }
 
@@ -388,13 +388,13 @@ final class AppUpdateService: ObservableObject {
         case .failure:
             recordSchedule(.failure)
             if manual {
-                status = .manualFailure("无法读取更新信息")
+                status = .manualFailure(L10n.tr("update.error.unreadable", fallback: "无法读取更新信息"))
             }
 
         case let .release(release):
             recordSchedule(.success)
             guard let currentVersion = currentVersionProvider() else {
-                if manual { status = .manualFailure("当前版本号无效") }
+                if manual { status = .manualFailure(L10n.tr("update.error.invalidVersion", fallback: "当前版本号无效")) }
                 return
             }
             if release.version > currentVersion {

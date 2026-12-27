@@ -94,11 +94,11 @@ private struct ImportantUpdatePrompt: View {
                     .foregroundStyle(SwissOptics.green)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("重要更新")
+                    Text(L10n.tr("update.important.title", fallback: "重要更新"))
                         .font(.title2.weight(.semibold))
-                    Text("发现新版本 \(release.version.description)")
+                    Text(L10n.fmt("update.important.version", fallback: "发现新版本 %@", release.version.description))
                     if notes.isEmpty {
-                        Text("此版本包含重要改进或修复，建议查看更新。")
+                        Text(L10n.tr("update.important.defaultNotes", fallback: "此版本包含重要改进或修复，建议查看更新。"))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -113,10 +113,10 @@ private struct ImportantUpdatePrompt: View {
             }
             HStack(spacing: 8) {
                 Spacer()
-                Button("稍后", action: onLater)
+                Button(L10n.tr("common.later", fallback: "稍后"), action: onLater)
                     .buttonStyle(.bordered)
                     .keyboardShortcut(.cancelAction)
-                Button("查看更新", action: onViewUpdate)
+                Button(L10n.tr("update.action.view", fallback: "查看更新"), action: onViewUpdate)
                     .buttonStyle(.borderedProminent)
                     .tint(SwissOptics.accent)
                     .keyboardShortcut(.defaultAction)

@@ -27,6 +27,9 @@ EXTENSION_SOURCE="FinderSyncExtension/FinderSync.swift"
 EXTENSION_PLIST="FinderSyncExtension/Info.plist"
 EXTENSION_ENTITLEMENTS="FinderSyncExtension/FinderSync.entitlements"
 EXTENSION_MENU_ICON="FinderSyncExtension/LitheMenuIcon.pdf"
+LOCALIZATIONS=(zh-Hans zh-Hant en)
+APP_L10N_DIR="Resources"
+EXTENSION_L10N_DIR="FinderSyncExtension/Resources"
 AI_SETUP_DOC="docs/ai-setup.md"
 AI_SKILL_DOC="skills/lithe/SKILL.md"
 VERSION=$(tr -d '[:space:]' < VERSION)
@@ -73,6 +76,7 @@ REQUIRED_LICENSES=(
 )
 
 SOURCES=(
+    Localization.swift
     LitheModels.swift
     FileLifecycle.swift
     ToolRunner.swift
@@ -95,6 +99,7 @@ SOURCES=(
 )
 
 HELPER_SOURCES=(
+    Localization.swift
     LitheModels.swift
     FileLifecycle.swift
     ToolRunner.swift
@@ -194,6 +199,14 @@ require_nonempty_file "$EXTENSION_SOURCE"
 require_nonempty_file "$EXTENSION_PLIST"
 require_nonempty_file "$EXTENSION_ENTITLEMENTS"
 require_nonempty_file "$EXTENSION_MENU_ICON"
+for lang in "${LOCALIZATIONS[@]}"; do
+    for table in Localizable.strings InfoPlist.strings; do
+        require_nonempty_file "$APP_L10N_DIR/$lang.lproj/$table"
+        plutil -lint "$APP_L10N_DIR/$lang.lproj/$table" >/dev/null
+        require_nonempty_file "$EXTENSION_L10N_DIR/$lang.lproj/$table"
+        plutil -lint "$EXTENSION_L10N_DIR/$lang.lproj/$table" >/dev/null
+    done
+done
 require_nonempty_file "$SPARKLE_FRAMEWORK_SRC/Versions/B/Sparkle"
 lipo "$SPARKLE_FRAMEWORK_SRC/Versions/B/Sparkle" -verify_arch arm64
 lipo "$SPARKLE_FRAMEWORK_SRC/Versions/B/Sparkle" -verify_arch x86_64
@@ -295,6 +308,12 @@ lipo "$APPEX_MACOS_DIR/$EXTENSION_NAME" -verify_arch x86_64
 
 cp "$EXTENSION_PLIST" "$APPEX_BUNDLE/Contents/Info.plist"
 cp "$EXTENSION_MENU_ICON" "$APPEX_RESOURCES_DIR/LitheMenuIcon.pdf"
+for lang in "${LOCALIZATIONS[@]}"; do
+    mkdir -p "$APPEX_RESOURCES_DIR/$lang.lproj"
+    for table in Localizable.strings InfoPlist.strings; do
+        cp "$EXTENSION_L10N_DIR/$lang.lproj/$table" "$APPEX_RESOURCES_DIR/$lang.lproj/$table"
+    done
+done
 plutil -replace CFBundleShortVersionString -string "$VERSION" "$APPEX_BUNDLE/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$VERSION" "$APPEX_BUNDLE/Contents/Info.plist"
 
@@ -302,6 +321,12 @@ cp Info.plist "$APP_BUNDLE/Contents/Info.plist"
 cp "$APP_ICON" "$RESOURCES_DIR/AppIcon.icns"
 cp "$LOGO_MARK" "$RESOURCES_DIR/LitheLogoMark.png"
 cp "$EXTENSION_MENU_ICON" "$RESOURCES_DIR/LitheMenuIcon.pdf"
+for lang in "${LOCALIZATIONS[@]}"; do
+    mkdir -p "$RESOURCES_DIR/$lang.lproj"
+    for table in Localizable.strings InfoPlist.strings; do
+        cp "$APP_L10N_DIR/$lang.lproj/$table" "$RESOURCES_DIR/$lang.lproj/$table"
+    done
+done
 rm -rf "$ACTOOL_OUT_DIR"
 mkdir -p "$ACTOOL_OUT_DIR"
 xcrun actool "$APP_ICON_BUNDLE" \
@@ -362,6 +387,18 @@ cmp -s "$LOGO_MARK" "$RESOURCES_DIR/LitheLogoMark.png"
 cmp -s "$EXTENSION_MENU_ICON" "$RESOURCES_DIR/LitheMenuIcon.pdf"
 require_nonempty_file "$RESOURCES_DIR/Assets.car"
 cmp -s "$EXTENSION_MENU_ICON" "$APPEX_RESOURCES_DIR/LitheMenuIcon.pdf"
+for lang in "${LOCALIZATIONS[@]}"; do
+    for table in Localizable.strings InfoPlist.strings; do
+        app_strings="$RESOURCES_DIR/$lang.lproj/$table"
+        ext_strings="$APPEX_RESOURCES_DIR/$lang.lproj/$table"
+        require_nonempty_file "$app_strings"
+        cmp -s "$APP_L10N_DIR/$lang.lproj/$table" "$app_strings"
+        plutil -lint "$app_strings" >/dev/null
+        require_nonempty_file "$ext_strings"
+        cmp -s "$EXTENSION_L10N_DIR/$lang.lproj/$table" "$ext_strings"
+        plutil -lint "$ext_strings" >/dev/null
+    done
+done
 cmp -s "$AI_SETUP_DOC" "$RESOURCES_DIR/AI/ai-setup.md"
 cmp -s "$AI_SKILL_DOC" "$RESOURCES_DIR/AI/SKILL.md"
 cmp -s CompressionAnimation.metal "$RESOURCES_DIR/CompressionAnimation.metal"

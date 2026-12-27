@@ -82,8 +82,9 @@ final class LitheFinderSync: FIFinderSync {
         }
 
         let menu = NSMenu(title: "")
+        let menuTitle = Self.localizedMenuTitle()
         let item = NSMenuItem(
-            title: "用 Lithe 压缩",
+            title: menuTitle,
             action: #selector(compressSelectedImages(_:)),
             keyEquivalent: ""
         )
@@ -255,18 +256,26 @@ final class LitheFinderSync: FIFinderSync {
             }
             if !image.representations.isEmpty {
                 image.isTemplate = true
-                image.accessibilityDescription = "用 Lithe 压缩"
+                image.accessibilityDescription = localizedMenuTitle()
                 return image
             }
         }
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         guard let image = NSImage(
             systemSymbolName: "arrow.down.right.and.arrow.up.left",
-            accessibilityDescription: "用 Lithe 压缩"
+            accessibilityDescription: localizedMenuTitle()
         )?.withSymbolConfiguration(config) else {
             return nil
         }
         image.isTemplate = true
         return image
+    }
+
+    private static func localizedMenuTitle() -> String {
+        Bundle(for: LitheFinderSync.self).localizedString(
+            forKey: "finder.menu.compress",
+            value: "用 Lithe 压缩",
+            table: nil
+        )
     }
 }

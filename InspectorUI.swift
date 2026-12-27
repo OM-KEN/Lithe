@@ -19,9 +19,9 @@ enum InspectorBackground: String, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .transparent: "透明"
-        case .black: "黑色"
-        case .white: "白色"
+        case .transparent: L10n.tr("inspector.bg.transparent", fallback: "透明")
+        case .black: L10n.tr("inspector.bg.black", fallback: "黑色")
+        case .white: L10n.tr("inspector.bg.white", fallback: "白色")
         }
     }
 }
@@ -71,7 +71,7 @@ final class InspectorWindowController: NSObject, NSWindowDelegate {
         )
         super.init()
         window.delegate = self
-        window.title = "检查压缩结果"
+        window.title = L10n.tr("inspector.window.title", fallback: "检查压缩结果")
         window.toolbarStyle = .unified
         window.minSize = NSSize(width: min(760, size.width), height: min(520, size.height))
         window.isReleasedWhenClosed = false
@@ -184,10 +184,10 @@ struct InspectorView: View {
                     inspectorDetail(item)
                 }
             } else {
-                ContentUnavailableView("没有可检查的图片", systemImage: "photo.badge.exclamationmark")
+                ContentUnavailableView(L10n.tr("inspector.empty", fallback: "没有可检查的图片"), systemImage: "photo.badge.exclamationmark")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
-                    .navigationTitle("检查压缩结果")
+                    .navigationTitle(L10n.tr("inspector.window.title", fallback: "检查压缩结果"))
                     .navigationSubtitle("")
             }
         }
@@ -341,12 +341,12 @@ struct InspectorView: View {
 
         var label: String {
             switch self {
-            case .processing: "正在重新压缩"
-            case .failed: "生成失败"
-            case .noBenefit: "无需压缩"
-            case .outputRemoved: "输出已移除"
-            case .reviewRecommended: "建议检查"
-            case .ready: "压缩成功"
+            case .processing: L10n.tr("inspector.sidebar.processing", fallback: "正在重新压缩")
+            case .failed: L10n.tr("result.status.generationFailed", fallback: "生成失败")
+            case .noBenefit: L10n.tr("result.status.noBenefit", fallback: "无需压缩")
+            case .outputRemoved: L10n.tr("inspector.sidebar.outputRemoved", fallback: "输出已移除")
+            case .reviewRecommended: L10n.tr("result.status.reviewRecommended", fallback: "建议检查")
+            case .ready: L10n.tr("inspector.sidebar.ready", fallback: "压缩成功")
             }
         }
     }
@@ -414,10 +414,10 @@ struct InspectorView: View {
         let name = item.sourceURL.lastPathComponent
         var tags = [status.label]
         if let appliedResize = item.appliedResize, let outputSize = item.outputPixelSize {
-            tags.append("已缩放 \(outputSize.compactDisplayText) (\(appliedResize.shortTitle))")
+            tags.append(L10n.fmt("inspector.sidebar.resizedTag", fallback: "已缩放 %@ (%@)", outputSize.compactDisplayText, appliedResize.shortTitle))
         }
-        if isVisited { tags.append("已查看") }
-        return "\(name)（\(tags.joined(separator: " · "))）"
+        if isVisited { tags.append(L10n.tr("inspector.sidebar.visited", fallback: "已查看")) }
+        return L10n.fmt("inspector.sidebar.tooltip", fallback: "%@（%@）", name, tags.joined(separator: " · "))
     }
 
     private var warningBadgeForeground: Color { SwissOptics.amber }
@@ -440,12 +440,12 @@ struct InspectorView: View {
         if item.reviewRecommended {
             ToolbarItem(placement: .automatic) {
                 reviewRecommendedBadge
-                    .help("存在更小结果，建议放大对比文字、边缘与渐变")
+                    .help(L10n.tr("inspector.reviewBadge.help", fallback: "存在更小结果，建议放大对比文字、边缘与渐变"))
             }
         }
 
         ToolbarItem(placement: .automatic) {
-            Picker("画布背景", selection: $background) {
+            Picker(L10n.tr("inspector.bg.title", fallback: "画布背景"), selection: $background) {
                 ForEach(InspectorBackground.allCases, id: \.self) { value in
                     Image(systemName: value.symbol)
                         .help(value.displayName)
@@ -456,23 +456,23 @@ struct InspectorView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 108)
-            .help("画布背景（透明 / 黑色 / 白色）")
+            .help(L10n.tr("inspector.bg.help", fallback: "画布背景（透明 / 黑色 / 白色）"))
         }
 
         ToolbarItemGroup(placement: .primaryAction) {
             Button {
                 viewportGroup.zoomOut()
             } label: {
-                Label("缩小", systemImage: "minus.magnifyingglass")
+                Label(L10n.tr("inspector.zoom.out", fallback: "缩小"), systemImage: "minus.magnifyingglass")
             }
-            .help("缩小 (⌘-)")
+            .help(L10n.tr("inspector.zoom.out.help", fallback: "缩小 (⌘-)"))
 
             Button {
                 viewportGroup.zoomIn()
             } label: {
-                Label("放大", systemImage: "plus.magnifyingglass")
+                Label(L10n.tr("inspector.zoom.in", fallback: "放大"), systemImage: "plus.magnifyingglass")
             }
-            .help("放大 (⌘+)")
+            .help(L10n.tr("inspector.zoom.in.help", fallback: "放大 (⌘+)"))
 
             Button {
                 viewportGroup.resetToActualSize()
@@ -482,14 +482,14 @@ struct InspectorView: View {
                     .monospacedDigit()
                     .frame(minWidth: 42)
             }
-            .help("按实际像素显示 100% (⌘0)")
+            .help(L10n.tr("inspector.zoom.actual.help", fallback: "按实际像素显示 100% (⌘0)"))
 
             Button {
                 viewportGroup.fit()
             } label: {
-                Label("适应窗口", systemImage: "arrow.down.right.and.arrow.up.left")
+                Label(L10n.tr("inspector.zoom.fit", fallback: "适应窗口"), systemImage: "arrow.down.right.and.arrow.up.left")
             }
-            .help("适应窗口 (⌘9)")
+            .help(L10n.tr("inspector.zoom.fit.help", fallback: "适应窗口 (⌘9)"))
         }
     }
 
@@ -511,7 +511,7 @@ struct InspectorView: View {
                         .lineLimit(1)
                         .fixedSize()
                         .layoutPriority(1)
-                        .help("原图尺寸 \(originalSize.compactDisplayText)")
+                        .help(L10n.fmt("inspector.title.originalSize.help", fallback: "原图尺寸 %@", originalSize.compactDisplayText))
                 }
             }
             Text(positionText(item))
@@ -545,7 +545,7 @@ struct InspectorView: View {
     private var reviewRecommendedBadge: some View {
         let label = HStack(spacing: 4) {
             Image(systemName: "viewfinder")
-            Text("建议检查")
+            Text(L10n.tr("result.status.reviewRecommended", fallback: "建议检查"))
         }
         .font(.system(size: 12, weight: .semibold))
         .foregroundStyle(warningBadgeForeground)
@@ -608,7 +608,7 @@ struct InspectorView: View {
             if let snapshot = item.snapshotURL {
                 comparisonColumn(
                     role: .source,
-                    title: "原图",
+                    title: L10n.tr("inspector.column.original", fallback: "原图"),
                     detail: sourceDetail,
                     url: snapshot,
                     displaySize: syncedDisplaySize,
@@ -728,7 +728,7 @@ struct InspectorView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("正在重新压缩…")
+                            Text(L10n.tr("inspector.recompressing", fallback: "正在重新压缩…"))
                                 .font(.system(size: 13, weight: .medium))
                         }
                         .foregroundStyle(.primary)
@@ -770,7 +770,7 @@ struct InspectorView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11.5))
-                    Text("重新压缩失败：\(message)")
+                    Text(L10n.fmt("inspector.recompressFailed", fallback: "重新压缩失败：%@", message))
                         .font(.system(size: 11.5))
                         .lineLimit(1)
                 }
@@ -837,12 +837,13 @@ struct InspectorView: View {
                     Text(preset.displayName)
                         .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
             }
             .buttonStyle(SwissDockActionButtonStyle(variant: .neutral, isActive: isSelected))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .disabled(item.isRecompressing)
-            .help("切换到\(preset.displayName)预设")
+            .help(L10n.fmt("inspector.preset.help", fallback: "切换到%@预设", preset.displayName))
 
             inspectorDockDivider
         }
@@ -857,9 +858,10 @@ struct InspectorView: View {
             VStack(spacing: 4) {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 15.5, weight: quality.preset == nil || isAdvancedExpanded ? .semibold : .regular))
-                Text(quality.preset == nil ? quality.displayName : "高级")
+                Text(quality.preset == nil ? quality.displayName : L10n.tr("inspector.advanced", fallback: "高级"))
                     .font(.system(size: 11.5, weight: quality.preset == nil || isAdvancedExpanded ? .semibold : .medium))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
         }
         .buttonStyle(
@@ -869,7 +871,7 @@ struct InspectorView: View {
             )
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .help(quality.preset == nil ? quality.displayName : "展开 1–10 级高级质量")
+        .help(quality.preset == nil ? quality.displayName : L10n.tr("inspector.advanced.help", fallback: "展开 1–10 级高级质量"))
         .popover(isPresented: $isAdvancedExpanded, arrowEdge: .top) {
             advancedControlsPopover(item)
         }
@@ -897,9 +899,10 @@ struct InspectorView: View {
                 VStack(spacing: 4) {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 15.5, weight: .semibold))
-                    Text("进一步减小")
+                    Text(L10n.tr("inspector.png.reduceMore", fallback: "进一步减小"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
             }
             .buttonStyle(SwissDockActionButtonStyle(variant: .primary))
@@ -909,7 +912,7 @@ struct InspectorView: View {
             HStack(spacing: 8) {
                 ProgressView()
                     .controlSize(.small)
-                Text("正在准备更小的 PNG 结果…")
+                Text(L10n.tr("inspector.png.preparing", fallback: "正在准备更小的 PNG 结果…"))
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.primary)
             }
@@ -918,7 +921,7 @@ struct InspectorView: View {
         case .ready:
             if item.pngCandidates.count > 1 {
                 HStack(spacing: 12) {
-                    Text("更小")
+                    Text(L10n.tr("quality.preset.smaller", fallback: "更小"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     VStack(spacing: 2) {
@@ -940,7 +943,7 @@ struct InspectorView: View {
                         }
                     }
                     .frame(maxWidth: 260)
-                    Text("更清晰")
+                    Text(L10n.tr("quality.preset.clearer", fallback: "更清晰"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                     if let candidate = displayedPNGCandidate(item) {
@@ -963,7 +966,7 @@ struct InspectorView: View {
                             .monospacedDigit()
                             .foregroundStyle(.primary)
                     }
-                    Text("无更小且有效的调色板结果")
+                    Text(L10n.tr("inspector.png.noSmallerPalette", fallback: "无更小且有效的调色板结果"))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -979,7 +982,7 @@ struct InspectorView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Label("准备失败：\(message)", systemImage: "exclamationmark.triangle.fill")
+                Label(L10n.fmt("inspector.png.prepareFailed", fallback: "准备失败：%@", message), systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 12))
                     .foregroundStyle(SwissOptics.amber)
                     .lineLimit(1)
@@ -994,7 +997,7 @@ struct InspectorView: View {
                 VStack(spacing: 4) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 15.5, weight: .medium))
-                    Text("重试")
+                    Text(L10n.tr("common.retry", fallback: "重试"))
                         .font(.system(size: 11.5, weight: .medium))
                         .lineLimit(1)
                 }
@@ -1025,15 +1028,16 @@ struct InspectorView: View {
             VStack(spacing: 4) {
                 Image(systemName: "arrow.down.right.and.arrow.up.left")
                     .font(.system(size: 14.5, weight: active ? .semibold : .regular))
-                Text(item.appliedResize?.shortTitle ?? "调整尺寸")
+                Text(item.appliedResize?.shortTitle ?? L10n.tr("result.dock.resize", fallback: "调整尺寸"))
                     .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
         }
         .buttonStyle(SwissDockActionButtonStyle(variant: .neutral, isActive: active))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .disabled(item.isRecompressing)
-        .help("调整图片尺寸并重新压缩")
+        .help(L10n.tr("inspector.resize.help", fallback: "调整图片尺寸并重新压缩"))
         .popover(isPresented: $isResizeExpanded, arrowEdge: .top) {
             if let originalSize = item.originalPixelSize {
                 ResizePopoverView(
@@ -1104,7 +1108,7 @@ struct InspectorView: View {
         let level = QualityLevel(rawValue: Int(advancedLevel.rounded())) ?? .six
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("高级质量")
+                Text(L10n.tr("inspector.advanced.title", fallback: "高级质量"))
                     .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Text(String(format: "%02d / 10", level.rawValue))
@@ -1124,7 +1128,7 @@ struct InspectorView: View {
                     }
                 )
                 .tint(SwissOptics.accent)
-                .help("调整压缩质量")
+                .help(L10n.tr("inspector.advanced.sliderHelp", fallback: "调整压缩质量"))
                 .onChange(of: advancedLevel) { _, _ in
                     guard AdvancedQualityInteractionPolicy.shouldScheduleSettledChange(
                         level: currentAdvancedLevel,
@@ -1266,9 +1270,9 @@ struct InspectorView: View {
     private func qualityWarning(_ candidate: CompressionCandidate) -> String? {
         guard candidate.isBelowReferenceQuality else { return nil }
         if candidate.format == .png {
-            return "此 PNG 结果低于质量参考，建议以 100% 大小检查文字、边缘和渐变。"
+            return L10n.tr("inspector.warning.pngLowQuality", fallback: "此 PNG 结果低于质量参考，建议以 100% 大小检查文字、边缘和渐变。")
         }
-        return "此结果低于当前档位的质量参考，建议以 100% 大小检查文字、边缘和渐变。"
+        return L10n.tr("inspector.warning.lowQuality", fallback: "此结果低于当前档位的质量参考，建议以 100% 大小检查文字、边缘和渐变。")
     }
 
     private func parameterSummary(
@@ -1279,11 +1283,11 @@ struct InspectorView: View {
         let reference = Int((parameters.referenceSSIM * 100).rounded())
         switch format {
         case .jpeg:
-            return "JPEG · Jpegli Q\(parameters.jpegQualityPercent) · SSIM 参考 \(reference)"
+            return L10n.fmt("inspector.param.jpeg", fallback: "JPEG · Jpegli Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
         case .png:
-            return "PNG · 调色板压缩 · 质量参考 \(reference)/100"
+            return L10n.fmt("inspector.param.png", fallback: "PNG · 调色板压缩 · 质量参考 %lld/100", reference)
         case nil:
-            return "SSIM 参考 \(reference)"
+            return L10n.fmt("inspector.param.default", fallback: "SSIM 参考 %lld", reference)
         }
     }
 
@@ -1297,13 +1301,13 @@ struct InspectorView: View {
             : 0
         let sizePrefix = isResized ? candidate.pixelSize.map { "\($0.compactDisplayText) · " } ?? "" : ""
         if candidate.format == .png {
-            return "\(sizePrefix)\(byteString(candidate.byteCount)) · −\(max(0, reduction))% · 相似度 \(similarityString(candidate))"
+            return L10n.fmt("inspector.candidate.pngDetail", fallback: "%@%@ · −%lld%% · 相似度 %@", sizePrefix, byteString(candidate.byteCount), max(0, reduction), similarityString(candidate))
         }
         return "\(sizePrefix)\(byteString(candidate.byteCount)) · −\(max(0, reduction))% · \(candidate.quality.displayName)"
     }
 
     private func pngCandidateSummary(_ candidate: CompressionCandidate) -> String {
-        "\(byteString(candidate.byteCount)) · 视觉相似度 \(similarityString(candidate))"
+        L10n.fmt("inspector.png.summary", fallback: "%@ · 视觉相似度 %@", byteString(candidate.byteCount), similarityString(candidate))
     }
 
     private func similarityString(_ candidate: CompressionCandidate) -> String {
@@ -1365,7 +1369,7 @@ private struct InspectorFloatingColumnPill: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(SwissOptics.accent)
-                    .accessibilityLabel("已选用")
+                    .accessibilityLabel(L10n.tr("inspector.pill.selected", fallback: "已选用"))
             }
             Text(title)
                 .font(.system(size: 12.5, weight: .semibold))
@@ -1420,7 +1424,7 @@ private struct InspectorFloatingColumnPill: View {
                 onSelect()
             }
         }
-        .help(isSelectable ? "点击切换为 \(title) 结果" : "")
+        .help(isSelectable ? L10n.fmt("inspector.pill.selectHelp", fallback: "点击切换为 %@ 结果", title) : "")
     }
 }
 
@@ -1756,7 +1760,7 @@ struct ResizePopoverView: View {
                                 .font(.system(size: 13, weight: .medium))
                                 .monospacedDigit()
                             Spacer(minLength: 8)
-                            Text(target?.compactDisplayText ?? "大于原尺寸")
+                            Text(target?.compactDisplayText ?? L10n.tr("resize.largerThanOriginal", fallback: "大于原尺寸"))
                                 .font(.system(size: 12))
                                 .monospacedDigit()
                                 .foregroundStyle(
@@ -1779,7 +1783,7 @@ struct ResizePopoverView: View {
                         onSelect(nil)
                     } label: {
                         HStack(spacing: 10) {
-                            Text("原尺寸")
+                            Text(L10n.tr("resize.originalSize", fallback: "原尺寸"))
                                 .font(.system(size: 13, weight: .medium))
                             Spacer(minLength: 8)
                             Text(originalSize.compactDisplayText)
@@ -1803,7 +1807,7 @@ struct ResizePopoverView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 12, weight: .medium))
-                    Text("自定义…")
+                    Text(L10n.tr("resize.custom.ellipsis", fallback: "自定义…"))
                         .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 8)
                     Image(systemName: "chevron.right")
@@ -1861,7 +1865,7 @@ struct CustomResizePopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("自定义尺寸")
+                Text(L10n.tr("resize.custom.title", fallback: "自定义尺寸"))
                     .font(.system(size: 13, weight: .semibold))
                     .fixedSize()
                 Spacer(minLength: 6)
@@ -1875,10 +1879,10 @@ struct CustomResizePopoverView: View {
                             .fontWeight(.medium)
                             .foregroundStyle(.primary)
                     } else if parsedCustomValue != nil {
-                        Text("大于原尺寸")
+                        Text(L10n.tr("resize.largerThanOriginal", fallback: "大于原尺寸"))
                             .foregroundStyle(.secondary)
                     } else if !trimmedCustomInput.isEmpty {
-                        Text("无效数值")
+                        Text(L10n.tr("resize.invalidValue", fallback: "无效数值"))
                             .foregroundStyle(.secondary)
                     } else {
                         Text("—")
@@ -1929,7 +1933,7 @@ struct CustomResizePopoverView: View {
                     onApply(option)
                 }
 
-                Button("应用") {
+                Button(L10n.tr("common.apply", fallback: "应用")) {
                     guard let option = validCustomOption else { return }
                     onApply(option)
                 }
@@ -2008,7 +2012,7 @@ struct BatchResizePopoverView: View {
                         onSelect(nil)
                     } label: {
                         HStack(spacing: 10) {
-                            Text("原尺寸")
+                            Text(L10n.tr("resize.originalSize", fallback: "原尺寸"))
                                 .font(.system(size: 13, weight: .medium))
                             Spacer(minLength: 8)
                             Text(restoreOriginalDetailText)
@@ -2032,7 +2036,7 @@ struct BatchResizePopoverView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "slider.horizontal.3")
                         .font(.system(size: 12, weight: .medium))
-                    Text("自定义…")
+                    Text(L10n.tr("resize.custom.ellipsis", fallback: "自定义…"))
                         .font(.system(size: 13, weight: .medium))
                     Spacer(minLength: 8)
                     Image(systemName: "chevron.right")
@@ -2054,15 +2058,15 @@ struct BatchResizePopoverView: View {
 
     private func presetDetailText(for preset: ResizePresetItem, applicableCount: Int) -> String {
         if let uniformOriginalSize {
-            return preset.option.targetSize(for: uniformOriginalSize)?.compactDisplayText ?? "大于原尺寸"
+            return preset.option.targetSize(for: uniformOriginalSize)?.compactDisplayText ?? L10n.tr("resize.largerThanOriginal", fallback: "大于原尺寸")
         }
         if applicableCount == 0 {
-            return "大于原尺寸"
+            return L10n.tr("resize.largerThanOriginal", fallback: "大于原尺寸")
         }
         if applicableCount == items.count {
-            return "全部 \(applicableCount) 张"
+            return L10n.fmt("resize.batch.allCount", fallback: "全部 %lld 张", applicableCount)
         }
-        return "适用 \(applicableCount)/\(items.count) 张"
+        return L10n.fmt("resize.batch.applicableCount", fallback: "适用 %lld/%lld 张", applicableCount, items.count)
     }
 
     private var restoreOriginalDetailText: String {
@@ -2070,9 +2074,9 @@ struct BatchResizePopoverView: View {
             return uniformOriginalSize.compactDisplayText
         }
         if resizedCount == items.count {
-            return "全部 \(resizedCount) 张"
+            return L10n.fmt("resize.batch.allCount", fallback: "全部 %lld 张", resizedCount)
         }
-        return "\(resizedCount)/\(items.count) 张"
+        return L10n.fmt("resize.batch.fractionCount", fallback: "%lld/%lld 张", resizedCount, items.count)
     }
 }
 
@@ -2132,7 +2136,7 @@ struct BatchCustomResizePopoverView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text("自定义尺寸")
+                Text(L10n.tr("resize.custom.title", fallback: "自定义尺寸"))
                     .font(.system(size: 13, weight: .semibold))
                     .fixedSize()
                 Spacer(minLength: 6)
@@ -2181,7 +2185,7 @@ struct BatchCustomResizePopoverView: View {
                     onApply(option)
                 }
 
-                Button("应用") {
+                Button(L10n.tr("common.apply", fallback: "应用")) {
                     guard let option = validCustomOption else { return }
                     onApply(option)
                 }
@@ -2212,10 +2216,10 @@ struct BatchCustomResizePopoverView: View {
                         .fontWeight(.medium)
                         .foregroundStyle(.primary)
                 } else if parsedCustomValue != nil {
-                    Text("大于原尺寸")
+                    Text(L10n.tr("resize.largerThanOriginal", fallback: "大于原尺寸"))
                         .foregroundStyle(.secondary)
                 } else if !trimmedCustomInput.isEmpty {
-                    Text("无效数值")
+                    Text(L10n.tr("resize.invalidValue", fallback: "无效数值"))
                         .foregroundStyle(.secondary)
                 } else {
                     Text("—")
@@ -2223,14 +2227,16 @@ struct BatchCustomResizePopoverView: View {
                 }
             }
         } else if validCustomOption != nil {
-            Text(applicableCount == items.count ? "全部 \(applicableCount) 张" : "适用 \(applicableCount)/\(items.count) 张")
+            Text(applicableCount == items.count
+                ? L10n.fmt("resize.batch.allCount", fallback: "全部 %lld 张", applicableCount)
+                : L10n.fmt("resize.batch.applicableCount", fallback: "适用 %lld/%lld 张", applicableCount, items.count))
                 .fontWeight(.medium)
                 .foregroundStyle(.primary)
         } else if parsedCustomValue != nil {
-            Text("大于原尺寸")
+            Text(L10n.tr("resize.largerThanOriginal", fallback: "大于原尺寸"))
                 .foregroundStyle(.secondary)
         } else if !trimmedCustomInput.isEmpty {
-            Text("无效数值")
+            Text(L10n.tr("resize.invalidValue", fallback: "无效数值"))
                 .foregroundStyle(.secondary)
         } else {
             Text("—")

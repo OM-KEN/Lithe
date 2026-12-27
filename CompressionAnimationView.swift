@@ -341,14 +341,19 @@ final class CompressionAnimationPresentation {
             let nextDetail: String
             if arrived {
                 nextDetail = snapshot.failed > 0
-                    ? "处理结束 · 已处理 \(snapshot.completed) 张 · \(snapshot.failed) 个失败"
-                    : "压缩完成 · 已处理 \(snapshot.completed) 张"
+                    ? L10n.fmt("animation.status.finishedWithFailures", fallback: "处理结束 · 已处理 %lld 张 · %lld 个失败", snapshot.completed, snapshot.failed)
+                    : L10n.fmt("animation.status.completed", fallback: "压缩完成 · 已处理 %lld 张", snapshot.completed)
             } else {
-                nextDetail = "正在压缩 · 已处理 \(snapshot.completed) / \(snapshot.total) 张"
+                nextDetail = L10n.fmt("animation.status.progress", fallback: "正在压缩 · 已处理 %lld / %lld 张", snapshot.completed, snapshot.total)
             }
             if detail != nextDetail { detail = nextDetail }
             let elapsed = now - timeline.startTime
-            let messages = ["正在移动像素", "给画面减点负担", "正在检查像素", "正在对比画面"]
+            let messages = [
+                L10n.tr("animation.hint.1", fallback: "正在移动像素"),
+                L10n.tr("animation.hint.2", fallback: "给画面减点负担"),
+                L10n.tr("animation.hint.3", fallback: "正在检查像素"),
+                L10n.tr("animation.hint.4", fallback: "正在对比画面"),
+            ]
             let nextHint = elapsed >= 3 && !arrived ? messages[Int((elapsed - 3) / 3) % messages.count] : ""
             if hint != nextHint { hint = nextHint }
         }
@@ -438,8 +443,8 @@ struct CompressionAnimationOverlay: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(presentation.percent)%，\(presentation.detail)")
-        .accessibilityAction(named: Text("显示结果")) { presentation.reveal() }
+        .accessibilityLabel(L10n.fmt("animation.accessibility.label", fallback: "%lld%%，%@", presentation.percent, presentation.detail))
+        .accessibilityAction(named: Text(L10n.tr("animation.accessibility.showResults", fallback: "显示结果"))) { presentation.reveal() }
     }
 }
 

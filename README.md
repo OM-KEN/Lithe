@@ -16,6 +16,7 @@ Lithe is a lightweight image compressor for macOS. It automatically compresses J
 - Resize oversized images directly from the result card or inspector with customizable presets, custom dimensions, and automatic recompression.
 - Add an optional **Compress with Lithe** item to the Finder top-level context menu (prompted on first open, toggleable in **Settings → General**, and refreshed automatically after updates).
 - Built-in automatic updates powered by Sparkle with EdDSA verification and incremental delta patches.
+- Native macOS localization in Simplified Chinese, Traditional Chinese, and English (including the Finder extension).
 - Drop additional images directly into the result panel to compress, drag out results, reveal them in Finder, create ZIP files, or move originals to Trash with session undo.
 - Keep originals safe with immutable snapshots and non-destructive output.
 

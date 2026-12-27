@@ -171,7 +171,8 @@ enum ResizeOption: Equatable, Hashable, Codable, Sendable {
     var shortTitle: String {
         switch self {
         case let .percentage(percent): "\(percent)%"
-        case let .maxLongEdge(limit): "长边 \(limit)"
+        case let .maxLongEdge(limit):
+            L10n.fmt("resize.short.maxLongEdge", fallback: "长边 %lld", limit)
         case let .maxWidth(limit): "\(limit)w"
         case let .maxHeight(limit): "\(limit)h"
         }
@@ -179,10 +180,14 @@ enum ResizeOption: Equatable, Hashable, Codable, Sendable {
 
     var displayName: String {
         switch self {
-        case let .percentage(percent): "缩放至 \(percent)%"
-        case let .maxLongEdge(limit): "长边限制 \(limit)px"
-        case let .maxWidth(limit): "宽度限制 \(limit)px"
-        case let .maxHeight(limit): "高度限制 \(limit)px"
+        case let .percentage(percent):
+            L10n.fmt("resize.display.percentage", fallback: "缩放至 %lld%%", percent)
+        case let .maxLongEdge(limit):
+            L10n.fmt("resize.display.maxLongEdge", fallback: "长边限制 %lldpx", limit)
+        case let .maxWidth(limit):
+            L10n.fmt("resize.display.maxWidth", fallback: "宽度限制 %lldpx", limit)
+        case let .maxHeight(limit):
+            L10n.fmt("resize.display.maxHeight", fallback: "高度限制 %lldpx", limit)
         }
     }
 }
@@ -194,9 +199,9 @@ enum ResizePresetKind: String, Codable, CaseIterable, Sendable {
 
     var displayName: String {
         switch self {
-        case .percentage: "百分比 (%)"
-        case .maxWidth: "宽度 (w)"
-        case .maxHeight: "高度 (h)"
+        case .percentage: L10n.tr("resize.kind.percentage", fallback: "百分比 (%)")
+        case .maxWidth: L10n.tr("resize.kind.maxWidth", fallback: "宽度 (w)")
+        case .maxHeight: L10n.tr("resize.kind.maxHeight", fallback: "高度 (h)")
         }
     }
 
@@ -388,9 +393,9 @@ enum QualityPreset: String, Codable, CaseIterable, Sendable {
 
     var displayName: String {
         switch self {
-        case .smaller: "更小"
-        case .balanced: "平衡"
-        case .clearer: "更清晰"
+        case .smaller: L10n.tr("quality.preset.smaller", fallback: "更小")
+        case .balanced: L10n.tr("quality.preset.balanced", fallback: "平衡")
+        case .clearer: L10n.tr("quality.preset.clearer", fallback: "更清晰")
         }
     }
 
@@ -432,7 +437,8 @@ enum CompressionQuality: Equatable, Sendable {
     var displayName: String {
         switch self {
         case let .preset(preset): preset.displayName
-        case let .advanced(level): "高级 · \(level.rawValue)/10"
+        case let .advanced(level):
+            L10n.fmt("quality.advanced.display", fallback: "高级 · %lld/10", level.rawValue)
         }
     }
 }
