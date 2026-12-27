@@ -20,5 +20,5 @@
 ## Git 与发布
 
 - 默认直接在 main 工作。未经明确要求，不新建工作树、分支或 PR，不执行 pull 或 rebase。提交使用简短祈使句，一次只处理一个主题。提交、推送和发布分别需要授权。
-- 版本来自 `VERSION`。默认构建为临时签名。本地 DMG 用 `./package-dmg.sh`，发布包用 `./package-dmg.sh --release`，后者要求通过 `LITHE_SIGN_IDENTITY` 指定 Apple Development 身份；发布包完成后运行 `./update-appcast.sh [--notes <说明.md>] [--critical]` 以钥匙串中的 `com.lithe.app` EdDSA 密钥签名更新 `appcast.xml`（并在 `.build/sparkle-archives/` 存在旧版 DMG 时生成 `.delta` 增量补丁）。
+- 版本来自 `VERSION`。默认构建为临时签名。本地 DMG 用 `./package-dmg.sh`，发布包用 `./package-dmg.sh --release`（经 `dmgbuild` 结合 `dmg_settings.py` 与 `dmg_background.png` / `dmg_background@2x.png` 打包自定义 Retina 安装窗口），后者要求通过 `LITHE_SIGN_IDENTITY` 指定 Apple Development 身份；发布包完成后运行 `./update-appcast.sh [--notes <说明.md>] [--critical]` 以钥匙串中的 `com.lithe.app` EdDSA 密钥签名更新 `appcast.xml`（并在 `.build/sparkle-archives/` 存在旧版 DMG 时生成 `.delta` 增量补丁，随 `.dmg` 一并附到 GitHub Release）。
 - `Vendor/` 保存通用二进制、`Sparkle.framework` / Sparkle 发布工具和许可。仅在明确更新对应编解码工具时使用 `vendor-*.sh`，普通构建不重新编译供应商工具。

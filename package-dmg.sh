@@ -10,6 +10,9 @@ VERSION=$(tr -d '[:space:]' < VERSION)
 DMG_NAME="$APP_NAME-$VERSION.dmg"
 DMG_PATH="$BUILD_DIR/$DMG_NAME"
 CHECKSUM_PATH="$DMG_PATH.sha256"
+DMG_SETTINGS="$PROJECT_DIR/dmg_settings.py"
+DMG_BACKGROUND="$PROJECT_DIR/dmg_background.png"
+DMG_BACKGROUND_2X="$PROJECT_DIR/dmg_background@2x.png"
 RELEASE_MODE=false
 
 if [[ ${1:-} == "--release" ]]; then
@@ -35,8 +38,19 @@ if [[ "$RELEASE_MODE" == true ]]; then
     fi
 fi
 
+if ! python3 -c "import dmgbuild" 2>/dev/null; then
+    echo "dmgbuild is required. Install with: python3 -m pip install --user dmgbuild" >&2
+    exit 1
+fi
+
+for required_dmg_asset in "$DMG_SETTINGS" "$DMG_BACKGROUND" "$DMG_BACKGROUND_2X"; do
+    if [[ ! -s "$required_dmg_asset" ]]; then
+        echo "Missing required DMG asset: $required_dmg_asset" >&2
+        exit 1
+    fi
+done
+
 mkdir -p "$BUILD_DIR"
-STAGING_DIR=$(mktemp -d "$BUILD_DIR/dmg-stage.XXXXXX")
 MOUNT_DIR=$(mktemp -d "$BUILD_DIR/dmg-mount.XXXXXX")
 IS_MOUNTED=false
 
@@ -44,9 +58,6 @@ cleanup() {
     if [[ "$IS_MOUNTED" == true ]]; then
         hdiutil detach "$MOUNT_DIR" >/dev/null 2>&1 || true
     fi
-    case "$STAGING_DIR" in
-        .build/dmg-stage.*) /bin/rm -rf -- "$STAGING_DIR" ;;
-    esac
     case "$MOUNT_DIR" in
         .build/dmg-mount.*) /bin/rm -rf -- "$MOUNT_DIR" ;;
     esac
@@ -70,21 +81,17 @@ if [[ "$RELEASE_MODE" == true ]]; then
     fi
 fi
 
-ditto "$APP_BUNDLE" "$STAGING_DIR/$APP_NAME.app"
-ln -s /Applications "$STAGING_DIR/Applications"
-
 case "$DMG_PATH" in
     .build/Lithe-[0-9]*.[0-9]*.[0-9]*.dmg) /bin/rm -f -- "$DMG_PATH" "$CHECKSUM_PATH" ;;
     *) echo "Refusing unexpected DMG path: $DMG_PATH" >&2; exit 1 ;;
 esac
 
-hdiutil create \
-    -volname "$APP_NAME $VERSION" \
-    -fs HFS+ \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    -srcfolder "$STAGING_DIR" \
-    "$DMG_PATH" >/dev/null
+python3 -m dmgbuild \
+    -s "$DMG_SETTINGS" \
+    -D "app=$APP_BUNDLE" \
+    -D "background=$DMG_BACKGROUND" \
+    "$APP_NAME" \
+    "$DMG_PATH"
 
 hdiutil verify "$DMG_PATH" >/dev/null
 hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT_DIR" "$DMG_PATH" >/dev/null
