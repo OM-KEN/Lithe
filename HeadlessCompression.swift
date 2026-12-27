@@ -317,7 +317,7 @@ final class HeadlessCancellationToken: @unchecked Sendable {
 
 enum HeadlessCompression {
     static let schemaVersion = 1
-    static let fallbackVersion = "1.5.2"
+    static let fallbackVersion = "1.5.3"
     static let requiredToolNames = ["cjpegli", "jpegtran", "oxipng", "pngquant"]
     static let abandonedSessionGracePeriod: TimeInterval = 600
     private static let supportedExtensions: Set<String> = ["jpg", "jpeg", "png"]

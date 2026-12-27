@@ -5,6 +5,33 @@
         <link>https://github.com/OM-KEN/Lithe/releases</link>
         <language>zh-Hans</language>
         <item>
+            <title>1.5.3</title>
+            <pubDate>Sun, 27 Dec 2026 22:08:39 +0800</pubDate>
+            <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.5.3</link>
+            <sparkle:version>1.5.3</sparkle:version>
+            <sparkle:shortVersionString>1.5.3</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# Lithe 1.5.3
+
+## 改进
+
+- **精简关于页更新区块**：移除与更新弹窗重复的「安装更新…」按钮行，检测到新版本时将按钮直接切换为「查看更新」；无新版本时准确显示「上次检查」时间，不再误显示「尚未检查更新」。
+
+安装时请打开 DMG，将 Lithe 拖入“应用程序”并替换旧版本。如果 macOS 首次打开时显示提示，请右键 Lithe 并选择“打开”。
+
+## Improvements
+
+- **Cleaner About update section**: Removed the redundant install button row in **Settings → About**, switching the primary button to **View Update** when a newer version is available and displaying the last update check timestamp instead of showing an unchecked state.
+
+Open the DMG, drag Lithe into Applications, and replace the previous version. If macOS shows a warning on first launch, right-click Lithe and choose **Open**.
+]]></description>
+            <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.3/Lithe-1.5.3.dmg" length="12869342" type="application/octet-stream" sparkle:edSignature="gfZhzK6lbHhKITmRl8vOnZit2xcGyU/+CuPMp9+C2Sg+91DJH3eFbCu13iEJ9LgeQEURF5/IBS0DrHpGfXdXDw=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.3/Lithe1.5.3-1.5.2.delta" sparkle:deltaFrom="1.5.2" length="418950" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="dzCueRBljMA+B37AuI9qxMXryzEFcOwN0NdaOAW5ZQNO0+8PBscAoNm6h0ij1jJlNVL6ZG+vxMVrX/oUCfWGAA=="/>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.3/Lithe1.5.3-1.5.1.delta" sparkle:deltaFrom="1.5.1" length="418862" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="0rXy9hocOhZiq/SVtD3xeTLjukwOzd3xVwC8fsxZohmmEqAFi2svpDkRzjGhbUZ+nVDi1gyYfFdwyKbf2RAoBQ=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.5.2</title>
             <pubDate>Sun, 27 Dec 2026 21:26:44 +0800</pubDate>
             <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.5.2</link>

@@ -72,8 +72,29 @@ fi
 
 "$GENERATE_APPCAST" "${ARGS[@]}" "$ARCHIVES_DIR"
 
+# Normalize each item's GitHub Release download URL to its own v<VERSION> tag
+# because generate_appcast applies --download-url-prefix across all archived items.
+python3 - "$PROJECT_DIR/appcast.xml" <<'PY'
+import re, sys
+path = sys.argv[1]
+with open(path, "r", encoding="utf-8") as f:
+    text = f.read()
+text = re.sub(
+    r"releases/download/v[^/]+/Lithe-([0-9]+\.[0-9]+\.[0-9]+)\.dmg",
+    r"releases/download/v\1/Lithe-\1.dmg",
+    text,
+)
+text = re.sub(
+    r"releases/download/v[^/]+/Lithe([0-9]+\.[0-9]+\.[0-9]+)-([0-9]+\.[0-9]+\.[0-9]+)\.delta",
+    r"releases/download/v\1/Lithe\1-\2.delta",
+    text,
+)
+with open(path, "w", encoding="utf-8") as f:
+    f.write(text)
+PY
+
 echo "Updated appcast.xml for Lithe $VERSION"
-DELTA_FILES=("$ARCHIVES_DIR"/*.delta)
+DELTA_FILES=("$ARCHIVES_DIR/Lithe${VERSION}-"*.delta)
 if [[ -e "${DELTA_FILES[0]}" ]]; then
     echo "Generated delta updates (upload alongside $DMG_PATH to GitHub Release v$VERSION):"
     for delta in "${DELTA_FILES[@]}"; do
