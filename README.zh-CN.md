@@ -4,7 +4,7 @@
 
 Lithe 是一款轻量的 macOS 图片压缩工具。它会自动压缩 JPG 和 PNG，需要时也可以打开检查窗口仔细比较结果。
 
-[下载 Lithe 1.5.1](https://github.com/OM-KEN/Lithe/releases/download/v1.5.1/Lithe-1.5.1.dmg) · 需要 macOS 14 或更高版本
+[下载 Lithe 1.5.2](https://github.com/OM-KEN/Lithe/releases/download/v1.5.2/Lithe-1.5.2.dmg) · 需要 macOS 14 或更高版本
 
 ## 功能
 

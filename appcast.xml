@@ -5,6 +5,32 @@
         <link>https://github.com/OM-KEN/Lithe/releases</link>
         <language>zh-Hans</language>
         <item>
+            <title>1.5.2</title>
+            <pubDate>Sun, 27 Dec 2026 21:26:44 +0800</pubDate>
+            <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.5.2</link>
+            <sparkle:version>1.5.2</sparkle:version>
+            <sparkle:shortVersionString>1.5.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[# Lithe 1.5.2
+
+## 改进
+
+- **全新 DMG 安装窗口**：打开安装包时展示简洁的自定义 Retina 背景、拖放指引箭头以及居中的 `Lithe.app` 与 `Applications` 快捷入口，首次安装更直观清晰。
+
+安装时请打开 DMG，将 Lithe 拖入“应用程序”并替换旧版本。如果 macOS 首次打开时显示提示，请右键 Lithe 并选择“打开”。
+
+## Improvements
+
+- **Redesigned DMG installer window**: Opening the disk image now presents a clean Retina background with a subtle drag-and-drop arrow and centered `Lithe.app` and `Applications` icons for a clearer installation experience.
+
+Open the DMG, drag Lithe into Applications, and replace the previous version. If macOS shows a warning on first launch, right-click Lithe and choose **Open**.
+]]></description>
+            <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.2/Lithe-1.5.2.dmg" length="12872510" type="application/octet-stream" sparkle:edSignature="tg3OwT9fClVTM4QxXz91ceK2tFfXBg9renpEL9dAM4e2cl3MxYfxPJOj1HcL9s//3QY6bXIRj51rBgOoUxjPDw=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.2/Lithe1.5.2-1.5.1.delta" sparkle:deltaFrom="1.5.1" length="13430" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="luSD3sVY+vsT+Ffs5TvW8idQic6jt61b1rwKiekJMZKN2v1Vna4HHS50xe64osXzmeP75xp+vT/TtFP+dQoFDw=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.5.1</title>
             <pubDate>Sun, 27 Dec 2026 21:01:25 +0800</pubDate>
             <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.5.1</link>

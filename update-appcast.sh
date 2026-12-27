@@ -62,6 +62,7 @@ ARGS=(
     --embed-release-notes
     --download-url-prefix "https://github.com/OM-KEN/Lithe/releases/download/v${VERSION}/"
     --link "https://github.com/OM-KEN/Lithe/releases/tag/v${VERSION}"
+    --versions "$VERSION"
     --maximum-deltas 5
     -o "$PROJECT_DIR/appcast.xml"
 )
