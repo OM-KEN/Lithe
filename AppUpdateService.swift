@@ -27,6 +27,7 @@ final class AppUpdateService: ObservableObject {
     static let shared = AppUpdateService(useSparkleIfConfigured: true)
 
     nonisolated static let automaticRemindersKey = "automaticUpdateRemindersEnabled"
+    nonisolated static let sparkleLastCheckTimeKey = "SULastCheckTime"
     nonisolated static let sparkleRelaunchWindowSeconds: TimeInterval = 60
     private static let pendingRelaunchSourceVersionKey = "appUpdatePendingRelaunchSourceVersion"
     private static let pendingRelaunchTimestampKey = "appUpdatePendingRelaunchTimestamp"
@@ -45,6 +46,7 @@ final class AppUpdateService: ObservableObject {
     @Published private(set) var availableRelease: AppRelease?
     @Published private(set) var automaticRemindersEnabled: Bool
     @Published private(set) var automaticallyDownloadsUpdates: Bool = false
+    @Published private(set) var lastUpdateCheckDate: Date?
     @Published private(set) var hasActiveUpdateUI: Bool = false
 
     let usesSparkle: Bool
@@ -87,6 +89,8 @@ final class AppUpdateService: ObservableObject {
         self.usesSparkle = useSparkleIfConfigured && SparkleConfiguration.from(bundle: .main) != nil
         defaults.register(defaults: [Self.automaticRemindersKey: true])
         automaticRemindersEnabled = defaults.object(forKey: Self.automaticRemindersKey) as? Bool ?? true
+        lastUpdateCheckDate = defaults.object(forKey: Self.sparkleLastCheckTimeKey) as? Date
+            ?? defaults.object(forKey: Self.lastSuccessfulCheckKey) as? Date
         restoreCachedRelease()
     }
 
@@ -205,7 +209,17 @@ final class AppUpdateService: ObservableObject {
         sparkleStarted = true
         controller.updater.automaticallyChecksForUpdates = automaticRemindersEnabled
         automaticallyDownloadsUpdates = controller.updater.automaticallyDownloadsUpdates
+        refreshLastUpdateCheckDate()
         controller.startUpdater()
+    }
+
+    fileprivate func refreshLastUpdateCheckDate() {
+        let latest = sparkleController?.updater.lastUpdateCheckDate
+            ?? (defaults.object(forKey: Self.sparkleLastCheckTimeKey) as? Date)
+            ?? (defaults.object(forKey: Self.lastSuccessfulCheckKey) as? Date)
+        if lastUpdateCheckDate != latest {
+            lastUpdateCheckDate = latest
+        }
     }
 
     fileprivate func handleSparkleFoundUpdate(_ item: SUAppcastItem) {
@@ -233,12 +247,14 @@ final class AppUpdateService: ObservableObject {
         if let updater = sparkleController?.updater {
             automaticallyDownloadsUpdates = updater.automaticallyDownloadsUpdates
         }
+        refreshLastUpdateCheckDate()
     }
 
     fileprivate func handleSparkleDidNotFindUpdate() {
         availableRelease = nil
         status = .upToDate
         clearCachedRelease()
+        refreshLastUpdateCheckDate()
     }
 
     fileprivate func handleSparklePrepareForInstall(_ item: SUAppcastItem?) {
@@ -256,6 +272,7 @@ final class AppUpdateService: ObservableObject {
         if let updater = sparkleController?.updater {
             automaticallyDownloadsUpdates = updater.automaticallyDownloadsUpdates
         }
+        refreshLastUpdateCheckDate()
         updateActiveUIState()
     }
 
@@ -407,6 +424,9 @@ final class AppUpdateService: ObservableObject {
         schedule.record(outcome, at: nowProvider())
         defaults.set(schedule.lastSuccessfulCheck, forKey: Self.lastSuccessfulCheckKey)
         defaults.set(schedule.lastFailedCheck, forKey: Self.lastFailedCheckKey)
+        if let lastSuccessfulCheck = schedule.lastSuccessfulCheck {
+            lastUpdateCheckDate = lastSuccessfulCheck
+        }
     }
 
     private func restoreCachedRelease() {

@@ -752,15 +752,17 @@ struct LitheAboutSettingsTab: View {
                         Text(updateStatusText)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
-                        Button(updateService.status == .checking ? "正在检查…" : "检查更新") {
+                        Button(updateActionButtonTitle) {
                             updateService.checkForUpdatesInteractively()
                         }
                         .disabled(updateService.status == .checking)
                         .fixedSize()
                     }
 
-                    if let release = updateService.availableRelease {
-                        aboutUpdateActionView(for: release)
+                    if !updateService.usesSparkle, let release = updateService.availableRelease {
+                        Button("前往 GitHub 更新") {
+                            NSWorkspace.shared.open(release.pageURL)
+                        }
                     }
 
                     Toggle("更新提醒", isOn: Binding(
@@ -821,6 +823,9 @@ struct LitheAboutSettingsTab: View {
         .onChange(of: updateService.availableRelease) { _, _ in
             onLayoutChange()
         }
+        .onChange(of: updateService.lastUpdateCheckDate) { _, _ in
+            onLayoutChange()
+        }
         .confirmationDialog(
             "选择反馈方式",
             isPresented: $showFeedbackOptions,
@@ -845,37 +850,29 @@ struct LitheAboutSettingsTab: View {
         }
     }
 
-    @ViewBuilder
-    private func aboutUpdateActionView(for release: AppRelease) -> some View {
-        if updateService.usesSparkle {
-            HStack(spacing: 12) {
-                Button("安装更新…") {
-                    updateService.checkForUpdatesInteractively()
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button("在 GitHub 查看") {
-                    NSWorkspace.shared.open(release.pageURL)
-                }
-                .buttonStyle(.link)
-                .font(.system(size: 12))
-
-                Spacer()
-            }
-        } else {
-            Button("前往 GitHub 更新") {
-                NSWorkspace.shared.open(release.pageURL)
-            }
+    private var updateActionButtonTitle: String {
+        if updateService.status == .checking {
+            return "正在检查…"
         }
+        if updateService.usesSparkle, updateService.availableRelease != nil {
+            return "查看更新"
+        }
+        return "检查更新"
     }
 
     private var updateStatusText: String {
         switch updateService.status {
         case .idle:
+            if let lastCheck = updateService.lastUpdateCheckDate {
+                return "上次检查：\(Self.formatLastCheckDate(lastCheck))"
+            }
             return "尚未检查更新"
         case .checking:
             return "正在检查更新…"
         case .upToDate:
+            if let lastCheck = updateService.lastUpdateCheckDate {
+                return "上次检查：\(Self.formatLastCheckDate(lastCheck))"
+            }
             return "已是最新版本"
         case .noStableRelease:
             return "当前没有稳定版本"
@@ -884,6 +881,15 @@ struct LitheAboutSettingsTab: View {
         case let .manualFailure(message):
             return "检查更新失败：\(message)"
         }
+    }
+
+    static func formatLastCheckDate(_ date: Date, locale: Locale = Locale(identifier: "zh_Hans_CN")) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        formatter.doesRelativeDateFormatting = true
+        return formatter.string(from: date)
     }
 
     private var updateStatusSymbol: String {
@@ -899,7 +905,8 @@ struct LitheAboutSettingsTab: View {
         switch updateService.status {
         case .updateAvailable: .green
         case .manualFailure: .yellow
-        case .checking, .idle: .secondary
+        case .checking: .secondary
+        case .idle: updateService.lastUpdateCheckDate != nil ? .green : .secondary
         default: .green
         }
     }

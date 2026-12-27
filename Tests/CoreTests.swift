@@ -5837,6 +5837,23 @@ struct CoreTests {
         )
         expect(!sameVersionOpen.consumePendingSparkleRelaunch(), "same version does not trigger post-update About tab")
 
+        // Last update check timestamp loads from Sparkle SULastCheckTime
+        let checkTime = Date(timeIntervalSince1970: 1_800_001_234)
+        defaults.set(checkTime, forKey: AppUpdateService.sparkleLastCheckTimeKey)
+        let serviceWithLastCheck = AppUpdateService(
+            defaults: defaults,
+            currentVersionProvider: { SemanticVersion(tag: "1.5.2") }
+        )
+        expect(
+            serviceWithLastCheck.lastUpdateCheckDate == checkTime,
+            "lastUpdateCheckDate restores persisted Sparkle SULastCheckTime"
+        )
+        expect(
+            !LitheAboutSettingsTab.formatLastCheckDate(checkTime).isEmpty,
+            "last update check timestamp formats cleanly"
+        )
+        serviceWithLastCheck.stopForTesting()
+
         normalLaunch.stopForTesting()
         oldApp.stopForTesting()
         relaunchedNewApp.stopForTesting()
