@@ -10,6 +10,7 @@ Lithe 的发布包包含四个 arm64 + x86_64 universal 命令行工具。`build
 | `pngquant` | pngquant 3.0.3 | 官方 crates.io crate `68a12bdd8825f9989f4ee9a6ab0b42727dae57728b939ef63453366697a07232`；crate VCS commit `2e953d9cbc282393022038673856623dcbeb389a` | GPL-3.0-or-later；原始 pngquant/libimagequant 部分另含 BSD 条款 | `vendor-pngquant.sh` |
 | `cjpegli` | google/jpegli commit `031a0077f5799a6041004267fc12b956c1f52a20` | 官方 GitHub source archive `269b3a75d6b2da2351f7fb2d642043f60f9b6d1bd5839f20c0d7c569be073367` | BSD-3-Clause；附上游 Additional IP Rights Grant (Patents) | `vendor-jpegli.sh` |
 | `jpegtran` | libjpeg-turbo 3.2.0 | 官方 source archive `6f30092cef9fb839779646608f4ee14ae3cbac989c47fa05e841b0841f09878e` | IJG License + Modified BSD-3-Clause | `vendor-jpegtran.sh` |
+| `Sparkle.framework` | Sparkle 2.11.1 | 官方发布包 `Sparkle-2.11.1.tar.xz` (`d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98`) | MIT（含 bsdiff BSD 2-Clause 等附带条款） | 官方 universal 发行包（存放于 `Vendor/Sparkle/`） |
 
 源码 URL、全部固定点和校验和直接写在各脚本中，并随许可证资源保留可读 provenance。生成脚本不会向系统安装工具。
 
@@ -77,6 +78,12 @@ Jpegli 的输入层还包含 APNG Disassembler 2.8（zlib License）。上游 Jp
 
 - `licenses/libjpeg-turbo-LICENSE.md`
 - `licenses/libjpeg-turbo-README.ijg`
+
+### Sparkle 2.11.1
+
+`Vendor/Sparkle/Sparkle.framework` 取自官方 `Sparkle-2.11.1.tar.xz` universal 发行包（arm64 + x86_64），由 `build.sh` 拷贝至 `Lithe.app/Contents/Frameworks/Sparkle.framework` 并按由内向外顺序对嵌套 XPC 服务、`Autoupdate`、`Updater.app` 与框架本身重新签名（无头 `lithe` CLI 助手不链接 Sparkle）。配套的官方命令行工具（`generate_appcast`、`sign_update`、`generate_keys`、`BinaryDelta`）保存在 `Vendor/Sparkle/bin/`，仅用于发布签名与生成增量更新，不打包进 App。
+
+许可证：`licenses/Sparkle-LICENSE.txt`。
 
 ## 复现与验证
 
