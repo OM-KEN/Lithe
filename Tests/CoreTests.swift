@@ -109,6 +109,7 @@ struct CoreTests {
         finderExtensionStateRetainsStatusAcrossGeneralTabSwitches()
         selectionScopedActionsAndBatchResizePolicyWorkAsExpected()
         resultPanelExpansionStateExpandsOnHoverDuringAndAfterCompression()
+        resultAnimationPointerFallbackPolicyRespectsVisibilityTopWindowAndCorners()
         try inspectorCanvasUsesLayerBackedCGImageAndSkipsZeroViewportScroll()
         try displayP3JPEGPreservesICCThroughPNGNormalizedInput()
         vectorizedSSIMMatchesReferenceScalarFormula()
@@ -5979,6 +5980,110 @@ struct CoreTests {
         expect(
             L10n.tr("result.dock.inspect", fallback: "对照检查") == "对照检查",
             "L10n returns fallback outside app bundle"
+        )
+    }
+
+    private static func resultAnimationPointerFallbackPolicyRespectsVisibilityTopWindowAndCorners() {
+        let frame = CGRect(x: 1000, y: 700, width: 368, height: 280)
+        let cornerRadius: CGFloat = 32
+        let panelWindow = 4201
+
+        let centerHit = ResultAnimationPointerFallbackPolicy.localPointIfInsidePanel(
+            screenPoint: CGPoint(x: 1184, y: 840),
+            panelFrame: frame,
+            cornerRadius: cornerRadius,
+            isPanelVisible: true,
+            isAnimationCovering: true,
+            topWindowNumberAtPoint: panelWindow,
+            panelWindowNumber: panelWindow
+        )
+        expect(
+            centerHit == CGPoint(x: 184, y: 140),
+            "center hit maps AppKit screen coordinates to SwiftUI top-left coordinates"
+        )
+
+        let upperLeftInsideArc = ResultAnimationPointerFallbackPolicy.localPointIfInsidePanel(
+            screenPoint: CGPoint(x: 1020, y: 960),
+            panelFrame: frame,
+            cornerRadius: cornerRadius,
+            isPanelVisible: true,
+            isAnimationCovering: true,
+            topWindowNumberAtPoint: panelWindow,
+            panelWindowNumber: panelWindow
+        )
+        expect(
+            upperLeftInsideArc == CGPoint(x: 20, y: 20),
+            "point inside rounded corner arc resolves with top-left y flipped from maxY"
+        )
+
+        let outsideCornerClip = ResultAnimationPointerFallbackPolicy.localPointIfInsidePanel(
+            screenPoint: CGPoint(x: 1002, y: 978),
+            panelFrame: frame,
+            cornerRadius: cornerRadius,
+            isPanelVisible: true,
+            isAnimationCovering: true,
+            topWindowNumberAtPoint: panelWindow,
+            panelWindowNumber: panelWindow
+        )
+        expect(
+            outsideCornerClip == nil,
+            "point in transparent exterior outside the 32pt corner radius is ignored"
+        )
+
+        let coveredByOtherWindow = ResultAnimationPointerFallbackPolicy.localPointIfInsidePanel(
+            screenPoint: CGPoint(x: 1184, y: 840),
+            panelFrame: frame,
+            cornerRadius: cornerRadius,
+            isPanelVisible: true,
+            isAnimationCovering: true,
+            topWindowNumberAtPoint: 9999,
+            panelWindowNumber: panelWindow
+        )
+        expect(
+            coveredByOtherWindow == nil,
+            "pointer over a window occluding the result panel never triggers reveal"
+        )
+
+        let animationNotCovering = ResultAnimationPointerFallbackPolicy.localPointIfInsidePanel(
+            screenPoint: CGPoint(x: 1184, y: 840),
+            panelFrame: frame,
+            cornerRadius: cornerRadius,
+            isPanelVisible: true,
+            isAnimationCovering: false,
+            topWindowNumberAtPoint: panelWindow,
+            panelWindowNumber: panelWindow
+        )
+        expect(
+            animationNotCovering == nil,
+            "fallback stays inactive once the animation is already revealing or dismissed"
+        )
+
+        let hiddenPanel = ResultAnimationPointerFallbackPolicy.localPointIfInsidePanel(
+            screenPoint: CGPoint(x: 1184, y: 840),
+            panelFrame: frame,
+            cornerRadius: cornerRadius,
+            isPanelVisible: false,
+            isAnimationCovering: true,
+            topWindowNumberAtPoint: panelWindow,
+            panelWindowNumber: panelWindow
+        )
+        expect(
+            hiddenPanel == nil,
+            "hidden panel never triggers reveal"
+        )
+
+        let outsideFrame = ResultAnimationPointerFallbackPolicy.localPointIfInsidePanel(
+            screenPoint: CGPoint(x: 999, y: 840),
+            panelFrame: frame,
+            cornerRadius: cornerRadius,
+            isPanelVisible: true,
+            isAnimationCovering: true,
+            topWindowNumberAtPoint: panelWindow,
+            panelWindowNumber: panelWindow
+        )
+        expect(
+            outsideFrame == nil,
+            "pointer outside panel frame returns nil"
         )
     }
 }

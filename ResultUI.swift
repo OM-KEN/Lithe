@@ -182,12 +182,18 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     private let dropState = ResultDropState()
     private var lastDropOrigin: CGPoint?
     private let compressionAnimation = CompressionAnimationPresentation()
+    private var animationLocalPointerMonitor: Any?
+    private var animationGlobalPointerMonitor: Any?
     private var sessionVisibleFrame: NSRect?
     private var expansionState = ResultPanelExpansionState()
     private var hasPreservedPresentation = false
     private var preservedScrollOffsetY: CGFloat = 0
     private var targetPanelHeight = ResultPanelHeightPolicy.compactHeight
     var visibleFrame: NSRect? { resolvedVisibleFrame() }
+
+    private var isAnimationCoveringContent: Bool {
+        compressionAnimation.isVisible && !compressionAnimation.isRevealing
+    }
 
     init(
         model: SessionModel,
@@ -243,6 +249,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
             self.dropState.pointerTracker.location = targeted ? location : nil
             if targeted {
                 self.compressionAnimation.reveal()
+                self.handleAnimationCoveringChanged(self.isAnimationCoveringContent)
             }
             if stateChanged {
                 self.actions.dropTargetActivity(targeted)
@@ -293,7 +300,17 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
     }
 
+    deinit {
+        if let animationLocalPointerMonitor {
+            NSEvent.removeMonitor(animationLocalPointerMonitor)
+        }
+        if let animationGlobalPointerMonitor {
+            NSEvent.removeMonitor(animationGlobalPointerMonitor)
+        }
+    }
+
     func show() {
+        defer { syncAnimationPointerMonitors() }
         let wasVisible = panel.isVisible
         _ = resolvedVisibleFrame()
         if !wasVisible {
@@ -337,6 +354,7 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     }
 
     func hide(preservingPresentation: Bool = false) {
+        stopAnimationPointerMonitors()
         if dropState.isTargeted {
             dropState.isTargeted = false
             dropState.pointerTracker.location = nil
@@ -414,6 +432,63 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
         if expansionState.shouldUseExpandedHeight != previous.shouldUseExpandedHeight {
             updatePanelHeight(animated: panel.isVisible)
         }
+        syncAnimationPointerMonitors()
+    }
+
+    private func syncAnimationPointerMonitors() {
+        guard panel.isVisible, isAnimationCoveringContent else {
+            stopAnimationPointerMonitors()
+            return
+        }
+        guard animationLocalPointerMonitor == nil, animationGlobalPointerMonitor == nil else {
+            return
+        }
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown]
+        animationLocalPointerMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            self?.handleAnimationPointerEvent()
+            return event
+        }
+        animationGlobalPointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleAnimationPointerEvent()
+            }
+        }
+    }
+
+    private func stopAnimationPointerMonitors() {
+        if let animationLocalPointerMonitor {
+            NSEvent.removeMonitor(animationLocalPointerMonitor)
+            self.animationLocalPointerMonitor = nil
+        }
+        if let animationGlobalPointerMonitor {
+            NSEvent.removeMonitor(animationGlobalPointerMonitor)
+            self.animationGlobalPointerMonitor = nil
+        }
+    }
+
+    private func handleAnimationPointerEvent() {
+        guard panel.isVisible, isAnimationCoveringContent else {
+            stopAnimationPointerMonitors()
+            return
+        }
+        guard panel.occlusionState.contains(.visible) else { return }
+        let screenPoint = NSEvent.mouseLocation
+        guard panel.frame.contains(screenPoint) else { return }
+        let topWindowNumber = NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
+        guard let localPoint = ResultAnimationPointerFallbackPolicy.localPointIfInsidePanel(
+            screenPoint: screenPoint,
+            panelFrame: panel.frame,
+            cornerRadius: ResultView.cardCornerRadius,
+            isPanelVisible: panel.isVisible,
+            isAnimationCovering: isAnimationCoveringContent,
+            topWindowNumberAtPoint: topWindowNumber,
+            panelWindowNumber: panel.windowNumber
+        ) else {
+            return
+        }
+        compressionAnimation.pointerMoved(to: localPoint, in: panel.frame.size)
+        handleAnimationCoveringChanged(isAnimationCoveringContent)
+        handlePointerHoverChanged(true)
     }
 
     private func resetToCompactHeight() {
@@ -759,6 +834,7 @@ struct ResultView: View {
             }
             .allowsHitTesting(false)
         }
+        .contentShape(RoundedRectangle(cornerRadius: Self.cardCornerRadius, style: .continuous))
         .onHover { hovering in
             actions.hoverActivity(hovering)
             if hovering {

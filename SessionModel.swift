@@ -547,6 +547,64 @@ struct ResultPanelExpansionState: Equatable {
     }
 }
 
+enum ResultAnimationPointerFallbackPolicy {
+    static func localPointIfInsidePanel(
+        screenPoint: CGPoint,
+        panelFrame: CGRect,
+        cornerRadius: CGFloat,
+        isPanelVisible: Bool,
+        isAnimationCovering: Bool,
+        topWindowNumberAtPoint: Int,
+        panelWindowNumber: Int
+    ) -> CGPoint? {
+        guard isPanelVisible,
+              isAnimationCovering,
+              panelWindowNumber > 0,
+              topWindowNumberAtPoint == panelWindowNumber,
+              panelFrame.width > 0,
+              panelFrame.height > 0,
+              panelFrame.contains(screenPoint) else {
+            return nil
+        }
+        let localX = screenPoint.x - panelFrame.minX
+        let localY = panelFrame.maxY - screenPoint.y
+        let clampedRadius = min(max(0, cornerRadius), min(panelFrame.width, panelFrame.height) * 0.5)
+        let localPoint = CGPoint(x: localX, y: localY)
+        guard containsPointInRoundedRect(localPoint, size: panelFrame.size, cornerRadius: clampedRadius) else {
+            return nil
+        }
+        return localPoint
+    }
+
+    private static func containsPointInRoundedRect(
+        _ point: CGPoint,
+        size: CGSize,
+        cornerRadius: CGFloat
+    ) -> Bool {
+        guard point.x >= 0, point.x <= size.width, point.y >= 0, point.y <= size.height else {
+            return false
+        }
+        guard cornerRadius > 0 else { return true }
+        let dx: CGFloat
+        if point.x < cornerRadius {
+            dx = cornerRadius - point.x
+        } else if point.x > size.width - cornerRadius {
+            dx = point.x - (size.width - cornerRadius)
+        } else {
+            return true
+        }
+        let dy: CGFloat
+        if point.y < cornerRadius {
+            dy = cornerRadius - point.y
+        } else if point.y > size.height - cornerRadius {
+            dy = point.y - (size.height - cornerRadius)
+        } else {
+            return true
+        }
+        return dx * dx + dy * dy <= cornerRadius * cornerRadius
+    }
+}
+
 final class ImageFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
     let id = UUID()
     private let sourceURL: URL
