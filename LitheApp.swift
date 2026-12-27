@@ -25,12 +25,14 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
     private var handledFinderRequestIDs: Set<String> = []
     private var handledFinderRequestOrder: [String] = []
     private var didReceiveFinderHandoff = false
+    private var shouldOpenAboutAfterSparkleRelaunch = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         LitheDefaults.register()
         CompressionMetalResources.warmUpInBackground()
-        FinderExtensionState.shared.refresh()
+        shouldOpenAboutAfterSparkleRelaunch = AppUpdateService.shared.consumePendingSparkleRelaunch()
+        FinderExtensionState.shared.reconcileOnLaunch(forceReload: shouldOpenAboutAfterSparkleRelaunch)
         DispatchQueue.global(qos: .utility).async {
             SessionFileStore.cleanAbandonedSessions()
         }
@@ -62,6 +64,16 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
                 }
                 return shown
             }
+            AppUpdateService.shared.configureUpdateEnvironment(
+                canRelaunchNow: { [weak self] in
+                    self?.coordinator?.hasInFlightWork != true
+                },
+                onUpdateUIStateChanged: { [weak self] isActive in
+                    if !isActive {
+                        self?.terminateIfIdle()
+                    }
+                }
+            )
             AppUpdateService.shared.startAutomaticChecks()
             if !pendingURLs.isEmpty {
                 coordinator.receive(urls: pendingURLs)
@@ -77,7 +89,9 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
                     guard let self,
                           !self.didReceiveFinderHandoff,
                           self.coordinator?.hasActiveSession != true else { return }
-                    self.showSettings()
+                    let initialTab: LitheSettingsTab? = self.shouldOpenAboutAfterSparkleRelaunch ? .about : nil
+                    self.shouldOpenAboutAfterSparkleRelaunch = false
+                    self.showSettings(tab: initialTab)
                 }
             }
         } catch {
@@ -184,6 +198,7 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
     private func terminateIfIdle() {
         if settingsController == nil,
            importantUpdateController?.isWindowVisible != true,
+           !AppUpdateService.shared.hasActiveUpdateUI,
            coordinator?.hasActiveSession != true {
             NSApp.terminate(nil)
         }

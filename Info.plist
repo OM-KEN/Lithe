@@ -22,6 +22,16 @@
     <string>1.0.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>SUFeedURL</key>
+    <string>https://raw.githubusercontent.com/OM-KEN/Lithe/main/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>eAvlUtkkc27oNdDmlMH5GElEsnFZZOl4YGNPJVZnqWQ=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
+    <key>SUAllowsAutomaticUpdates</key>
+    <true/>
     <key>LSUIElement</key>
     <true/>
     <key>LSMultipleInstancesProhibited</key>

@@ -70,13 +70,16 @@ swiftc -parse-as-library \
     InspectorUI.swift \
     SettingsView.swift \
     Tests/CoreTests.swift \
+    -F Vendor/Sparkle \
     -framework AppKit \
     -framework SwiftUI \
     -framework FinderSync \
+    -framework Sparkle \
     -framework CryptoKit \
     -framework CoreImage \
     -framework ImageIO \
     -framework UniformTypeIdentifiers \
+    -Xlinker -rpath -Xlinker "$(pwd -P)/Vendor/Sparkle" \
     -o .build/tests/CoreTests
 
 .build/tests/CoreTests
@@ -98,7 +101,7 @@ swiftc \
     -framework CryptoKit \
     -o .build/tests/lithe
 
-ui_deps=$(otool -L .build/tests/lithe | grep -E '/(AppKit|SwiftUI|MetalKit|FinderSync)\.framework/' || true)
+ui_deps=$(otool -L .build/tests/lithe | grep -E '/(AppKit|SwiftUI|MetalKit|FinderSync|Sparkle)\.framework/' || true)
 if [[ -n "$ui_deps" ]]; then
     echo "CLI 测试二进制不应链接 UI 框架: $ui_deps" >&2
     exit 1

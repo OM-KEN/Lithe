@@ -753,16 +753,14 @@ struct LitheAboutSettingsTab: View {
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         Button(updateService.status == .checking ? "正在检查…" : "检查更新") {
-                            updateService.checkManually()
+                            updateService.checkForUpdatesInteractively()
                         }
                         .disabled(updateService.status == .checking)
                         .fixedSize()
                     }
 
                     if let release = updateService.availableRelease {
-                        Button("前往 GitHub 更新") {
-                            NSWorkspace.shared.open(release.pageURL)
-                        }
+                        aboutUpdateActionView(for: release)
                     }
 
                     Toggle("更新提醒", isOn: Binding(
@@ -772,6 +770,15 @@ struct LitheAboutSettingsTab: View {
                             updateService.setAutomaticRemindersEnabled(enabled)
                         }
                     ))
+
+                    if updateService.usesSparkle {
+                        Toggle("自动下载并准备更新", isOn: Binding(
+                            get: { updateService.automaticallyDownloadsUpdates },
+                            set: { enabled in
+                                updateService.setAutomaticallyDownloadsUpdates(enabled)
+                            }
+                        ))
+                    }
                 }
 
                 Section("支持与反馈") {
@@ -838,20 +845,44 @@ struct LitheAboutSettingsTab: View {
         }
     }
 
+    @ViewBuilder
+    private func aboutUpdateActionView(for release: AppRelease) -> some View {
+        if updateService.usesSparkle {
+            HStack(spacing: 12) {
+                Button("安装更新…") {
+                    updateService.checkForUpdatesInteractively()
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("在 GitHub 查看") {
+                    NSWorkspace.shared.open(release.pageURL)
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 12))
+
+                Spacer()
+            }
+        } else {
+            Button("前往 GitHub 更新") {
+                NSWorkspace.shared.open(release.pageURL)
+            }
+        }
+    }
+
     private var updateStatusText: String {
         switch updateService.status {
         case .idle:
-            "尚未检查更新"
+            return "尚未检查更新"
         case .checking:
-            "正在检查更新…"
+            return "正在检查更新…"
         case .upToDate:
-            "已是最新版本"
+            return "已是最新版本"
         case .noStableRelease:
-            "当前没有稳定版本"
+            return "当前没有稳定版本"
         case let .updateAvailable(version):
-            "发现新版本 \(version.description)"
+            return "发现新版本 \(version.description)"
         case let .manualFailure(message):
-            "检查更新失败：\(message)"
+            return "检查更新失败：\(message)"
         }
     }
 

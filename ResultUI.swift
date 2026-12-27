@@ -973,7 +973,13 @@ struct ResultView: View {
                                 help: updateIndicatorHelpText,
                                 prominent: true,
                                 prominentColor: SwissOptics.green,
-                                action: actions.openAbout
+                                action: {
+                                    if updateService.usesSparkle {
+                                        updateService.checkForUpdatesInteractively()
+                                    } else {
+                                        actions.openAbout()
+                                    }
+                                }
                             )
                         }
                         headerIconButton(

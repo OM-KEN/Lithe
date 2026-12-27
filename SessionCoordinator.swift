@@ -123,6 +123,10 @@ final class SessionCoordinator: @unchecked Sendable {
             && !model.isClosing
     }
 
+    var hasInFlightWork: Bool {
+        model.isBusy
+    }
+
     init(
         fileStore: SessionFileStore? = nil,
         compressionEngine: CompressionEngine = CompressionEngine(),

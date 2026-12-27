@@ -7,12 +7,15 @@ EXTENSION_NAME="LitheFinderSync"
 BUILD_DIR=".build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 MACOS_DIR="$APP_BUNDLE/Contents/MacOS"
+FRAMEWORKS_DIR="$APP_BUNDLE/Contents/Frameworks"
 HELPERS_DIR="$APP_BUNDLE/Contents/Helpers"
 PLUGINS_DIR="$APP_BUNDLE/Contents/PlugIns"
 APPEX_BUNDLE="$PLUGINS_DIR/$EXTENSION_NAME.appex"
 APPEX_MACOS_DIR="$APPEX_BUNDLE/Contents/MacOS"
 APPEX_RESOURCES_DIR="$APPEX_BUNDLE/Contents/Resources"
 RESOURCES_DIR="$APP_BUNDLE/Contents/Resources"
+SPARKLE_FRAMEWORK_SRC="Vendor/Sparkle/Sparkle.framework"
+SPARKLE_FRAMEWORK_DST="$FRAMEWORKS_DIR/Sparkle.framework"
 APP_ICON="AppIcon.icns"
 APP_ICON_BUNDLE="AppIcon.icon"
 LOGO_MARK="$APP_ICON_BUNDLE/Assets/motif.png"
@@ -28,11 +31,18 @@ AI_SETUP_DOC="docs/ai-setup.md"
 AI_SKILL_DOC="skills/lithe/SKILL.md"
 VERSION=$(tr -d '[:space:]' < VERSION)
 SIGN_IDENTITY=${LITHE_SIGN_IDENTITY:--}
-CODESIGN_ARGS=(
-    --force
-    --sign "$SIGN_IDENTITY"
-    --options runtime
-)
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+    CODESIGN_ARGS=(
+        --force
+        --sign "$SIGN_IDENTITY"
+    )
+else
+    CODESIGN_ARGS=(
+        --force
+        --sign "$SIGN_IDENTITY"
+        --options runtime
+    )
+fi
 REQUIRED_TOOLS=(
     oxipng
     pngquant
@@ -59,6 +69,7 @@ REQUIRED_LICENSES=(
     Jpegli-libjpeg-turbo-LICENSE.md
     libjpeg-turbo-LICENSE.md
     libjpeg-turbo-README.ijg
+    Sparkle-LICENSE.txt
 )
 
 SOURCES=(
@@ -138,7 +149,7 @@ verify_tool_binary() {
 verify_no_ui_frameworks() {
     local executable=$1
     local ui_deps
-    ui_deps=$(otool -L "$executable" | grep -E '/(AppKit|SwiftUI|MetalKit|FinderSync)\.framework/' || true)
+    ui_deps=$(otool -L "$executable" | grep -E '/(AppKit|SwiftUI|MetalKit|FinderSync|Sparkle)\.framework/' || true)
     if [[ -n "$ui_deps" ]]; then
         echo "无头辅助工具不应链接 UI 框架: $executable -> $ui_deps" >&2
         exit 1
@@ -183,6 +194,9 @@ require_nonempty_file "$EXTENSION_SOURCE"
 require_nonempty_file "$EXTENSION_PLIST"
 require_nonempty_file "$EXTENSION_ENTITLEMENTS"
 require_nonempty_file "$EXTENSION_MENU_ICON"
+require_nonempty_file "$SPARKLE_FRAMEWORK_SRC/Versions/B/Sparkle"
+lipo "$SPARKLE_FRAMEWORK_SRC/Versions/B/Sparkle" -verify_arch arm64
+lipo "$SPARKLE_FRAMEWORK_SRC/Versions/B/Sparkle" -verify_arch x86_64
 for tool in "${REQUIRED_TOOLS[@]}"; do
     verify_tool_binary "Vendor/bin/$tool"
 done
@@ -194,18 +208,21 @@ case "$APP_BUNDLE" in
     .build/Lithe.app) /bin/rm -rf -- "$APP_BUNDLE" ;;
     *) echo "拒绝删除异常构建目录: $APP_BUNDLE" >&2; exit 1 ;;
 esac
-mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$APPEX_MACOS_DIR" "$APPEX_RESOURCES_DIR" "$RESOURCES_DIR/Tools" "$RESOURCES_DIR/Licenses" "$RESOURCES_DIR/AI"
+mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$HELPERS_DIR" "$APPEX_MACOS_DIR" "$APPEX_RESOURCES_DIR" "$RESOURCES_DIR/Tools" "$RESOURCES_DIR/Licenses" "$RESOURCES_DIR/AI"
 
 COMMON_SWIFTC_ARGS=(
     -O
+    -F Vendor/Sparkle
     -framework AppKit
     -framework SwiftUI
     -framework FinderSync
+    -framework Sparkle
     -framework ImageIO
     -framework CoreImage
     -framework UniformTypeIdentifiers
     -framework CryptoKit
     -framework MetalKit
+    -Xlinker -rpath -Xlinker @executable_path/../Frameworks
 )
 
 HELPER_SWIFTC_ARGS=(
@@ -317,6 +334,12 @@ done
 
 codesign "${CODESIGN_ARGS[@]}" "$HELPERS_DIR/$HELPER_NAME"
 codesign "${CODESIGN_ARGS[@]}" --entitlements "$EXTENSION_ENTITLEMENTS" "$APPEX_BUNDLE"
+ditto "$SPARKLE_FRAMEWORK_SRC" "$SPARKLE_FRAMEWORK_DST"
+codesign "${CODESIGN_ARGS[@]}" "$SPARKLE_FRAMEWORK_DST/Versions/B/XPCServices/Installer.xpc"
+codesign "${CODESIGN_ARGS[@]}" "$SPARKLE_FRAMEWORK_DST/Versions/B/XPCServices/Downloader.xpc"
+codesign "${CODESIGN_ARGS[@]}" "$SPARKLE_FRAMEWORK_DST/Versions/B/Autoupdate"
+codesign "${CODESIGN_ARGS[@]}" "$SPARKLE_FRAMEWORK_DST/Versions/B/Updater.app"
+codesign "${CODESIGN_ARGS[@]}" "$SPARKLE_FRAMEWORK_DST"
 codesign "${CODESIGN_ARGS[@]}" "$APP_BUNDLE"
 
 for tool in "${REQUIRED_TOOLS[@]}"; do
@@ -329,6 +352,9 @@ verify_no_ui_frameworks "$HELPERS_DIR/$HELPER_NAME"
 codesign --verify --strict "$HELPERS_DIR/$HELPER_NAME"
 verify_tool_binary "$APPEX_MACOS_DIR/$EXTENSION_NAME"
 codesign --verify --strict "$APPEX_BUNDLE"
+lipo "$SPARKLE_FRAMEWORK_DST/Versions/B/Sparkle" -verify_arch arm64
+lipo "$SPARKLE_FRAMEWORK_DST/Versions/B/Sparkle" -verify_arch x86_64
+codesign --verify --deep --strict "$SPARKLE_FRAMEWORK_DST"
 cmp -s LICENSE "$RESOURCES_DIR/LICENSE"
 cmp -s THIRD_PARTY_NOTICES.md "$RESOURCES_DIR/THIRD_PARTY_NOTICES.md"
 cmp -s "$APP_ICON" "$RESOURCES_DIR/AppIcon.icns"

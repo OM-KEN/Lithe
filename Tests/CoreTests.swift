@@ -117,6 +117,8 @@ struct CoreTests {
         imageDragPreviewPreservesAspectRatioAndIncludesShadowPadding()
         resultCardRemainingPercentAndSingleRowBannerHeightWork()
         panelDropIntakeClassifiesSupportedDuplicatesAndUnsupportedFiles()
+        try finderExtensionReconcileCleansDuplicatesAndReloadsSafely()
+        try sparkleConfigurationAndPostUpdateDetectionWork()
         print("CoreTests: PASS")
     }
 
@@ -5629,6 +5631,217 @@ struct CoreTests {
         )
         model.activities.insert(.dropTarget)
         expect(model.shouldPauseAutoClose && !model.isBusy, "drop target pauses auto-close without blocking")
+    }
+
+    private static func finderExtensionReconcileCleansDuplicatesAndReloadsSafely() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("lithe-ext-reconcile-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let appURL = tempRoot.appendingPathComponent("Lithe.app", isDirectory: true)
+        let appexURL = appURL.appendingPathComponent("Contents/PlugIns/LitheFinderSync.appex", isDirectory: true)
+        let macosURL = appexURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: macosURL, withIntermediateDirectories: true)
+        let execURL = macosURL.appendingPathComponent("LitheFinderSync")
+        try Data("stub".utf8).write(to: execURL)
+        let infoPlist: [String: Any] = [
+            "CFBundleShortVersionString": "1.6.0",
+            "CFBundleVersion": "1.6.0",
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: infoPlist, format: .xml, options: 0)
+        try plistData.write(to: appexURL.appendingPathComponent("Contents/Info.plist"))
+
+        let bundleID = FinderExtensionManager.bundleIdentifier
+        let expectedPath = appexURL.standardizedFileURL.path
+        let duplicatePath = "/Users/dev/Lithe/.build/Lithe.app/Contents/PlugIns/LitheFinderSync.appex"
+
+        let duplicateListing = """
+        +    \(bundleID)(1.5.0)\tAAA-111\t2026-12-26 00:00:00 +0000\t\(duplicatePath)
+        +    \(bundleID)(1.6.0)\tBBB-222\t2026-12-27 00:00:00 +0000\t\(expectedPath)
+         (2 plug-ins)
+        """
+        expect(
+            FinderExtensionStatusParser.duplicateBundlePaths(
+                in: duplicateListing,
+                bundleIdentifier: bundleID,
+                expectedBundlePath: expectedPath
+            ) == [duplicatePath],
+            "duplicateBundlePaths extracts only non-matching bundle paths"
+        )
+
+        let suite = "com.lithe.finder-ext-tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        final class MockPluginkit: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [[String]] = []
+            var queryOutput: String
+            var postAddOutput: String
+
+            init(queryOutput: String, postAddOutput: String) {
+                self.queryOutput = queryOutput
+                self.postAddOutput = postAddOutput
+            }
+
+            func run(_ args: [String]) -> String {
+                lock.lock()
+                defer { lock.unlock() }
+                calls.append(args)
+                if args.first == "-a" {
+                    queryOutput = postAddOutput
+                }
+                if args.first == "-m" {
+                    return queryOutput
+                }
+                return ""
+            }
+        }
+
+        let cleanEnabled = "+    \(bundleID)(1.6.0)\tBBB-222\t2026-12-27 00:00:00 +0000\t\(expectedPath)\n (1 plug-in)\n"
+        let mock1 = MockPluginkit(queryOutput: duplicateListing, postAddOutput: cleanEnabled)
+        let manager1 = FinderExtensionManager(
+            appBundleURL: appURL,
+            defaults: defaults,
+            reloadDelay: 0,
+            pluginkitRunner: { mock1.run($0) }
+        )
+
+        let reconciled = manager1.reconcileOnLaunch()
+        expect(reconciled == .enabled, "reconcile reloads enabled extension when duplicates exist")
+        expect(
+            mock1.calls.contains(["-e", "ignore", "-i", bundleID])
+                && mock1.calls.contains(["-r", duplicatePath])
+                && mock1.calls.contains(["-a", expectedPath])
+                && mock1.calls.contains(["-e", "use", "-i", bundleID]),
+            "reconcile ignores, unregisters duplicate path, re-adds, and re-enables"
+        )
+
+        // Second launch with clean state and unchanged fingerprint should skip reload
+        mock1.calls.removeAll()
+        let secondPass = manager1.reconcileOnLaunch()
+        expect(secondPass == .enabled && mock1.calls.count == 1, "unchanged clean extension skips redundant reload")
+
+        // Explicit '-' disable must be respected and never re-enabled
+        let explicitlyDisabled = "-    \(bundleID)(1.6.0)\tBBB-222\t2026-12-27 00:00:00 +0000\t\(expectedPath)\n (1 plug-in)\n"
+        let mockDisabled = MockPluginkit(queryOutput: explicitlyDisabled, postAddOutput: cleanEnabled)
+        let managerDisabled = FinderExtensionManager(
+            appBundleURL: appURL,
+            defaults: defaults,
+            reloadDelay: 0,
+            pluginkitRunner: { mockDisabled.run($0) }
+        )
+        let disabledResult = managerDisabled.reconcileOnLaunch(forceReload: true)
+        expect(
+            disabledResult == .disabled && mockDisabled.calls.count == 1 && !defaults.bool(forKey: FinderExtensionManager.desiredEnabledKey),
+            "explicitly disabled extension is never re-enabled during reconcile"
+        )
+
+        // Lost registration after app replacement restores when user previously desired enabled
+        defaults.set(true, forKey: FinderExtensionManager.desiredEnabledKey)
+        let mockLost = MockPluginkit(queryOutput: " (0 plug-ins)\n", postAddOutput: cleanEnabled)
+        let managerLost = FinderExtensionManager(
+            appBundleURL: appURL,
+            defaults: defaults,
+            reloadDelay: 0,
+            pluginkitRunner: { mockLost.run($0) }
+        )
+        let restoredResult = managerLost.reconcileOnLaunch()
+        expect(
+            restoredResult == .enabled && mockLost.calls.contains(["-a", expectedPath]),
+            "missing registration restores automatically when desiredEnabled was true"
+        )
+    }
+
+    @MainActor
+    private static func sparkleConfigurationAndPostUpdateDetectionWork() throws {
+        let infoURL = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Info.plist")
+        let plistDict = NSDictionary(contentsOf: infoURL) as? [String: Any]
+        let parsedConfig = SparkleConfiguration.from(infoDictionary: plistDict)
+        expect(parsedConfig != nil, "Info.plist contains a valid Sparkle SUFeedURL and 32-byte EdDSA public key")
+        expect(
+            parsedConfig?.feedURL.absoluteString == SparkleConfiguration.defaultFeedURLString,
+            "Info.plist SUFeedURL points to Lithe appcast.xml"
+        )
+
+        expect(
+            SparkleConfiguration.from(infoDictionary: [
+                "SUFeedURL": "http://raw.githubusercontent.com/OM-KEN/Lithe/main/appcast.xml",
+                "SUPublicEDKey": parsedConfig!.publicEDKey,
+            ]) == nil,
+            "non-HTTPS Sparkle feed URL is rejected"
+        )
+        expect(
+            SparkleConfiguration.from(infoDictionary: [
+                "SUFeedURL": "https://evil.example.com/appcast.xml",
+                "SUPublicEDKey": parsedConfig!.publicEDKey,
+            ]) == nil,
+            "untrusted Sparkle feed host is rejected"
+        )
+        expect(
+            SparkleConfiguration.from(infoDictionary: [
+                "SUFeedURL": SparkleConfiguration.defaultFeedURLString,
+                "SUPublicEDKey": "not-a-valid-key",
+            ]) == nil,
+            "malformed EdDSA public key is rejected"
+        )
+
+        let suite = "com.lithe.sparkle-relaunch-tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // Normal launch without marker does not route to About
+        let normalLaunch = AppUpdateService(
+            defaults: defaults,
+            nowProvider: { t0 },
+            currentVersionProvider: { SemanticVersion(tag: "1.5.1") }
+        )
+        expect(!normalLaunch.consumePendingSparkleRelaunch(), "normal launch returns false")
+
+        // Valid relaunch within 60s on newer version returns true once and clears
+        let oldApp = AppUpdateService(
+            defaults: defaults,
+            nowProvider: { t0 },
+            currentVersionProvider: { SemanticVersion(tag: "1.5.0") }
+        )
+        oldApp.markPendingSparkleRelaunch()
+        let relaunchedNewApp = AppUpdateService(
+            defaults: defaults,
+            nowProvider: { t0.addingTimeInterval(12) },
+            currentVersionProvider: { SemanticVersion(tag: "1.5.1") }
+        )
+        expect(relaunchedNewApp.consumePendingSparkleRelaunch(), "fresh Sparkle relaunch on newer version opens About")
+        expect(!relaunchedNewApp.consumePendingSparkleRelaunch(), "relaunch marker is consumed one-shot")
+
+        // Expired marker (> 60s) returns false
+        oldApp.markPendingSparkleRelaunch()
+        let lateManualOpen = AppUpdateService(
+            defaults: defaults,
+            nowProvider: { t0.addingTimeInterval(AppUpdateService.sparkleRelaunchWindowSeconds + 5) },
+            currentVersionProvider: { SemanticVersion(tag: "1.5.1") }
+        )
+        expect(!lateManualOpen.consumePendingSparkleRelaunch(), "expired marker does not hijack later manual open")
+
+        // Same version returns false
+        oldApp.markPendingSparkleRelaunch()
+        let sameVersionOpen = AppUpdateService(
+            defaults: defaults,
+            nowProvider: { t0.addingTimeInterval(3) },
+            currentVersionProvider: { SemanticVersion(tag: "1.5.0") }
+        )
+        expect(!sameVersionOpen.consumePendingSparkleRelaunch(), "same version does not trigger post-update About tab")
+
+        normalLaunch.stopForTesting()
+        oldApp.stopForTesting()
+        relaunchedNewApp.stopForTesting()
+        lateManualOpen.stopForTesting()
+        sameVersionOpen.stopForTesting()
     }
 }
 
