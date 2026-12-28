@@ -2,16 +2,17 @@
 
 [English](README.md)
 
-Lithe 是一款轻量的 macOS 图片压缩工具。它会自动压缩 JPG 和 PNG，需要时也可以打开检查窗口仔细比较结果。
+Lithe 是一款轻量的 macOS 图片压缩工具。它会自动压缩静态 JPG、PNG、WebP、HEIC、AVIF、TIFF 与 BMP 图片，需要时也可以打开检查窗口仔细比较结果。
 
-[下载 Lithe 1.5.3](https://github.com/OM-KEN/Lithe/releases/download/v1.5.3/Lithe-1.5.3.dmg) · 需要 macOS 14 或更高版本
+[下载 Lithe 1.6.0](https://github.com/OM-KEN/Lithe/releases/download/v1.6.0/Lithe-1.6.0.dmg) · 需要 macOS 14 或更高版本
 
 ## 功能
 
-- 压缩静态 JPG 和 PNG 图片。
-- 为不透明 PNG 比较 PNG 与 JPEG 结果。
+- 压缩静态 JPG、PNG、WebP、HEIC/HEIF、AVIF、TIFF 和 BMP 图片（自动识别并保护动图、多页 TIFF 及 16-bit/CMYK TIFF）。
+- 默认保留 HDR JPEG 与 HDR HEIC 的 HDR 增益图效果，支持在设置或检查窗口中随时去除 HDR 以获得更小体积，并在检查窗口实时对比 HDR 高光。
+- 可在 **设置 → 通用** 配置自动格式转换（允许不透明 PNG 自动转 JPG、可选传统格式自动转 WebP），检查窗口内也支持任意格式按需切换为 WebP。
 - 在检查窗口中同步缩放和平移图片。
-- JPEG 可使用三档快捷质量或 10 级高级调节。
+- JPEG、WebP、HEIC 与 AVIF 均支持三档快捷质量或 10 级高级调节。
 - PNG 会按图片内容准备最多四个有明显体积差异的真实结果，避免重复档位。
 - 在结果卡片或检查窗口中一键缩放超大图片并自动重压缩，支持自定义尺寸提醒阈值、可排序快捷预设与自定义尺寸。
 - 可选在访达一级右键菜单中添加「用 Lithe 压缩」（首次打开时提醒，随时可在 **设置 → 通用** 中开关，并在更新后自动同步）。

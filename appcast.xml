@@ -5,6 +5,48 @@
         <link>https://github.com/OM-KEN/Lithe/releases</link>
         <language>zh-Hans</language>
         <item>
+            <title>1.6.0</title>
+            <pubDate>Mon, 28 Dec 2026 18:27:14 +0800</pubDate>
+            <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.6.0</link>
+            <sparkle:version>1.6.0</sparkle:version>
+            <sparkle:shortVersionString>1.6.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[## 更新内容
+
+- 新增支持静态 **HEIC/HEIF、WebP、AVIF、TIFF、BMP** 图片压缩，并同步更新访达右键菜单、结果面板拖拽与无头命令行 / MCP 工具。
+- 支持 **HDR JPEG 与 HDR HEIC** 增益图保留：默认完整保留 HDR 效果，可在设置或检查窗口中随时一键去除 HDR 以换取更小体积，检查窗口支持真实 HDR 高光对比。
+- **设置 → 通用** 新增「格式与 HDR」选项：可独立开关「允许自动将不透明 PNG 转为 JPG」（默认开启）、「允许自动转为 WebP」（默认关闭）以及「保留 HDR 效果」（默认开启）。
+- 检查窗口支持任意格式按需切换对比 **WebP**（保持清爽的 2–3 列视图），并对需要转换格式才能压缩的 BMP 及不支持的动图/特殊位深文件提供清晰的卡片状态区分。
+- 新增原生简体中文、繁體中文与英文界面支持（含访达右键扩展），自动跟随 macOS 系统语言。
+- 修复使用隐藏系统光标工具时全屏压缩动画无法揭晓的问题。
+
+### 安装提示
+
+打开下载的 DMG，将 Lithe 拖入「应用程序」文件夹即可；首次打开若系统弹出提示，请右键 Lithe 选择「打开」。
+
+---
+
+## What's New
+
+- Added compression support for static **HEIC/HEIF, WebP, AVIF, TIFF, and BMP** images across the app, Finder context menu, drag-and-drop panel, and headless CLI / MCP.
+- Added **HDR JPEG and HDR HEIC** gain map support: preserves HDR highlights by default, with a toggle in Settings and the Inspector to remove HDR for smaller files alongside live EDR preview.
+- Added **Format & HDR** preferences in **Settings → General** to toggle automatic opaque PNG-to-JPEG conversion (on by default), automatic WebP conversion for traditional formats (off by default), and HDR preservation (on by default).
+- Added on-demand **WebP** conversion and side-by-side comparison in the Inspector for any format (capped at 3 clean columns), plus distinct card states for BMP format conversion and unsupported animated/high-bit-depth files.
+- Added native macOS localization in Simplified Chinese, Traditional Chinese, and English (including the Finder extension).
+- Fixed a case where the compression overlay animation could stay visible when third-party tools hide the system cursor.
+
+### Installation
+
+Open the downloaded DMG and drag Lithe into **Applications**. If macOS shows a warning on first launch, right-click Lithe and choose **Open**.
+]]></description>
+            <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.0/Lithe-1.6.0.dmg" length="14305633" type="application/octet-stream" sparkle:edSignature="W/c9q+W1/kPH9pCJw67Vqvm+GYHcK8oF0bJplWBR0HPBU5G5ds7DIHuUVLAg2S+dXTWaJeWzaLI9vCED6qnJCA=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.0/Lithe1.6.0-1.5.3.delta" sparkle:deltaFrom="1.5.3" length="2177102" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="8scyYDrms1q+ebNvj0H0XiBocq5mY9Gpegd/CkVU+zvEel0yLvchlct3Dmf4BG/9m0W6CaGiXY42H1sT7fW6Bg=="/>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.0/Lithe1.6.0-1.5.2.delta" sparkle:deltaFrom="1.5.2" length="2199890" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="ohbD+Shlhi/w/Bue5UXfuOPAUBvA5M/vJnfMUcBtTJjAu8NQpXv9P9aUOL8Qvge/H0NDFZ2mVnw6CvZjJ/V6DQ=="/>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.0/Lithe1.6.0-1.5.1.delta" sparkle:deltaFrom="1.5.1" length="2199818" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="deWNYzJ/qXRFrkDJu+s519udDAcy5CLTtgwmNamIaOhq6bCsrH/iCVd42EYa6JAusg5PTLtPyy5SKWQIng5pDw=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.5.3</title>
             <pubDate>Sun, 27 Dec 2026 22:08:39 +0800</pubDate>
             <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.5.3</link>
@@ -56,37 +98,6 @@ Open the DMG, drag Lithe into Applications, and replace the previous version. If
             <sparkle:deltas>
                 <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.2/Lithe1.5.2-1.5.1.delta" sparkle:deltaFrom="1.5.1" length="13430" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="luSD3sVY+vsT+Ffs5TvW8idQic6jt61b1rwKiekJMZKN2v1Vna4HHS50xe64osXzmeP75xp+vT/TtFP+dQoFDw=="/>
             </sparkle:deltas>
-        </item>
-        <item>
-            <title>1.5.1</title>
-            <pubDate>Sun, 27 Dec 2026 21:01:25 +0800</pubDate>
-            <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.5.1</link>
-            <sparkle:version>1.5.1</sparkle:version>
-            <sparkle:shortVersionString>1.5.1</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Lithe 1.5.1
-
-## 新功能
-
-- **应用内自动更新**：内置 Sparkle 自动更新体验，支持检查更新、查看更新说明、应用内下载与一键安装重启；从本版本之后的升级将支持增量更新。更新重启后会自动打开「关于」页确认当前版本。
-
-## 改进与修复
-
-- **访达右键扩展自动同步**：修复安装或覆盖新版本后「用 Lithe 压缩」右键入口丢失、需要手动关闭再重新开启开关的问题；启动时自动清理残留重复注册并同步最新扩展，同时尊重你主动关闭的偏好设置。
-
-安装时请打开 DMG，将 Lithe 拖入“应用程序”并替换旧版本。如果 macOS 首次打开时显示提示，请右键 Lithe 并选择“打开”。
-
-## What's New
-
-- **Built-in automatic updates**: Powered by Sparkle for in-app update checks, release notes, downloading, and one-click install and relaunch, with incremental updates for releases going forward. After an update relaunches Lithe, it opens directly to the **About** tab.
-
-## Improvements & Fixes
-
-- **Automatic Finder context menu refresh**: Fixed an issue where the **Compress with Lithe** Finder menu item disappeared after installing or replacing a newer version until toggled off and back on. Lithe now cleans up stale duplicate registrations and refreshes the extension automatically on launch while respecting manual opt-out.
-
-Open the DMG, drag Lithe into Applications, and replace the previous version. If macOS shows a warning on first launch, right-click Lithe and choose **Open**.
-]]></description>
-            <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.1/Lithe-1.5.1.dmg" length="12865846" type="application/octet-stream" sparkle:edSignature="OusPQMIpCIvB9gSbK+7LEBOophhaCgXwbnf33c1Nu1hO/yozs2rirtnkANNEiNM3DL1W3ySusn+ril6Z9thNAQ=="/>
         </item>
     </channel>
 </rss>
