@@ -37,6 +37,9 @@ enum LitheDefaults {
     static let resizeReminderFileSizeMB = "resizeReminderFileSizeMB"
     static let resizeQuickPresetsData = "resizeQuickPresetsData"
     static let finderExtensionPromptSeen = "finderExtensionPromptSeen"
+    static let allowAutoConvertOpaquePNGToJPEG = "allowAutoConvertOpaquePNGToJPEG"
+    static let allowAutoConvertToWebP = "allowAutoConvertToWebP"
+    static let preserveHDRGainMap = "preserveHDRGainMap"
 
     static func register() {
         UserDefaults.standard.register(defaults: [
@@ -51,8 +54,24 @@ enum LitheDefaults {
             resizeReminderFileSizeEnabled: true,
             resizeReminderFileSizeMB: ResizeReminderPreferences.defaultFileSizeThresholdMB,
             finderExtensionPromptSeen: false,
+            allowAutoConvertOpaquePNGToJPEG: true,
+            allowAutoConvertToWebP: false,
+            preserveHDRGainMap: true,
             AppUpdateService.automaticRemindersKey: true,
         ])
+    }
+
+    static func compressionPreferences(
+        from defaults: UserDefaults = .standard
+    ) -> CompressionPreferences {
+        let allowPNGToJPEG = defaults.object(forKey: allowAutoConvertOpaquePNGToJPEG) as? Bool ?? true
+        let allowWebP = defaults.object(forKey: allowAutoConvertToWebP) as? Bool ?? false
+        let preserveHDR = defaults.object(forKey: preserveHDRGainMap) as? Bool ?? true
+        return CompressionPreferences(
+            allowAutoConvertOpaquePNGToJPEG: allowPNGToJPEG,
+            allowAutoConvertToWebP: allowWebP,
+            preserveHDRGainMap: preserveHDR
+        )
     }
 
     static func resizeReminderPreferences(
@@ -668,6 +687,8 @@ final class SessionItem: Identifiable {
     var snapshotURL: URL?
     var inputFormat: LitheImageFormat?
     var hasTransparency = false
+    var sourceHasHDRGainMap = false
+    var preserveHDR = true
     var originalByteCount: Int64 = 0
     var originalPixelSize: ImagePixelSize?
     var outputPixelSize: ImagePixelSize?
@@ -676,7 +697,7 @@ final class SessionItem: Identifiable {
     var selectedPNGCandidateID: UUID?
     var pngPreparationState: PNGCandidatePreparationState = .idle
     var pngPreparationGeneration = 0
-    var jpegCandidate: CompressionCandidate?
+    var candidatesByFormat: [LitheImageFormat: CompressionCandidate] = [:]
     var selectedFormat: LitheImageFormat?
     var publishedURL: URL? {
         didSet { refreshFilePresence() }
@@ -708,17 +729,72 @@ final class SessionItem: Identifiable {
         }
     }
 
-    var selectedCandidate: CompressionCandidate? {
-        switch selectedFormat {
-        case .png: pngCandidate
-        case .jpeg: jpegCandidate
-        case nil: nil
+    var jpegCandidate: CompressionCandidate? {
+        get { candidatesByFormat[.jpeg] }
+        set { candidatesByFormat[.jpeg] = newValue }
+    }
+
+    var webpCandidate: CompressionCandidate? {
+        get { candidatesByFormat[.webp] }
+        set { candidatesByFormat[.webp] = newValue }
+    }
+
+    var heicCandidate: CompressionCandidate? {
+        get { candidatesByFormat[.heic] }
+        set { candidatesByFormat[.heic] = newValue }
+    }
+
+    var avifCandidate: CompressionCandidate? {
+        get { candidatesByFormat[.avif] }
+        set { candidatesByFormat[.avif] = newValue }
+    }
+
+    var tiffCandidate: CompressionCandidate? {
+        get { candidatesByFormat[.tiff] }
+        set { candidatesByFormat[.tiff] = newValue }
+    }
+
+    var bmpCandidate: CompressionCandidate? {
+        get { candidatesByFormat[.bmp] }
+        set { candidatesByFormat[.bmp] = newValue }
+    }
+
+    func candidate(for format: LitheImageFormat) -> CompressionCandidate? {
+        if format == .png {
+            return pngCandidate
+        }
+        return candidatesByFormat[format]
+    }
+
+    func setCandidate(_ candidate: CompressionCandidate) {
+        if candidate.format == .png {
+            if let index = pngCandidates.firstIndex(where: { $0.id == candidate.id }) {
+                pngCandidates[index] = candidate
+            } else {
+                pngCandidates.append(candidate)
+            }
+            selectedPNGCandidateID = candidate.id
+            candidatesByFormat[.png] = candidate
+        } else {
+            candidatesByFormat[candidate.format] = candidate
         }
     }
 
+    var primarySourceFormatCandidate: CompressionCandidate? {
+        guard let inputFormat else { return nil }
+        return candidate(for: inputFormat)
+    }
+
+    var selectedCandidate: CompressionCandidate? {
+        selectedFormat.flatMap { candidate(for: $0) }
+    }
+
     var pngCandidate: CompressionCandidate? {
-        guard let selectedPNGCandidateID else { return pngCandidates.last }
-        return pngCandidates.first { $0.id == selectedPNGCandidateID } ?? pngCandidates.last
+        if let selectedPNGCandidateID,
+           let matched = pngCandidates.first(where: { $0.id == selectedPNGCandidateID }) {
+            return matched
+        }
+        return pngCandidates.last ?? candidatesByFormat[.png]
     }
 
     var effectiveResultURL: URL? {
@@ -766,7 +842,11 @@ final class SessionItem: Identifiable {
     }
 
     var canInspect: Bool {
-        snapshotURL != nil && (!pngCandidates.isEmpty || jpegCandidate != nil)
+        guard snapshotURL != nil else { return false }
+        if status == .needsFormatConversion {
+            return true
+        }
+        return !pngCandidates.isEmpty || !candidatesByFormat.isEmpty
     }
 
     var isResized: Bool { appliedResize != nil }
@@ -777,12 +857,12 @@ final class SessionItem: Identifiable {
         snapshotURL != nil
             && originalPixelSize != nil
             && !isRecompressing
-            && (status == .ready || status == .noBenefit)
+            && (status == .ready || status == .noBenefit || status == .needsFormatConversion)
     }
 
     var canRemoveRecord: Bool {
         switch status {
-        case .ready, .noBenefit, .failed: true
+        case .ready, .noBenefit, .needsFormatConversion, .unsupported, .failed: true
         case .snapshotting, .queued, .processing: false
         }
     }
@@ -873,12 +953,17 @@ final class SessionModel {
             if case .failed = $0.status { return true }
             return false
         }.count
+        let unsupported = items.filter {
+            if case .unsupported = $0.status { return true }
+            return false
+        }.count
         let original = items.reduce(Int64(0)) { $0 + $1.originalByteCount }
         let result = items.reduce(Int64(0)) { $0 + ($1.resultByteCount ?? $1.originalByteCount) }
         let percent = original > 0
             ? max(0, Int((Double(original - result) / Double(original) * 100).rounded()))
             : 0
         var text = L10n.fmt("session.summary", fallback: "%lld 张图片 · 共减少 %lld%%", count, percent)
+        if unsupported > 0 { text += L10n.fmt("session.summary.unsupportedSuffix", fallback: " · %lld 个不支持", unsupported) }
         if failed > 0 { text += L10n.fmt("session.summary.failedSuffix", fallback: " · %lld 个失败", failed) }
         return text
     }

@@ -6,6 +6,7 @@ REQUIRED_TOOLS=(
     pngquant
     cjpegli
     jpegtran
+    cwebp
 )
 
 verify_system_dependencies() {
@@ -120,6 +121,7 @@ grep -Fq "Usage:" <<< "$cjpegli_help"
 grep -Fq "PNG" <<< "$cjpegli_help"
 jpegtran_version=$(Vendor/bin/jpegtran -version 2>&1)
 grep -Fq "libjpeg-turbo version 3.2.0" <<< "$jpegtran_version"
+[[ "$(Vendor/bin/cwebp -version | head -n 1)" == "1.6.0" ]]
 
 SMOKE_DIR=$(mktemp -d /tmp/lithe-tool-smoke.XXXXXX)
 cleanup() {
@@ -138,11 +140,77 @@ Vendor/bin/oxipng -o 1 --strip safe "$SMOKE_DIR/oxipng.png" >/dev/null
 Vendor/bin/pngquant --force --quality 70-95 --output "$SMOKE_DIR/pngquant.png" "$SMOKE_DIR/input.png"
 Vendor/bin/cjpegli "$SMOKE_DIR/input.png" "$SMOKE_DIR/cjpegli.jpg" --quality=90
 Vendor/bin/jpegtran -copy none -optimize -progressive -outfile "$SMOKE_DIR/jpegtran.jpg" "$SMOKE_DIR/cjpegli.jpg"
+Vendor/bin/cwebp -quiet -q 80 -m 6 "$SMOKE_DIR/input.ppm" -o "$SMOKE_DIR/cwebp-ppm.webp"
+Vendor/bin/cwebp -quiet -lossless -z 6 "$SMOKE_DIR/input.png" -o "$SMOKE_DIR/cwebp-png.webp"
 
 verify_image "$SMOKE_DIR/oxipng.png" png
 verify_image "$SMOKE_DIR/pngquant.png" png
 verify_image "$SMOKE_DIR/cjpegli.jpg" jpeg
 verify_image "$SMOKE_DIR/jpegtran.jpg" jpeg
+verify_image "$SMOKE_DIR/cwebp-ppm.webp" webp
+verify_image "$SMOKE_DIR/cwebp-png.webp" webp
+
+python3 - "$SMOKE_DIR" <<'PY'
+import os
+import struct
+import subprocess
+import sys
+import zlib
+
+smoke_dir = sys.argv[1]
+w, h = 4, 4
+with open("/System/Library/ColorSync/Profiles/Display P3.icc", "rb") as f:
+    icc_bytes = f.read()
+
+def png_chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+raw = bytearray()
+for y in range(h):
+    raw.append(0)
+    for x in range(w):
+        alpha = 0 if x == 0 else (128 if x == 1 else 255)
+        raw.extend((x * 60, y * 60, 200, alpha))
+
+ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+iccp = b"Display P3\x00\x00" + zlib.compress(icc_bytes)
+png = (
+    b"\x89PNG\r\n\x1a\n"
+    + png_chunk(b"IHDR", ihdr)
+    + png_chunk(b"iCCP", iccp)
+    + png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+    + png_chunk(b"IEND", b"")
+)
+alpha_p3_png = os.path.join(smoke_dir, "alpha_p3.png")
+with open(alpha_p3_png, "wb") as f:
+    f.write(png)
+
+for name, args in (
+    ("cwebp-alpha-lossy.webp", ["-quiet", "-q", "80", "-m", "6", "-metadata", "icc"]),
+    ("cwebp-alpha-lossless.webp", ["-quiet", "-lossless", "-z", "6", "-metadata", "icc"]),
+):
+    out_path = os.path.join(smoke_dir, name)
+    subprocess.run(["Vendor/bin/cwebp", *args, alpha_p3_png, "-o", out_path], check=True)
+    with open(out_path, "rb") as f:
+        data = f.read()
+    assert len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP", name
+    pos = 12
+    chunks = {}
+    while pos + 8 <= len(data):
+        fourcc = data[pos:pos + 4]
+        size = struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        chunks[fourcc] = data[pos + 8:pos + 8 + size]
+        pos += 8 + size + (size & 1)
+    assert b"VP8X" in chunks and b"ICCP" in chunks, (name, list(chunks))
+    vp8x_flags = chunks[b"VP8X"][0]
+    assert (vp8x_flags & 0x30) == 0x30, f"{name}: VP8X flags missing ICCP/Alpha: {vp8x_flags:#x}"
+    meta = subprocess.check_output(
+        ["sips", "-g", "format", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "hasAlpha", "-g", "profile", out_path],
+        text=True,
+    )
+    assert "format: webp" in meta and "pixelWidth: 4" in meta and "pixelHeight: 4" in meta, meta
+    assert "hasAlpha: yes" in meta and "Display P3" in meta, meta
+PY
 
 CLI_BIN="$(pwd -P)/.build/tests/lithe"
 TOOLS_DIR="$(pwd -P)/Vendor/bin"
@@ -198,7 +266,7 @@ proc = subprocess.run([cli_bin, "version", "--json"], capture_output=True, text=
 version_report = json.loads(proc.stdout)
 assert version_report["schemaVersion"] == 1, version_report
 assert version_report["allToolsAvailable"] is True, version_report
-assert len(version_report["tools"]) == 4 and all(t["available"] for t in version_report["tools"]), version_report
+assert len(version_report["tools"]) == 5 and all(t["available"] for t in version_report["tools"]), version_report
 
 # 2. inspect --json
 proc = subprocess.run([cli_bin, "inspect", opaque_png, alpha_png, "--json"], capture_output=True, text=True, check=True)
@@ -228,6 +296,35 @@ for res in batch_report["results"]:
     assert res["outputPath"] and os.path.isfile(res["outputPath"]), res
     assert res["outputPath"] not in (opaque_png, alpha_png), res
 assert sha256(opaque_png) == opaque_hash and sha256(alpha_png) == alpha_hash, "originals modified"
+
+# 4b. multi-format CLI smoke: BMP (needs_format_conversion vs --auto-webp), WebP, HEIC, TIFF, HDR --strip-hdr
+bmp_img = os.path.join(smoke_dir, "sample.bmp")
+tiff_img = os.path.join(smoke_dir, "sample.tiff")
+heic_img = os.path.join(smoke_dir, "sample.heic")
+webp_img = os.path.join(smoke_dir, "sample.webp")
+subprocess.run(["sips", "-s", "format", "bmp", opaque_png, "--out", bmp_img], check=True, stdout=subprocess.DEVNULL)
+subprocess.run(["sips", "-s", "format", "tiff", opaque_png, "--out", tiff_img], check=True, stdout=subprocess.DEVNULL)
+subprocess.run(["sips", "-s", "format", "heic", "-s", "formatOptions", "98", opaque_png, "--out", heic_img], check=True, stdout=subprocess.DEVNULL)
+subprocess.run([os.path.join(os.environ["LITHE_TOOLS_DIR"], "cwebp"), "-quiet", "-q", "100", opaque_png, "-o", webp_img], check=True)
+
+proc = subprocess.run([cli_bin, "compress", bmp_img, "--out-dir", os.path.join(smoke_dir, "bmp-default"), "--json"], capture_output=True, text=True, check=True)
+bmp_default = json.loads(proc.stdout)
+assert bmp_default["summary"]["needsFormatConversion"] == 1 and bmp_default["results"][0]["status"] == "needs_format_conversion", bmp_default
+
+proc = subprocess.run([cli_bin, "compress", bmp_img, "--auto-webp", "--out-dir", os.path.join(smoke_dir, "bmp-webp"), "--json"], capture_output=True, text=True, check=True)
+bmp_webp = json.loads(proc.stdout)
+assert bmp_webp["summary"]["compressed"] == 1 and bmp_webp["results"][0]["outputFormat"] == "webp", bmp_webp
+
+proc = subprocess.run([cli_bin, "compress", webp_img, heic_img, tiff_img, "--out-dir", os.path.join(smoke_dir, "multi-out"), "--json"], capture_output=True, text=True, check=True)
+multi_report = json.loads(proc.stdout)
+assert multi_report["summary"]["failed"] == 0 and multi_report["summary"]["compressed"] == 3, multi_report
+
+# --strip-hdr flag smoke on JPEG
+jpg_img = os.path.join(smoke_dir, "sample.jpg")
+subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions", "98", opaque_png, "--out", jpg_img], check=True, stdout=subprocess.DEVNULL)
+proc = subprocess.run([cli_bin, "compress", jpg_img, "--strip-hdr", "--out-dir", os.path.join(smoke_dir, "hdr-strip"), "--json"], capture_output=True, text=True, check=True)
+strip_report = json.loads(proc.stdout)
+assert strip_report["summary"]["failed"] == 0 and strip_report["results"][0]["preservesHDRGainMap"] is False, strip_report
 
 # 5. mcp stdio round-trip
 mcp_requests = [

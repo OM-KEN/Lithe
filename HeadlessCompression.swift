@@ -22,6 +22,40 @@ enum HeadlessFormatOption: String, Codable, CaseIterable, Sendable {
     case auto
     case png
     case jpeg
+    case webp
+    case heic
+    case avif
+    case tiff
+    case bmp
+
+    /// Parses CLI / MCP values, accepting the common aliases `jpg`, `heif` and `tif`.
+    init?(argument: String) {
+        switch argument.lowercased() {
+        case "jpg": self = .jpeg
+        case "heif": self = .heic
+        case "tif": self = .tiff
+        default:
+            guard let value = HeadlessFormatOption(rawValue: argument.lowercased()) else {
+                return nil
+            }
+            self = value
+        }
+    }
+
+    static let supportedArgumentsDescription = "auto、jpeg（jpg）、png、webp、heic（heif）、avif、tiff（tif）或 bmp"
+
+    var targetFormat: LitheImageFormat? {
+        switch self {
+        case .auto: nil
+        case .png: .png
+        case .jpeg: .jpeg
+        case .webp: .webp
+        case .heic: .heic
+        case .avif: .avif
+        case .tiff: .tiff
+        case .bmp: .bmp
+        }
+    }
 }
 
 enum HeadlessQualityOption: Equatable, Sendable {
@@ -68,6 +102,26 @@ struct HeadlessCompressOptions: Sendable {
     var dryRun: Bool = false
     var recursive: Bool = false
     var jobs: Int = HeadlessCompression.defaultJobCount()
+    var allowAutoConvertOpaquePNGToJPEG: Bool = true
+    var allowAutoConvertToWebP: Bool = false
+    var preserveHDRGainMap: Bool = true
+
+    var preferences: CompressionPreferences {
+        CompressionPreferences(
+            allowAutoConvertOpaquePNGToJPEG: allowAutoConvertOpaquePNGToJPEG,
+            allowAutoConvertToWebP: allowAutoConvertToWebP,
+            preserveHDRGainMap: preserveHDRGainMap
+        )
+    }
+
+    /// Preferences for an explicit same-format request: never cross-converts, only HDR handling applies.
+    var sameFormatPreferences: CompressionPreferences {
+        CompressionPreferences(
+            allowAutoConvertOpaquePNGToJPEG: false,
+            allowAutoConvertToWebP: false,
+            preserveHDRGainMap: preserveHDRGainMap
+        )
+    }
 }
 
 struct HeadlessPixelSize: Codable, Equatable, Sendable {
@@ -90,6 +144,8 @@ struct HeadlessBatchSummary: Codable, Equatable, Sendable {
     let compressed: Int
     let noBenefit: Int
     let failed: Int
+    /// Items skipped with status `needs_format_conversion` (e.g. BMP); counted in `total`, not in `failed`.
+    var needsFormatConversion: Int = 0
     let formatChangedCount: Int
     let reviewRecommendedCount: Int
     let inputBytes: Int64
@@ -118,6 +174,8 @@ struct HeadlessImageResult: Codable, Equatable, Sendable {
     let reviewRecommended: Bool
     let notice: String?
     let error: String?
+    var sourceHasHDRGainMap: Bool = false
+    var preservesHDRGainMap: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case status
@@ -139,6 +197,8 @@ struct HeadlessImageResult: Codable, Equatable, Sendable {
         case reviewRecommended
         case notice
         case error
+        case sourceHasHDRGainMap
+        case preservesHDRGainMap
     }
 
     func encode(to encoder: Encoder) throws {
@@ -162,6 +222,8 @@ struct HeadlessImageResult: Codable, Equatable, Sendable {
         try container.encode(reviewRecommended, forKey: .reviewRecommended)
         try container.encode(notice, forKey: .notice)
         try container.encode(error, forKey: .error)
+        try container.encode(sourceHasHDRGainMap, forKey: .sourceHasHDRGainMap)
+        try container.encode(preservesHDRGainMap, forKey: .preservesHDRGainMap)
     }
 }
 
@@ -185,6 +247,7 @@ struct HeadlessInspectItem: Codable, Equatable, Sendable {
     let dpiHeight: Double?
     let jpegSubsampling: String?
     let error: String?
+    var hasHDRGainMap: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case path
@@ -199,6 +262,7 @@ struct HeadlessInspectItem: Codable, Equatable, Sendable {
         case dpiHeight
         case jpegSubsampling
         case error
+        case hasHDRGainMap
     }
 
     func encode(to encoder: Encoder) throws {
@@ -215,6 +279,7 @@ struct HeadlessInspectItem: Codable, Equatable, Sendable {
         try container.encode(dpiHeight, forKey: .dpiHeight)
         try container.encode(jpegSubsampling, forKey: .jpegSubsampling)
         try container.encode(error, forKey: .error)
+        try container.encode(hasHDRGainMap, forKey: .hasHDRGainMap)
     }
 }
 
@@ -317,10 +382,10 @@ final class HeadlessCancellationToken: @unchecked Sendable {
 
 enum HeadlessCompression {
     static let schemaVersion = 1
-    static let fallbackVersion = "1.5.3"
-    static let requiredToolNames = ["cjpegli", "jpegtran", "oxipng", "pngquant"]
+    static let fallbackVersion = "1.6.0"
+    static let requiredToolNames = ["cjpegli", "cwebp", "jpegtran", "oxipng", "pngquant"]
     static let abandonedSessionGracePeriod: TimeInterval = 600
-    private static let supportedExtensions: Set<String> = ["jpg", "jpeg", "png"]
+    private static let supportedExtensions: Set<String> = LitheImageFormat.supportedFileExtensions
 
     static func defaultJobCount(
         activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount
@@ -639,8 +704,8 @@ enum HeadlessCompression {
             guard PNGPaletteCandidatePolicy.maximumColors.contains(pngColors) else {
                 throw HeadlessError.invalidArgument("--png-colors 仅支持 64、128、192 或 256。")
             }
-            if options.format == .jpeg {
-                throw HeadlessError.invalidArgument("--png-colors 仅用于 PNG 输出，不能与 --format jpeg 同时使用。")
+            if options.format != .auto && options.format != .png {
+                throw HeadlessError.invalidArgument("--png-colors 仅用于 PNG 输出，不能与 --format \(options.format.rawValue) 同时使用。")
             }
         }
         let outputModeCount = [
@@ -748,17 +813,16 @@ enum HeadlessCompression {
             let stem = inputURL.deletingPathExtension().lastPathComponent
             let ext = inputURL.pathExtension.lowercased()
             let plannedFormats: [LitheImageFormat]
-            switch options.format {
-            case .png:
-                plannedFormats = [.png]
-            case .jpeg:
-                plannedFormats = [.jpeg]
-            case .auto:
-                if ext == "jpg" || ext == "jpeg" {
-                    plannedFormats = [.jpeg]
+            if let target = options.format.targetFormat {
+                plannedFormats = [target]
+            } else if let detected = LitheImageFormat.fromFileExtension(ext) {
+                if detected == .bmp && options.allowAutoConvertToWebP {
+                    plannedFormats = [.webp]
                 } else {
-                    plannedFormats = [.png]
+                    plannedFormats = [detected]
                 }
+            } else {
+                plannedFormats = [.png]
             }
             for format in plannedFormats {
                 let target = outDirURL
@@ -784,11 +848,13 @@ enum HeadlessCompression {
     private struct EvaluationOutcome {
         let inputFormat: LitheImageFormat
         let hasTransparency: Bool
+        var hasHDRGainMap: Bool = false
         let originalSize: ImagePixelSize
         let originalBytes: Int64
         let selectedCandidate: CompressionCandidate?
         let reviewRecommended: Bool
         let failureMessage: String?
+        var needsFormatConversion: Bool = false
     }
 
     private static func processSingleImage(
@@ -852,6 +918,32 @@ enum HeadlessCompression {
         }
 
         guard let candidate = evaluation.selectedCandidate else {
+            if evaluation.needsFormatConversion {
+                let notice = "\(evaluation.inputFormat.displayName) 为无压缩位图，需要转换格式后才能压缩（可使用 --format webp / --format png / --format jpeg，或添加 --auto-webp）。"
+                return HeadlessImageResult(
+                    status: "needs_format_conversion",
+                    inputPath: sourceURL.path,
+                    outputPath: nil,
+                    inputFormat: evaluation.inputFormat.rawValue,
+                    outputFormat: nil,
+                    formatChanged: false,
+                    replacedOriginal: false,
+                    hasTransparency: evaluation.hasTransparency,
+                    originalSize: HeadlessPixelSize(evaluation.originalSize),
+                    outputSize: nil,
+                    inputBytes: evaluation.originalBytes,
+                    outputBytes: evaluation.originalBytes,
+                    savedBytes: 0,
+                    savedPercent: 0,
+                    ssim: nil,
+                    backend: nil,
+                    reviewRecommended: false,
+                    notice: notice,
+                    error: nil,
+                    sourceHasHDRGainMap: evaluation.hasHDRGainMap,
+                    preservesHDRGainMap: false
+                )
+            }
             let notice = "原图已是较优结果，未生成新文件。"
             return HeadlessImageResult(
                 status: "no_benefit",
@@ -872,7 +964,9 @@ enum HeadlessCompression {
                 backend: nil,
                 reviewRecommended: false,
                 notice: notice,
-                error: nil
+                error: nil,
+                sourceHasHDRGainMap: evaluation.hasHDRGainMap,
+                preservesHDRGainMap: false
             )
         }
 
@@ -897,7 +991,8 @@ enum HeadlessCompression {
                     hasTransparency: evaluation.hasTransparency,
                     originalSize: evaluation.originalSize,
                     inputBytes: evaluation.originalBytes,
-                    error: extensionError
+                    error: extensionError,
+                    sourceHasHDRGainMap: evaluation.hasHDRGainMap
                 )
             }
         }
@@ -910,6 +1005,9 @@ enum HeadlessCompression {
                 inPlace: options.inPlace,
                 sourceName: sourceURL.lastPathComponent,
                 outputName: plannedDisplayName(sourceURL: sourceURL, format: candidate.format, options: options),
+                sourceHasHDRGainMap: evaluation.hasHDRGainMap,
+                preservesHDRGainMap: candidate.preservesHDRGainMap,
+                requestedPreserveHDR: options.preserveHDRGainMap,
                 reviewRecommended: evaluation.reviewRecommended,
                 dryRun: true
             )
@@ -932,7 +1030,9 @@ enum HeadlessCompression {
                 backend: candidate.backend.rawValue,
                 reviewRecommended: evaluation.reviewRecommended,
                 notice: notice,
-                error: nil
+                error: nil,
+                sourceHasHDRGainMap: evaluation.hasHDRGainMap,
+                preservesHDRGainMap: candidate.preservesHDRGainMap
             )
         }
 
@@ -943,7 +1043,8 @@ enum HeadlessCompression {
                 hasTransparency: evaluation.hasTransparency,
                 originalSize: evaluation.originalSize,
                 inputBytes: evaluation.originalBytes,
-                error: HeadlessError.cancelled.localizedDescription
+                error: HeadlessError.cancelled.localizedDescription,
+                sourceHasHDRGainMap: evaluation.hasHDRGainMap
             )
         }
 
@@ -966,6 +1067,9 @@ enum HeadlessCompression {
                 inPlace: options.inPlace,
                 sourceName: sourceURL.lastPathComponent,
                 outputName: finalURL.lastPathComponent,
+                sourceHasHDRGainMap: evaluation.hasHDRGainMap,
+                preservesHDRGainMap: candidate.preservesHDRGainMap,
+                requestedPreserveHDR: options.preserveHDRGainMap,
                 reviewRecommended: evaluation.reviewRecommended,
                 dryRun: false
             )
@@ -988,7 +1092,9 @@ enum HeadlessCompression {
                 backend: candidate.backend.rawValue,
                 reviewRecommended: evaluation.reviewRecommended,
                 notice: notice,
-                error: nil
+                error: nil,
+                sourceHasHDRGainMap: evaluation.hasHDRGainMap,
+                preservesHDRGainMap: candidate.preservesHDRGainMap
             )
         case let .failure(message, preservedOutputURL):
             return HeadlessImageResult(
@@ -1010,7 +1116,9 @@ enum HeadlessCompression {
                 backend: preservedOutputURL != nil ? candidate.backend.rawValue : nil,
                 reviewRecommended: false,
                 notice: preservedOutputURL.map { "已保留新文件 \($0.lastPathComponent) 与原图。" },
-                error: message
+                error: message,
+                sourceHasHDRGainMap: evaluation.hasHDRGainMap,
+                preservesHDRGainMap: preservedOutputURL != nil ? candidate.preservesHDRGainMap : false
             )
         }
     }
@@ -1024,40 +1132,141 @@ enum HeadlessCompression {
         fileStore: SessionFileStore
     ) throws -> EvaluationOutcome {
         let decoded = try ImageDecoder.decode(snapshotURL)
+        var outcome = try evaluateCandidate(
+            decoded: decoded,
+            snapshotURL: snapshotURL,
+            itemID: itemID,
+            generation: generation,
+            options: options,
+            engine: engine,
+            fileStore: fileStore
+        )
+        outcome.hasHDRGainMap = decoded.hasHDRGainMap
+        return outcome
+    }
+
+    private static func evaluateCandidate(
+        decoded: DecodedImage,
+        snapshotURL: URL,
+        itemID: UUID,
+        generation: Int,
+        options: HeadlessCompressOptions,
+        engine: CompressionEngine,
+        fileStore: SessionFileStore
+    ) throws -> EvaluationOutcome {
         let originalSize = decoded.pixelSize
         let originalBytes = try fileSizeOrThrow(snapshotURL)
         let isResized = options.resize?.targetSize(for: originalSize) != nil
         let quality = options.quality.compressionQuality
         let minimumSSIM = options.quality.minimumSSIM
+        let preferences = options.preferences
+        let sameFormatPreferences = options.sameFormatPreferences
 
-        if options.format == .jpeg, decoded.hasTransparency {
-            throw CompressionEngineError.validationFailed("透明图片不能转为 JPEG")
+        if decoded.hasTransparency {
+            if options.format == .jpeg {
+                throw CompressionEngineError.validationFailed("透明图片不能转为 JPEG")
+            }
+            if options.format == .bmp {
+                throw CompressionEngineError.validationFailed("透明图片不能转为 BMP")
+            }
         }
         if options.pngColors != nil, decoded.format != .png {
             throw HeadlessError.invalidArgument("--png-colors 仅支持 PNG 输入。")
+        }
+
+        func engineOutcome(_ result: CompressionResult) -> EvaluationOutcome {
+            EvaluationOutcome(
+                inputFormat: result.inputFormat,
+                hasTransparency: result.hasTransparency,
+                originalSize: result.originalPixelSize ?? originalSize,
+                originalBytes: result.originalByteCount,
+                selectedCandidate: result.selectedCandidate,
+                reviewRecommended: result.reviewRecommended,
+                failureMessage: result.candidateFailureMessage,
+                needsFormatConversion: result.needsFormatConversion
+            )
+        }
+
+        func makeOutcome(
+            _ candidate: CompressionCandidate?,
+            accepts: Bool,
+            review: Bool = false,
+            failure: String? = nil
+        ) -> EvaluationOutcome {
+            EvaluationOutcome(
+                inputFormat: decoded.format,
+                hasTransparency: decoded.hasTransparency,
+                originalSize: originalSize,
+                originalBytes: originalBytes,
+                selectedCandidate: accepts ? candidate : nil,
+                reviewRecommended: accepts && review,
+                failureMessage: failure
+            )
+        }
+
+        func needsConversionOutcome() -> EvaluationOutcome {
+            EvaluationOutcome(
+                inputFormat: decoded.format,
+                hasTransparency: decoded.hasTransparency,
+                originalSize: originalSize,
+                originalBytes: originalBytes,
+                selectedCandidate: nil,
+                reviewRecommended: false,
+                failureMessage: nil,
+                needsFormatConversion: true
+            )
+        }
+
+        func rethrowIfCancelled(_ error: Error) throws {
+            if case CompressionEngineError.cancelled = error { throw error }
+            if let toolError = error as? ToolRunnerError, case .cancelled = toolError {
+                throw error
+            }
+        }
+
+        func recompress(_ format: LitheImageFormat) throws -> CompressionCandidate {
+            try engine.recompress(
+                snapshotURL: snapshotURL,
+                itemID: itemID,
+                generation: generation,
+                format: format,
+                quality: quality,
+                resize: options.resize,
+                preserveHDR: options.preserveHDRGainMap,
+                fileStore: fileStore
+            )
+        }
+
+        func acceptsSameFormat(_ candidate: CompressionCandidate) -> Bool {
+            isResized
+                || (candidate.ssim >= minimumSSIM
+                    && CompressionPolicy.hasEffectiveSaving(
+                        originalBytes: originalBytes,
+                        resultBytes: candidate.byteCount
+                    ))
+        }
+
+        func acceptsCrossFormat(_ candidate: CompressionCandidate) -> Bool {
+            ExplicitRecompressionPolicy.accepts(
+                originalBytes: originalBytes,
+                resultBytes: candidate.byteCount,
+                isResized: isResized
+            )
         }
 
         // Standard preset path: delegates straight to CompressionEngine.compress for exact GUI parity.
         if options.pngColors == nil, let preset = options.quality.effectivePreset {
             switch options.format {
             case .auto:
-                let result = try engine.compress(
+                return engineOutcome(try engine.compress(
                     snapshotURL: snapshotURL,
                     itemID: itemID,
                     generation: generation,
                     preset: preset,
                     resize: options.resize,
+                    preferences: preferences,
                     fileStore: fileStore
-                )
-                return EvaluationOutcome(
-                    inputFormat: result.inputFormat,
-                    hasTransparency: result.hasTransparency,
-                    originalSize: result.originalPixelSize ?? originalSize,
-                    originalBytes: result.originalByteCount,
-                    selectedCandidate: result.selectedCandidate,
-                    reviewRecommended: result.reviewRecommended,
-                    failureMessage: result.candidateFailureMessage
-                )
+                ))
             case .png where decoded.format == .png:
                 let result = try engine.compress(
                     snapshotURL: snapshotURL,
@@ -1065,6 +1274,7 @@ enum HeadlessCompression {
                     generation: generation,
                     preset: preset,
                     resize: options.resize,
+                    preferences: sameFormatPreferences,
                     fileStore: fileStore
                 )
                 let pngCandidate = result.pngCandidate
@@ -1099,26 +1309,18 @@ enum HeadlessCompression {
                     reviewRecommended: false,
                     failureMessage: result.candidateFailureMessage
                 )
-            case .jpeg where decoded.format == .jpeg:
-                let result = try engine.compress(
-                    snapshotURL: snapshotURL,
-                    itemID: itemID,
-                    generation: generation,
-                    preset: preset,
-                    resize: options.resize,
-                    fileStore: fileStore
-                )
-                return EvaluationOutcome(
-                    inputFormat: result.inputFormat,
-                    hasTransparency: result.hasTransparency,
-                    originalSize: result.originalPixelSize ?? originalSize,
-                    originalBytes: result.originalByteCount,
-                    selectedCandidate: result.selectedCandidate,
-                    reviewRecommended: result.reviewRecommended,
-                    failureMessage: result.candidateFailureMessage
-                )
             default:
-                break
+                if let target = options.format.targetFormat, target == decoded.format {
+                    return engineOutcome(try engine.compress(
+                        snapshotURL: snapshotURL,
+                        itemID: itemID,
+                        generation: generation,
+                        preset: preset,
+                        resize: options.resize,
+                        preferences: sameFormatPreferences,
+                        fileStore: fileStore
+                    ))
+                }
             }
         }
 
@@ -1126,15 +1328,7 @@ enum HeadlessCompression {
         let pngCandidateProvider: () throws -> CompressionCandidate? = {
             if let requestedColors = options.pngColors, decoded.format == .png {
                 if requestedColors == PNGPaletteCandidatePolicy.initialMaximumColors {
-                    return try engine.recompress(
-                        snapshotURL: snapshotURL,
-                        itemID: itemID,
-                        generation: generation,
-                        format: .png,
-                        quality: quality,
-                        resize: options.resize,
-                        fileStore: fileStore
-                    )
+                    return try recompress(.png)
                 }
                 let paletteCandidates = try engine.preparePNGPaletteCandidates(
                     snapshotURL: snapshotURL,
@@ -1151,152 +1345,20 @@ enum HeadlessCompression {
                 }
                 throw CompressionEngineError.validationFailed("无法生成 \(requestedColors) 色 PNG 候选")
             }
-            return try engine.recompress(
-                snapshotURL: snapshotURL,
-                itemID: itemID,
-                generation: generation,
-                format: .png,
-                quality: quality,
-                resize: options.resize,
-                fileStore: fileStore
-            )
+            return try recompress(.png)
         }
 
-        switch options.format {
-        case .jpeg:
-            let candidate = try engine.recompress(
-                snapshotURL: snapshotURL,
-                itemID: itemID,
-                generation: generation,
-                format: .jpeg,
-                quality: quality,
-                resize: options.resize,
-                fileStore: fileStore
-            )
-            let accepts: Bool
-            if decoded.format == .png {
-                accepts = ExplicitRecompressionPolicy.accepts(
-                    originalBytes: originalBytes,
-                    resultBytes: candidate.byteCount,
-                    isResized: isResized
-                )
-            } else {
-                accepts = isResized
-                    || (candidate.ssim >= minimumSSIM
-                        && CompressionPolicy.hasEffectiveSaving(
-                            originalBytes: originalBytes,
-                            resultBytes: candidate.byteCount
-                        ))
-            }
-            return EvaluationOutcome(
-                inputFormat: decoded.format,
-                hasTransparency: decoded.hasTransparency,
-                originalSize: originalSize,
-                originalBytes: originalBytes,
-                selectedCandidate: accepts ? candidate : nil,
-                reviewRecommended: accepts && candidate.ssim < minimumSSIM,
-                failureMessage: nil
-            )
-
-        case .png:
-            guard let candidate = try pngCandidateProvider() else {
-                return EvaluationOutcome(
-                    inputFormat: decoded.format,
-                    hasTransparency: decoded.hasTransparency,
-                    originalSize: originalSize,
-                    originalBytes: originalBytes,
-                    selectedCandidate: nil,
-                    reviewRecommended: false,
-                    failureMessage: nil
-                )
-            }
-            let accepts: Bool
-            if decoded.format == .jpeg || options.pngColors != nil {
-                accepts = ExplicitRecompressionPolicy.accepts(
-                    originalBytes: originalBytes,
-                    resultBytes: candidate.byteCount,
-                    isResized: isResized
-                )
-            } else {
-                accepts = isResized
-                    || (candidate.ssim >= minimumSSIM
-                        && CompressionPolicy.hasEffectiveSaving(
-                            originalBytes: originalBytes,
-                            resultBytes: candidate.byteCount
-                        ))
-            }
-            return EvaluationOutcome(
-                inputFormat: decoded.format,
-                hasTransparency: decoded.hasTransparency,
-                originalSize: originalSize,
-                originalBytes: originalBytes,
-                selectedCandidate: accepts ? candidate : nil,
-                reviewRecommended: accepts
-                    && (candidate.ssim < minimumSSIM || candidate.isBelowReferenceQuality),
-                failureMessage: nil
-            )
-
-        case .auto:
-            if decoded.format == .jpeg {
-                let candidate = try engine.recompress(
-                    snapshotURL: snapshotURL,
-                    itemID: itemID,
-                    generation: generation,
-                    format: .jpeg,
-                    quality: quality,
-                    resize: options.resize,
-                    fileStore: fileStore
-                )
-                let accepts = isResized
-                    || (candidate.ssim >= minimumSSIM
-                        && CompressionPolicy.hasEffectiveSaving(
-                            originalBytes: originalBytes,
-                            resultBytes: candidate.byteCount
-                        ))
-                return EvaluationOutcome(
-                    inputFormat: decoded.format,
-                    hasTransparency: false,
-                    originalSize: originalSize,
-                    originalBytes: originalBytes,
-                    selectedCandidate: accepts ? candidate : nil,
-                    reviewRecommended: accepts && candidate.ssim < minimumSSIM,
-                    failureMessage: nil
-                )
-            }
-
-            if decoded.hasTransparency {
+        // PNG recompression without explicit format; may also weigh an opaque-PNG JPEG candidate.
+        func automaticPNGOutcome() throws -> EvaluationOutcome {
+            if decoded.hasTransparency || !preferences.allowAutoConvertOpaquePNGToJPEG {
                 guard let png = try pngCandidateProvider() else {
-                    return EvaluationOutcome(
-                        inputFormat: .png,
-                        hasTransparency: true,
-                        originalSize: originalSize,
-                        originalBytes: originalBytes,
-                        selectedCandidate: nil,
-                        reviewRecommended: false,
-                        failureMessage: nil
-                    )
+                    return makeOutcome(nil, accepts: false)
                 }
-                let accepts = options.pngColors != nil
-                    ? ExplicitRecompressionPolicy.accepts(
-                        originalBytes: originalBytes,
-                        resultBytes: png.byteCount,
-                        isResized: isResized
-                    )
-                    : (isResized
-                        || (png.ssim >= minimumSSIM
-                            && CompressionPolicy.hasEffectiveSaving(
-                                originalBytes: originalBytes,
-                                resultBytes: png.byteCount
-                            )))
-                return EvaluationOutcome(
-                    inputFormat: .png,
-                    hasTransparency: true,
-                    originalSize: originalSize,
-                    originalBytes: originalBytes,
-                    selectedCandidate: accepts ? png : nil,
-                    reviewRecommended: accepts
-                        && (png.ssim < minimumSSIM || png.isBelowReferenceQuality),
-                    failureMessage: nil
+                let accepts = options.pngColors != nil ? acceptsCrossFormat(png) : acceptsSameFormat(png)
+                return makeOutcome(
+                    png,
+                    accepts: accepts,
+                    review: png.ssim < minimumSSIM || png.isBelowReferenceQuality
                 )
             }
 
@@ -1306,27 +1368,13 @@ enum HeadlessCompression {
             do {
                 pngCandidate = try pngCandidateProvider()
             } catch {
-                if case CompressionEngineError.cancelled = error { throw error }
-                if let toolError = error as? ToolRunnerError, case .cancelled = toolError {
-                    throw error
-                }
+                try rethrowIfCancelled(error)
                 failures.append("PNG：\(error.localizedDescription)")
             }
             do {
-                jpegCandidate = try engine.recompress(
-                    snapshotURL: snapshotURL,
-                    itemID: itemID,
-                    generation: generation,
-                    format: .jpeg,
-                    quality: quality,
-                    resize: options.resize,
-                    fileStore: fileStore
-                )
+                jpegCandidate = try recompress(.jpeg)
             } catch {
-                if case CompressionEngineError.cancelled = error { throw error }
-                if let toolError = error as? ToolRunnerError, case .cancelled = toolError {
-                    throw error
-                }
+                try rethrowIfCancelled(error)
                 failures.append("JPEG：\(error.localizedDescription)")
             }
             if pngCandidate == nil && jpegCandidate == nil {
@@ -1346,30 +1394,112 @@ enum HeadlessCompression {
                 },
                 isResized: isResized
             )
+            let failureMessage = failures.isEmpty ? nil : failures.joined(separator: "；")
             switch decision {
             case let .candidate(format, reviewRecommended):
                 let chosen = format == .jpeg ? jpegCandidate : pngCandidate
-                return EvaluationOutcome(
-                    inputFormat: .png,
-                    hasTransparency: false,
-                    originalSize: originalSize,
-                    originalBytes: originalBytes,
-                    selectedCandidate: chosen,
-                    reviewRecommended: reviewRecommended
+                return makeOutcome(
+                    chosen,
+                    accepts: true,
+                    review: reviewRecommended
                         || (format == .png && chosen?.isBelowReferenceQuality == true),
-                    failureMessage: failures.isEmpty ? nil : failures.joined(separator: "；")
+                    failure: failureMessage
                 )
-            case .noBenefit:
+            case .noBenefit, .needsFormatConversion:
+                return makeOutcome(nil, accepts: false, failure: failureMessage)
+            }
+        }
+
+        // Optional WebP competitor for traditional formats (--auto-webp) in custom-quality mode.
+        func applyAutoWebP(to native: EvaluationOutcome) throws -> EvaluationOutcome {
+            guard preferences.allowAutoConvertToWebP, decoded.format.isTraditionalFormat else {
+                return native
+            }
+            var base = native
+            base.needsFormatConversion = false
+            let webp: CompressionCandidate
+            do {
+                webp = try recompress(.webp)
+            } catch {
+                try rethrowIfCancelled(error)
+                let message = "WebP：\(error.localizedDescription)"
                 return EvaluationOutcome(
-                    inputFormat: .png,
-                    hasTransparency: false,
-                    originalSize: originalSize,
-                    originalBytes: originalBytes,
-                    selectedCandidate: nil,
-                    reviewRecommended: false,
-                    failureMessage: failures.isEmpty ? nil : failures.joined(separator: "；")
+                    inputFormat: base.inputFormat,
+                    hasTransparency: base.hasTransparency,
+                    originalSize: base.originalSize,
+                    originalBytes: base.originalBytes,
+                    selectedCandidate: base.selectedCandidate,
+                    reviewRecommended: base.reviewRecommended,
+                    failureMessage: [base.failureMessage, message].compactMap { $0 }.joined(separator: "；"),
+                    needsFormatConversion: native.needsFormatConversion && base.selectedCandidate == nil
                 )
             }
+            guard acceptsSameFormat(webp) else { return base }
+            if let nativeCandidate = base.selectedCandidate {
+                let ratio = Double(webp.byteCount) / Double(max(1, nativeCandidate.byteCount))
+                guard webp.ssim >= 0.95, ratio <= 0.80 else { return base }
+            }
+            return EvaluationOutcome(
+                inputFormat: base.inputFormat,
+                hasTransparency: base.hasTransparency,
+                originalSize: base.originalSize,
+                originalBytes: base.originalBytes,
+                selectedCandidate: webp,
+                reviewRecommended: webp.ssim < minimumSSIM,
+                failureMessage: base.failureMessage
+            )
+        }
+
+        switch options.format {
+        case .jpeg:
+            let candidate = try recompress(.jpeg)
+            let accepts = decoded.format == .jpeg ? acceptsSameFormat(candidate) : acceptsCrossFormat(candidate)
+            return makeOutcome(candidate, accepts: accepts, review: candidate.ssim < minimumSSIM)
+
+        case .png:
+            guard let candidate = try pngCandidateProvider() else {
+                return makeOutcome(nil, accepts: false)
+            }
+            let accepts = decoded.format != .png || options.pngColors != nil
+                ? acceptsCrossFormat(candidate)
+                : acceptsSameFormat(candidate)
+            return makeOutcome(
+                candidate,
+                accepts: accepts,
+                review: candidate.ssim < minimumSSIM || candidate.isBelowReferenceQuality
+            )
+
+        case .webp, .heic, .avif, .tiff, .bmp:
+            guard let target = options.format.targetFormat else {
+                return makeOutcome(nil, accepts: false)
+            }
+            if target == .bmp, decoded.format == .bmp, !isResized {
+                return needsConversionOutcome()
+            }
+            let candidate = try recompress(target)
+            let accepts = target == decoded.format ? acceptsSameFormat(candidate) : acceptsCrossFormat(candidate)
+            return makeOutcome(candidate, accepts: accepts, review: candidate.ssim < minimumSSIM)
+
+        case .auto:
+            let native: EvaluationOutcome
+            switch decoded.format {
+            case .jpeg, .webp, .heic, .avif, .tiff:
+                let candidate = try recompress(decoded.format)
+                native = makeOutcome(
+                    candidate,
+                    accepts: acceptsSameFormat(candidate),
+                    review: candidate.ssim < minimumSSIM
+                )
+            case .png:
+                native = try automaticPNGOutcome()
+            case .bmp:
+                if isResized {
+                    native = makeOutcome(try recompress(.bmp), accepts: true)
+                } else {
+                    native = needsConversionOutcome()
+                }
+            }
+            return try applyAutoWebP(to: native)
         }
     }
 
@@ -1506,7 +1636,8 @@ enum HeadlessCompression {
                     dpiWidth: dpiWidth,
                     dpiHeight: dpiHeight,
                     jpegSubsampling: nil,
-                    error: CompressionEngineError.animatedPNG.localizedDescription
+                    error: CompressionEngineError.animatedPNG.localizedDescription,
+                    hasHDRGainMap: false
                 )
             }
             let decoded = try? ImageDecoder.decode(url)
@@ -1522,12 +1653,14 @@ enum HeadlessCompression {
                 dpiWidth: dpiWidth,
                 dpiHeight: dpiHeight,
                 jpegSubsampling: nil,
-                error: decoded == nil ? CompressionEngineError.decodeFailed.localizedDescription : nil
+                error: decoded == nil ? CompressionEngineError.decodeFailed.localizedDescription : nil,
+                hasHDRGainMap: false
             )
         }
         if type == UTType.jpeg.identifier {
             let hasICC = EmbeddedICCProfileDetector.containsProfile(at: url, format: .jpeg)
             let subsampling = JPEGChromaSubsamplingDetector.detect(at: url)?.displayName
+            let hasHDR = ImageDecoder.hasHDRGainMap(in: source)
             return HeadlessInspectItem(
                 path: url.path,
                 format: LitheImageFormat.jpeg.rawValue,
@@ -1540,9 +1673,58 @@ enum HeadlessCompression {
                 dpiWidth: dpiWidth,
                 dpiHeight: dpiHeight,
                 jpegSubsampling: subsampling,
-                error: nil
+                error: nil,
+                hasHDRGainMap: hasHDR
             )
         }
+
+        let detectedFormat: LitheImageFormat? = switch type {
+        case UTType.webP.identifier: .webp
+        case UTType.heic.identifier, UTType.heif.identifier, "public.heics": .heic
+        case "public.avif", "public.avis": .avif
+        case UTType.tiff.identifier: .tiff
+        case UTType.bmp.identifier: .bmp
+        default: nil
+        }
+
+        if let format = detectedFormat {
+            let hasHDR = format.supportsHDRGainMap && ImageDecoder.hasHDRGainMap(in: source)
+            do {
+                let decoded = try ImageDecoder.decode(url)
+                return HeadlessInspectItem(
+                    path: url.path,
+                    format: format.rawValue,
+                    pixelSize: HeadlessPixelSize(decoded.pixelSize),
+                    byteCount: bytes,
+                    hasTransparency: decoded.hasTransparency,
+                    isAnimatedPNG: false,
+                    hasEmbeddedICCProfile: decoded.hasEmbeddedICCProfile,
+                    orientation: orientation,
+                    dpiWidth: dpiWidth,
+                    dpiHeight: dpiHeight,
+                    jpegSubsampling: nil,
+                    error: nil,
+                    hasHDRGainMap: decoded.hasHDRGainMap
+                )
+            } catch {
+                return HeadlessInspectItem(
+                    path: url.path,
+                    format: format.rawValue,
+                    pixelSize: headerSize,
+                    byteCount: bytes,
+                    hasTransparency: nil,
+                    isAnimatedPNG: false,
+                    hasEmbeddedICCProfile: nil,
+                    orientation: orientation,
+                    dpiWidth: dpiWidth,
+                    dpiHeight: dpiHeight,
+                    jpegSubsampling: nil,
+                    error: error.localizedDescription,
+                    hasHDRGainMap: hasHDR
+                )
+            }
+        }
+
         return HeadlessInspectItem(
             path: url.path,
             format: type,
@@ -1555,7 +1737,8 @@ enum HeadlessCompression {
             dpiWidth: dpiWidth,
             dpiHeight: dpiHeight,
             jpegSubsampling: nil,
-            error: CompressionEngineError.unsupportedFormat.localizedDescription
+            error: CompressionEngineError.unsupportedFormat.localizedDescription,
+            hasHDRGainMap: false
         )
     }
 
@@ -1572,6 +1755,26 @@ enum HeadlessCompression {
         case .jpeg:
             guard ext == "jpg" || ext == "jpeg" else {
                 return "输出文件扩展名 .\(ext.isEmpty ? "(无)" : ext) 与实际输出格式 JPEG 不一致，已拒绝写入（如需保留 .png 后缀请使用 --format png）。"
+            }
+        case .webp:
+            guard ext == "webp" else {
+                return "输出文件扩展名 .\(ext.isEmpty ? "(无)" : ext) 与实际输出格式 WebP 不一致，已拒绝写入。"
+            }
+        case .heic:
+            guard ext == "heic" || ext == "heif" else {
+                return "输出文件扩展名 .\(ext.isEmpty ? "(无)" : ext) 与实际输出格式 HEIC 不一致，已拒绝写入。"
+            }
+        case .avif:
+            guard ext == "avif" else {
+                return "输出文件扩展名 .\(ext.isEmpty ? "(无)" : ext) 与实际输出格式 AVIF 不一致，已拒绝写入。"
+            }
+        case .tiff:
+            guard ext == "tif" || ext == "tiff" else {
+                return "输出文件扩展名 .\(ext.isEmpty ? "(无)" : ext) 与实际输出格式 TIFF 不一致，已拒绝写入。"
+            }
+        case .bmp:
+            guard ext == "bmp" else {
+                return "输出文件扩展名 .\(ext.isEmpty ? "(无)" : ext) 与实际输出格式 BMP 不一致，已拒绝写入。"
             }
         }
         return nil
@@ -1606,6 +1809,9 @@ enum HeadlessCompression {
         inPlace: Bool,
         sourceName: String,
         outputName: String,
+        sourceHasHDRGainMap: Bool,
+        preservesHDRGainMap: Bool,
+        requestedPreserveHDR: Bool,
         reviewRecommended: Bool,
         dryRun: Bool
     ) -> String? {
@@ -1621,6 +1827,16 @@ enum HeadlessCompression {
                         "不透明 PNG 已自动转为 JPEG，输出为 \(outputName)（如需保留 PNG 格式请使用 --format png）。"
                     )
                 }
+            } else if outputFormat == .webp, requestedFormat == .auto {
+                if inPlace {
+                    parts.append(
+                        "已自动将 \(inputFormat.displayName) 转为 WebP，输出路径由 \(sourceName) 变更为 \(outputName)；如代码或文档中引用了原路径请同步更新。"
+                    )
+                } else {
+                    parts.append(
+                        "已自动将 \(inputFormat.displayName) 转为 WebP，输出为 \(outputName)。"
+                    )
+                }
             } else if inPlace {
                 parts.append(
                     "已按要求将 \(inputFormat.displayName) 转为 \(outputFormat.displayName)，输出路径由 \(sourceName) 变更为 \(outputName)；如代码或文档中引用了原路径请同步更新。"
@@ -1629,6 +1845,13 @@ enum HeadlessCompression {
                 parts.append(
                     "已按要求将 \(inputFormat.displayName) 转为 \(outputFormat.displayName)，输出为 \(outputName)。"
                 )
+            }
+        }
+        if sourceHasHDRGainMap && !preservesHDRGainMap {
+            if !requestedPreserveHDR {
+                parts.append("已按要求移除 HDR 增益图（输出为 SDR）。")
+            } else if !outputFormat.supportsHDRGainMap {
+                parts.append("目标格式 \(outputFormat.displayName) 不支持 HDR 增益图，输出已转为 SDR。")
             }
         }
         if reviewRecommended {
@@ -1646,7 +1869,8 @@ enum HeadlessCompression {
         hasTransparency: Bool? = nil,
         originalSize: ImagePixelSize? = nil,
         inputBytes: Int64,
-        error: String
+        error: String,
+        sourceHasHDRGainMap: Bool = false
     ) -> HeadlessImageResult {
         HeadlessImageResult(
             status: "failed",
@@ -1667,7 +1891,9 @@ enum HeadlessCompression {
             backend: nil,
             reviewRecommended: false,
             notice: nil,
-            error: error
+            error: error,
+            sourceHasHDRGainMap: sourceHasHDRGainMap,
+            preservesHDRGainMap: false
         )
     }
 
@@ -1677,6 +1903,7 @@ enum HeadlessCompression {
     ) -> HeadlessBatchReport {
         var compressed = 0
         var noBenefit = 0
+        var needsFormatConversion = 0
         var failed = 0
         var formatChangedCount = 0
         var reviewRecommendedCount = 0
@@ -1687,6 +1914,7 @@ enum HeadlessCompression {
             switch item.status {
             case "compressed": compressed += 1
             case "no_benefit": noBenefit += 1
+            case "needs_format_conversion": needsFormatConversion += 1
             default: failed += 1
             }
             if item.formatChanged { formatChangedCount += 1 }
@@ -1704,6 +1932,7 @@ enum HeadlessCompression {
                 compressed: compressed,
                 noBenefit: noBenefit,
                 failed: failed,
+                needsFormatConversion: needsFormatConversion,
                 formatChangedCount: formatChangedCount,
                 reviewRecommendedCount: reviewRecommendedCount,
                 inputBytes: inputBytes,

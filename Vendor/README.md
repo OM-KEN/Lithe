@@ -1,6 +1,6 @@
 # 内嵌压缩工具
 
-Lithe 的发布包包含四个 arm64 + x86_64 universal 命令行工具。`build.sh` 将它们复制到 `Lithe.app/Contents/Resources/Tools` 并与 App 一起签名。运行时只会执行 App 资源目录中的固定工具，不搜索 Homebrew、`PATH` 或其他外部安装；工具不可用或候选验证失败时，压缩引擎使用 ImageIO 的保守后备路径。
+Lithe 的发布包包含五个 arm64 + x86_64 universal 命令行工具。`build.sh` 将它们复制到 `Lithe.app/Contents/Resources/Tools` 并与 App 一起签名。运行时只会执行 App 资源目录中的固定工具，不搜索 Homebrew、`PATH` 或其他外部安装；工具不可用或候选验证失败时，压缩引擎使用 ImageIO 的保守后备路径。
 
 ## 固定版本与官方来源
 
@@ -10,6 +10,7 @@ Lithe 的发布包包含四个 arm64 + x86_64 universal 命令行工具。`build
 | `pngquant` | pngquant 3.0.3 | 官方 crates.io crate `68a12bdd8825f9989f4ee9a6ab0b42727dae57728b939ef63453366697a07232`；crate VCS commit `2e953d9cbc282393022038673856623dcbeb389a` | GPL-3.0-or-later；原始 pngquant/libimagequant 部分另含 BSD 条款 | `vendor-pngquant.sh` |
 | `cjpegli` | google/jpegli commit `031a0077f5799a6041004267fc12b956c1f52a20` | 官方 GitHub source archive `269b3a75d6b2da2351f7fb2d642043f60f9b6d1bd5839f20c0d7c569be073367` | BSD-3-Clause；附上游 Additional IP Rights Grant (Patents) | `vendor-jpegli.sh` |
 | `jpegtran` | libjpeg-turbo 3.2.0 | 官方 source archive `6f30092cef9fb839779646608f4ee14ae3cbac989c47fa05e841b0841f09878e` | IJG License + Modified BSD-3-Clause | `vendor-jpegtran.sh` |
+| `cwebp` | libwebp 1.6.0 | 官方 source archive `e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564` | BSD-3-Clause；附上游 Additional IP Rights Grant (Patents) | `vendor-webp.sh` |
 | `Sparkle.framework` | Sparkle 2.11.1 | 官方发布包 `Sparkle-2.11.1.tar.xz` (`d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98`) | MIT（含 bsdiff BSD 2-Clause 等附带条款） | 官方 universal 发行包（存放于 `Vendor/Sparkle/`） |
 
 源码 URL、全部固定点和校验和直接写在各脚本中，并随许可证资源保留可读 provenance。生成脚本不会向系统安装工具。
@@ -79,6 +80,21 @@ Jpegli 的输入层还包含 APNG Disassembler 2.8（zlib License）。上游 Jp
 - `licenses/libjpeg-turbo-LICENSE.md`
 - `licenses/libjpeg-turbo-README.ijg`
 
+### cwebp / libwebp 1.6.0
+
+`vendor-webp.sh` 为 arm64 与 x86_64 分别从官方源码静态编译 libpng 1.6.58 与 libwebp 1.6.0（启用 `libwebpmux`、`libwebpdemux` 与 PNG 输入支持，关闭共享库与 JPEG/TIFF/GIF/WIC/GL/SDL 自动发现），再合并为 macOS 14.0+ universal `cwebp`。产物动态链接的只有 macOS 系统库 `libz` 与 `libSystem`，原生支持 PNG（含 Alpha 与 `-metadata icc`）、PPM/PGM/PAM 与 WebP 输入，以及 `-q`、`-m`、`-lossless`、`-z` 等常用编码参数。
+
+直接构建依赖：
+
+- libpng 1.6.58，source SHA-256 `8c9b05b675ca7301a458df2c2e46f26e1d41ff36b8863f8c33530bc58c2e6225`，静态链接，PNG Reference Library License v2。
+- zlib 使用 macOS 系统动态库（`/usr/lib/libz.1.dylib`）。
+
+许可证与专利授权：
+
+- `licenses/libwebp-COPYING.txt`
+- `licenses/libwebp-PATENTS.txt`
+- `licenses/libwebp-libpng-LICENSE.txt`
+
 ### Sparkle 2.11.1
 
 `Vendor/Sparkle/Sparkle.framework` 取自官方 `Sparkle-2.11.1.tar.xz` universal 发行包（arm64 + x86_64），由 `build.sh` 拷贝至 `Lithe.app/Contents/Frameworks/Sparkle.framework` 并按由内向外顺序对嵌套 XPC 服务、`Autoupdate`、`Updater.app` 与框架本身重新签名（无头 `lithe` CLI 助手不链接 Sparkle）。配套的官方命令行工具（`generate_appcast`、`sign_update`、`generate_keys`、`BinaryDelta`）保存在 `Vendor/Sparkle/bin/`，仅用于发布签名与生成增量更新，不打包进 App。
@@ -94,6 +110,7 @@ Jpegli 的输入层还包含 APNG Disassembler 2.8（zlib License）。上游 Jp
 ./vendor-pngquant.sh
 ./vendor-jpegli.sh
 ./vendor-jpegtran.sh
+./vendor-webp.sh
 ```
 
 各脚本的验证边界如下：
@@ -102,6 +119,7 @@ Jpegli 的输入层还包含 APNG Disassembler 2.8（zlib License）。上游 Jp
 - pngquant：所有直接输入 SHA-256、`Cargo.lock`、两个 slice 的架构/LC_UUID/macOS 最低版本/动态依赖/版本，以及一次真实 PNG 压缩。
 - Jpegli：所有直接输入 SHA-256、两个 slice 的架构/macOS 最低版本/动态依赖/签名、CLI 输入能力，以及真实 PPM 和 PNG 编码。
 - jpegtran：源码与构建工具 SHA-256、两个目标架构、非系统动态依赖和版本。
+- cwebp：libwebp 与 libpng 源码 SHA-256、两个 slice 的架构/LC_UUID/macOS 最低版本/系统动态依赖/签名/版本，以及真实 PPM 与带 Alpha + Display P3 ICC 的 PNG 有损/无损编码与 WebP 再编码验证。
 
 之后运行：
 
@@ -110,4 +128,4 @@ Jpegli 的输入层还包含 APNG Disassembler 2.8（zlib License）。上游 Jp
 ./build.sh
 ```
 
-`run-tests.sh` 会执行项目核心测试、四工具的架构/系统动态依赖/身份检查，以及真实 PNG/JPEG smoke test；上面的 vendor 脚本分别负责各自产物更完整的来源与工具级验证。`build.sh` 会再次验证每个工具包含 arm64 与 x86_64，并将列入发布清单的全部许可证文件复制到 App 资源目录。
+`run-tests.sh` 会执行项目核心测试、五工具的架构/系统动态依赖/身份检查，以及真实 PNG/JPEG/WebP smoke test；上面的 vendor 脚本分别负责各自产物更完整的来源与工具级验证。`build.sh` 会再次验证每个工具包含 arm64 与 x86_64，并将列入发布清单的全部许可证文件复制到 App 资源目录。

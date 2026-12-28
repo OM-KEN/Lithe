@@ -63,6 +63,22 @@ Rust 依赖的精确版本、crate 校验和及许可证文本保存在：
 - 完整许可证与合规说明：`Vendor/licenses/libjpeg-turbo-LICENSE.md`。
 - IJG notice 与致谢：`Vendor/licenses/libjpeg-turbo-README.ijg`。
 
+## cwebp / libwebp 1.6.0
+
+- 上游：https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz（镜像仓库：https://github.com/webmproject/libwebp/releases/tag/v1.6.0）
+- 归档 SHA-256：`e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564`
+- 用途：WebP 有损与无损编码（含 Alpha 通道与 ICC 色彩配置保留）。
+- 许可证：BSD-3-Clause；附上游 Additional IP Rights Grant (Patents)。
+- 许可证原文：`Vendor/licenses/libwebp-COPYING.txt`。
+- 上游附加专利授权：`Vendor/licenses/libwebp-PATENTS.txt`。
+
+随 `cwebp` 静态链接的直接依赖：
+
+- libpng 1.6.58：PNG Reference Library License v2；原文为 `Vendor/licenses/libwebp-libpng-LICENSE.txt`。
+- zlib 使用 macOS 系统库。
+
+`libwebp-PATENTS.txt` 是随 libwebp 上游源码提供的 Additional IP Rights Grant (Patents)，其终止条件和授权范围以原文为准。
+
 ## Sparkle 2.11.1
 
 - 上游：https://github.com/sparkle-project/Sparkle/releases/tag/2.11.1
@@ -71,4 +87,4 @@ Rust 依赖的精确版本、crate 校验和及许可证文本保存在：
 - 许可证：MIT 及附带第三方条款（含 bsdiff BSD 2-Clause 等）。
 - 完整许可证与声明：`Vendor/licenses/Sparkle-LICENSE.txt`。
 
-固定来源、SHA-256、静态/系统链接决策与可复现生成步骤见 `Vendor/README.md` 及四个 `vendor-*.sh` 脚本。
+固定来源、SHA-256、静态/系统链接决策与可复现生成步骤见 `Vendor/README.md` 及五个 `vendor-*.sh` 脚本。

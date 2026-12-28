@@ -7,6 +7,7 @@ private struct InitialCompressionJob: Sendable {
     let sourceURL: URL
     let automaticTrashEnabled: Bool
     let destinationDirectory: URL?
+    let preferences: CompressionPreferences
 }
 
 private struct TrashCandidate: Sendable {
@@ -158,7 +159,7 @@ final class SessionCoordinator: @unchecked Sendable {
             return standardized
         }
         guard !supported.isEmpty else {
-            model.bannerMessage = L10n.tr("session.banner.supportedFormatsOnly", fallback: "仅支持本地 JPG、JPEG 和静态 PNG 文件")
+            model.bannerMessage = L10n.tr("session.banner.supportedFormatsOnly", fallback: "仅支持本地静态 JPG、PNG、WebP、HEIC、AVIF、TIFF 和 BMP 文件")
             model.bannerUndoAction = nil
             showPanel()
             resetAutoCloseTimer()
@@ -214,6 +215,7 @@ final class SessionCoordinator: @unchecked Sendable {
         let requestID = UUID()
         let automaticTrash = UserDefaults.standard.bool(forKey: LitheDefaults.autoTrashOriginals)
         let destinationDirectory = fixedDestinationDirectory()
+        let preferences = LitheDefaults.compressionPreferences()
         let newItems = urls.map {
             SessionItem(
                 requestID: requestID,
@@ -241,7 +243,8 @@ final class SessionCoordinator: @unchecked Sendable {
                 requestID: requestID,
                 sourceURL: $0.sourceURL,
                 automaticTrashEnabled: $0.automaticTrashEnabled,
-                destinationDirectory: destinationDirectory
+                destinationDirectory: destinationDirectory,
+                preferences: preferences
             )
         }
         worker.async { [weak self] in
@@ -355,6 +358,7 @@ final class SessionCoordinator: @unchecked Sendable {
                 itemID: job.itemID,
                 generation: generation,
                 preset: .balanced,
+                preferences: job.preferences,
                 fileStore: fileStore
             )
             if let selected = result.selectedCandidate {
@@ -389,6 +393,18 @@ final class SessionCoordinator: @unchecked Sendable {
                         }
                     }
                 }
+            } else if result.needsFormatConversion {
+                clipboardResults.set(.noBenefit(job.sourceURL), at: index)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.applyNeedsFormatConversion(
+                            itemID: job.itemID,
+                            generation: generation,
+                            snapshot: snapshot,
+                            result: result
+                        )
+                    }
+                }
             } else {
                 clipboardResults.set(.noBenefit(job.sourceURL), at: index)
                 DispatchQueue.main.async {
@@ -404,11 +420,17 @@ final class SessionCoordinator: @unchecked Sendable {
             }
         } catch {
             clipboardResults.set(.failed, at: index)
+            let itemStatus: SessionItemStatus
+            if let engineError = error as? CompressionEngineError, engineError.isUnsupportedInput {
+                itemStatus = .unsupported(engineError.localizedDescription)
+            } else {
+                itemStatus = .failed(error.localizedDescription)
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let item = self.model.item(id: job.itemID),
                           item.generation == generation else { return }
-                    item.status = .failed(error.localizedDescription)
+                    item.status = itemStatus
                 }
             }
         }
@@ -427,6 +449,8 @@ final class SessionCoordinator: @unchecked Sendable {
             item.snapshotURL = snapshot
             item.inputFormat = result.inputFormat
             item.hasTransparency = result.hasTransparency
+            item.sourceHasHDRGainMap = result.hasHDRGainMap
+            item.preserveHDR = result.preserveHDR
             item.originalByteCount = result.originalByteCount
             item.originalPixelSize = result.originalPixelSize
             item.outputPixelSize = result.selectedCandidate?.pixelSize ?? result.originalPixelSize
@@ -434,7 +458,7 @@ final class SessionCoordinator: @unchecked Sendable {
             item.pngCandidates = result.pngCandidates
             item.selectedPNGCandidateID = result.selectedPNGCandidateID
             item.pngPreparationState = .idle
-            item.jpegCandidate = result.jpegCandidate
+            item.candidatesByFormat = result.candidatesByFormat
             item.selectedFormat = result.selectedFormat
             item.reviewRecommended = result.reviewRecommended
             item.generationFailureMessage = result.candidateFailureMessage
@@ -467,6 +491,8 @@ final class SessionCoordinator: @unchecked Sendable {
             item.snapshotURL = snapshot
             item.inputFormat = result.inputFormat
             item.hasTransparency = result.hasTransparency
+            item.sourceHasHDRGainMap = result.hasHDRGainMap
+            item.preserveHDR = result.preserveHDR
             item.originalByteCount = result.originalByteCount
             item.originalPixelSize = result.originalPixelSize
             item.outputPixelSize = result.originalPixelSize
@@ -474,10 +500,38 @@ final class SessionCoordinator: @unchecked Sendable {
             item.pngCandidates = result.pngCandidates
             item.selectedPNGCandidateID = result.selectedPNGCandidateID
             item.pngPreparationState = .idle
-            item.jpegCandidate = result.jpegCandidate
+            item.candidatesByFormat = result.candidatesByFormat
             item.selectedFormat = nil
             item.generationFailureMessage = result.candidateFailureMessage
             item.status = .noBenefit
+        }
+        showPanel()
+    }
+
+    private func applyNeedsFormatConversion(
+        itemID: UUID,
+        generation: Int,
+        snapshot: URL,
+        result: CompressionResult
+    ) {
+        guard let item = model.item(id: itemID) else { return }
+        item.applyIfCurrent(generation: generation) {
+            item.snapshotURL = snapshot
+            item.inputFormat = result.inputFormat
+            item.hasTransparency = result.hasTransparency
+            item.sourceHasHDRGainMap = result.hasHDRGainMap
+            item.preserveHDR = result.preserveHDR
+            item.originalByteCount = result.originalByteCount
+            item.originalPixelSize = result.originalPixelSize
+            item.outputPixelSize = result.originalPixelSize
+            item.appliedResize = nil
+            item.pngCandidates = result.pngCandidates
+            item.selectedPNGCandidateID = result.selectedPNGCandidateID
+            item.pngPreparationState = .idle
+            item.candidatesByFormat = result.candidatesByFormat
+            item.selectedFormat = nil
+            item.generationFailureMessage = result.candidateFailureMessage
+            item.status = .needsFormatConversion
         }
         showPanel()
     }
@@ -584,7 +638,7 @@ final class SessionCoordinator: @unchecked Sendable {
         switch item.status {
         case .ready:
             return item.publishedOutputExists ? item.publishedURL : nil
-        case .noBenefit:
+        case .noBenefit, .needsFormatConversion:
             return item.sourceFileExists ? item.sourceURL : nil
         default:
             return nil
@@ -625,7 +679,7 @@ final class SessionCoordinator: @unchecked Sendable {
             previous: { [weak self] in self?.moveInspector(by: -1) },
             next: { [weak self] in self?.moveInspector(by: 1) },
             selectItem: { [weak self] itemID in self?.selectInspectorItem(itemID) },
-            selectCandidate: { [weak self] format in self?.publishExistingCandidate(format: format) },
+            selectCandidate: { [weak self] format in self?.selectCandidate(format: format) },
             recompress: { [weak self] quality in self?.recompressCurrentItem(quality: quality) },
             resize: { [weak self] option in
                 guard let self, let id = self.model.inspectorItemID else { return }
@@ -634,7 +688,8 @@ final class SessionCoordinator: @unchecked Sendable {
             preparePNGPaletteCandidates: { [weak self] in self?.preparePNGPaletteCandidates() },
             selectPNGCandidate: { [weak self] candidateID in
                 self?.publishPNGCandidate(candidateID: candidateID)
-            }
+            },
+            setPreserveHDR: { [weak self] preserve in self?.setPreserveHDR(preserve) }
         )
     }
 
@@ -813,8 +868,50 @@ final class SessionCoordinator: @unchecked Sendable {
     private func recompressCurrentItem(quality: CompressionQuality) {
         guard let id = model.inspectorItemID,
               let item = model.item(id: id),
-              let snapshot = item.snapshotURL,
-              let format = item.selectedFormat ?? item.pngCandidate?.format ?? item.jpegCandidate?.format else {
+              let format = item.selectedFormat
+                ?? item.primarySourceFormatCandidate?.format
+                ?? item.candidatesByFormat.keys.first
+                ?? item.inputFormat else {
+            return
+        }
+        recompressItem(
+            itemID: id,
+            format: format,
+            quality: quality,
+            preserveHDR: item.preserveHDR
+        )
+    }
+
+    private func setPreserveHDR(_ preserve: Bool) {
+        guard let id = model.inspectorItemID,
+              let item = model.item(id: id),
+              item.sourceHasHDRGainMap,
+              item.preserveHDR != preserve else { return }
+        let previousPreserveHDR = item.preserveHDR
+        let quality = item.selectedCandidate?.quality ?? .default
+        item.preserveHDR = preserve
+        guard let activeFormat = item.selectedFormat ?? item.inputFormat,
+              activeFormat.supportsHDRGainMap else {
+            return
+        }
+        recompressItem(
+            itemID: id,
+            format: activeFormat,
+            quality: quality,
+            preserveHDR: preserve,
+            fallbackPreserveHDROnFailure: previousPreserveHDR
+        )
+    }
+
+    private func recompressItem(
+        itemID id: UUID,
+        format: LitheImageFormat,
+        quality: CompressionQuality,
+        preserveHDR: Bool,
+        fallbackPreserveHDROnFailure: Bool? = nil
+    ) {
+        guard let item = model.item(id: id),
+              let snapshot = item.snapshotURL else {
             return
         }
         cancelPNGPreparation(itemID: id)
@@ -849,6 +946,7 @@ final class SessionCoordinator: @unchecked Sendable {
                     format: format,
                     quality: quality,
                     resize: appliedResize,
+                    preserveHDR: preserveHDR,
                     fileStore: self.fileStore
                 )
                 guard !self.cancellationState.isCancelled else {
@@ -886,6 +984,7 @@ final class SessionCoordinator: @unchecked Sendable {
                             generation: generation,
                             candidate: candidate,
                             publication: publication,
+                            fallbackPreserveHDROnFailure: fallbackPreserveHDROnFailure,
                             error: nil
                         )
                     }
@@ -898,6 +997,7 @@ final class SessionCoordinator: @unchecked Sendable {
                             generation: generation,
                             candidate: nil,
                             publication: nil,
+                            fallbackPreserveHDROnFailure: fallbackPreserveHDROnFailure,
                             error: error
                         )
                     }
@@ -906,12 +1006,24 @@ final class SessionCoordinator: @unchecked Sendable {
         }
     }
 
-    private func publishExistingCandidate(format: LitheImageFormat) {
+    private func selectCandidate(format: LitheImageFormat) {
         guard let id = model.inspectorItemID,
-              let item = model.item(id: id),
-              item.selectedFormat != format,
-              let candidate = format == .png ? item.pngCandidate : item.jpegCandidate else { return }
-        publishExistingCandidate(candidate, itemID: id)
+              let item = model.item(id: id) else { return }
+        if item.selectedFormat == format, item.status == .ready {
+            return
+        }
+        if let candidate = item.candidate(for: format),
+           (!item.sourceHasHDRGainMap || !format.supportsHDRGainMap || candidate.preservesHDRGainMap == item.preserveHDR) {
+            publishExistingCandidate(candidate, itemID: id)
+        } else {
+            let quality = item.selectedCandidate?.quality ?? .default
+            recompressItem(
+                itemID: id,
+                format: format,
+                quality: quality,
+                preserveHDR: item.preserveHDR
+            )
+        }
     }
 
     private func publishPNGCandidate(candidateID: UUID) {
@@ -1062,6 +1174,9 @@ final class SessionCoordinator: @unchecked Sendable {
         let currentFingerprint = item.publishedFingerprint
         let preset = item.selectedCandidate?.quality.preset ?? .balanced
         let destination = fixedDestinationDirectory()
+        var preferences = LitheDefaults.compressionPreferences()
+        preferences.preserveHDRGainMap = item.preserveHDR
+        let preserveHDR = item.preserveHDR
 
         worker.async { [weak self] in
             guard let self else { return }
@@ -1077,6 +1192,8 @@ final class SessionCoordinator: @unchecked Sendable {
                     generation: generation,
                     preset: preset,
                     resize: option,
+                    preferences: preferences,
+                    preserveHDR: preserveHDR,
                     fileStore: self.fileStore
                 )
                 guard !self.cancellationState.isCancelled else {
@@ -1198,6 +1315,8 @@ final class SessionCoordinator: @unchecked Sendable {
         guard let result, let publication else { return }
         item.inputFormat = result.inputFormat
         item.hasTransparency = result.hasTransparency
+        item.sourceHasHDRGainMap = result.hasHDRGainMap
+        item.preserveHDR = result.preserveHDR
         item.originalByteCount = result.originalByteCount
         item.originalPixelSize = result.originalPixelSize ?? item.originalPixelSize
         item.appliedResize = result.appliedResize
@@ -1205,7 +1324,7 @@ final class SessionCoordinator: @unchecked Sendable {
         item.pngCandidates = result.pngCandidates
         item.selectedPNGCandidateID = result.selectedPNGCandidateID
         item.pngPreparationState = .idle
-        item.jpegCandidate = result.jpegCandidate
+        item.candidatesByFormat = result.candidatesByFormat
         item.selectedFormat = result.selectedFormat
         item.reviewRecommended = result.reviewRecommended
         item.publishedURL = publication.0
@@ -1254,6 +1373,8 @@ final class SessionCoordinator: @unchecked Sendable {
         item.isRecompressing = false
         item.inputFormat = result.inputFormat
         item.hasTransparency = result.hasTransparency
+        item.sourceHasHDRGainMap = result.hasHDRGainMap
+        item.preserveHDR = result.preserveHDR
         item.originalByteCount = result.originalByteCount
         item.originalPixelSize = result.originalPixelSize ?? item.originalPixelSize
         item.appliedResize = nil
@@ -1261,14 +1382,14 @@ final class SessionCoordinator: @unchecked Sendable {
         item.pngCandidates = result.pngCandidates
         item.selectedPNGCandidateID = result.selectedPNGCandidateID
         item.pngPreparationState = .idle
-        item.jpegCandidate = result.jpegCandidate
+        item.candidatesByFormat = result.candidatesByFormat
         item.selectedFormat = nil
         item.reviewRecommended = false
         item.publishedURL = nil
         item.publishedFingerprint = nil
         item.preservedOldOutput = preservedOldOutput
         item.generationFailureMessage = result.candidateFailureMessage
-        item.status = .noBenefit
+        item.status = result.needsFormatConversion ? .needsFormatConversion : .noBenefit
         if let snapshot = item.snapshotURL {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 guard let image = ImageThumbnailLoader.makeThumbnail(for: snapshot) else { return }
@@ -1308,6 +1429,7 @@ final class SessionCoordinator: @unchecked Sendable {
         generation: Int,
         candidate: CompressionCandidate?,
         publication: (URL, PublishedFingerprint, preservedOldOutput: Bool)?,
+        fallbackPreserveHDROnFailure: Bool? = nil,
         error: Error?
     ) {
         defer {
@@ -1324,23 +1446,20 @@ final class SessionCoordinator: @unchecked Sendable {
         guard let item = model.item(id: itemID), item.generation == generation else { return }
         item.isRecompressing = false
         if let error {
+            if let fallbackPreserveHDROnFailure {
+                item.preserveHDR = fallbackPreserveHDROnFailure
+            }
             item.generationFailureMessage = error.localizedDescription
             model.bannerMessage = error.localizedDescription
             model.bannerUndoAction = nil
             return
         }
         guard let candidate, let publication else { return }
-        if candidate.format == .png {
-            if let index = item.pngCandidates.firstIndex(where: { $0.id == candidate.id }) {
-                item.pngCandidates[index] = candidate
-            } else {
-                item.pngCandidates.append(candidate)
-            }
-            item.selectedPNGCandidateID = candidate.id
-        } else {
-            item.jpegCandidate = candidate
-        }
+        item.setCandidate(candidate)
         item.selectedFormat = candidate.format
+        if item.sourceHasHDRGainMap, candidate.format.supportsHDRGainMap {
+            item.preserveHDR = candidate.preservesHDRGainMap
+        }
         item.outputPixelSize = candidate.pixelSize ?? item.outputPixelSize
         item.publishedURL = publication.0
         item.publishedFingerprint = publication.1
@@ -1898,7 +2017,7 @@ final class SessionCoordinator: @unchecked Sendable {
     }
 
     private static func isSupportedRegularImage(_ url: URL) -> Bool {
-        guard ["jpg", "jpeg", "png"].contains(url.pathExtension.lowercased()),
+        guard LitheImageFormat.supportedFileExtensions.contains(url.pathExtension.lowercased()),
               let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
               values.isRegularFile == true else { return false }
         return true

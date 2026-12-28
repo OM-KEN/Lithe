@@ -255,10 +255,28 @@ enum LitheCLI {
 
             case "--format":
                 let raw = try value()
-                guard let format = HeadlessFormatOption(rawValue: raw) else {
-                    throw HeadlessError.invalidArgument("--format 仅支持 auto、png 或 jpeg。")
+                guard let format = HeadlessFormatOption(argument: raw) else {
+                    throw HeadlessError.invalidArgument("--format 仅支持 \(HeadlessFormatOption.supportedArgumentsDescription)。")
                 }
                 options.format = format
+
+            case "--no-png-to-jpeg":
+                guard inlineValue == nil else {
+                    throw HeadlessError.invalidArgument("--no-png-to-jpeg 不接受参数值。")
+                }
+                options.allowAutoConvertOpaquePNGToJPEG = false
+
+            case "--auto-webp":
+                guard inlineValue == nil else {
+                    throw HeadlessError.invalidArgument("--auto-webp 不接受参数值。")
+                }
+                options.allowAutoConvertToWebP = true
+
+            case "--strip-hdr":
+                guard inlineValue == nil else {
+                    throw HeadlessError.invalidArgument("--strip-hdr 不接受参数值。")
+                }
+                options.preserveHDRGainMap = false
 
             case "--png-colors":
                 let raw = try value()
@@ -373,6 +391,11 @@ enum LitheCLI {
             case "compressed":
                 let dest = item.outputPath ?? "(dry-run)"
                 var line = "\(prefix)已压缩  \(name) -> \(dest)  (\(formatBytes(item.inputBytes)) -> \(formatBytes(item.outputBytes)), -\(String(format: "%.2f", item.savedPercent))%)"
+                if item.preservesHDRGainMap {
+                    line += " [HDR 已保留]"
+                } else if item.sourceHasHDRGainMap {
+                    line += " [HDR 已移除]"
+                }
                 if item.reviewRecommended {
                     line += " [建议人工核对原图与输出文件路径]"
                 }
@@ -382,14 +405,17 @@ enum LitheCLI {
                 }
             case "no_benefit":
                 lines.append("\(prefix)已跳过  \(name)  （原图已是较优结果，未生成新文件）")
+            case "needs_format_conversion":
+                lines.append("\(prefix)需转格式 \(name)  （\(item.notice ?? "需要转换格式后才能压缩")）")
             default:
                 lines.append("\(prefix)失败    \(name)  （\(item.error ?? "未知错误")）")
             }
         }
         let s = report.summary
         if s.total != 1 || s.failed > 0 {
+            let needsConvText = s.needsFormatConversion > 0 ? "，需转换格式 \(s.needsFormatConversion)" : ""
             lines.append(
-                "\(prefix)总计 \(s.total)：已压缩 \(s.compressed)，无明显收益 \(s.noBenefit)，失败 \(s.failed)；总体积 \(formatBytes(s.inputBytes)) -> \(formatBytes(s.outputBytes))（节省 \(formatBytes(s.savedBytes))，\(String(format: "%.2f", s.savedPercent))%）"
+                "\(prefix)总计 \(s.total)：已压缩 \(s.compressed)，无明显收益 \(s.noBenefit)\(needsConvText)，失败 \(s.failed)；总体积 \(formatBytes(s.inputBytes)) -> \(formatBytes(s.outputBytes))（节省 \(formatBytes(s.savedBytes))，\(String(format: "%.2f", s.savedPercent))%）"
             )
         }
         return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
@@ -404,8 +430,9 @@ enum LitheCLI {
             let size = item.pixelSize.map { "\($0.width)×\($0.height)" } ?? "未知尺寸"
             let alpha = item.hasTransparency.map { $0 ? "含透明" : "不透明" } ?? "透明未知"
             let icc = item.hasEmbeddedICCProfile == true ? "含 ICC" : "无 ICC"
+            let hdr = item.hasHDRGainMap ? "  含 HDR" : ""
             let subsampling = item.jpegSubsampling.map { "，\($0)" } ?? ""
-            return "\(name)  \((item.format ?? "unknown").uppercased())  \(size)  \(formatBytes(item.byteCount))  \(alpha)  \(icc)\(subsampling)"
+            return "\(name)  \((item.format ?? "unknown").uppercased())  \(size)  \(formatBytes(item.byteCount))  \(alpha)  \(icc)\(hdr)\(subsampling)"
         }
         return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
     }
@@ -420,14 +447,14 @@ enum LitheCLI {
     private static func printMainHelp(to stream: UnsafeMutablePointer<FILE>) {
         let text = """
         用法：
-          lithe compress <paths...> [options]   压缩或缩放本地静态 JPG / JPEG / PNG
-          lithe inspect <paths...> [--json]     查看图片元数据与透明/ICC 信息
+          lithe compress <paths...> [options]   压缩或缩放本地静态 JPG / PNG / WebP / HEIC / AVIF / TIFF / BMP
+          lithe inspect <paths...> [--json]     查看图片元数据、透明通道、ICC 与 HDR 信息
           lithe mcp                             启动标准 stdio MCP Server
           lithe version [--json]                查看版本与内嵌工具/文档路径自检
           lithe --help                          显示帮助
 
         退出码：
-          0  全部成功（含 no_benefit）
+          0  全部成功（含 no_benefit 与 needs_format_conversion）
           1  存在单张或部分失败
           2  参数非法或入口路径错误
 
@@ -447,7 +474,11 @@ enum LitheCLI {
             质量与格式：
               --preset <smaller|balanced|clearer>  快捷预设（默认 balanced；与 --quality 互斥）
               --quality <1-10>                     高级质量（与 --preset 互斥）
-              --format <auto|png|jpeg>             输出格式（默认 auto，不透明 PNG 可择优转 JPEG）
+              --format <auto|jpeg|jpg|png|webp|heic|avif|tiff|bmp>
+                                                   输出格式（默认 auto）
+              --no-png-to-jpeg                     禁止自动将不透明 PNG 转为 JPEG
+              --auto-webp                          允许传统格式（JPG/PNG/TIFF/BMP）择优自动转为 WebP
+              --strip-hdr                          移除 HDR 增益图以输出 SDR（默认保留 HDR）
               --png-colors <64|128|192|256>        指定 PNG 调色板最大色数（仅用于 PNG 输出）
 
             尺寸缩放（互斥，仅缩小不放大）：
@@ -462,7 +493,7 @@ enum LitheCLI {
               --in-place                           显式原子替换原图（含指纹复核与撞名保护）
               --overwrite                          允许覆盖已存在的目标文件
               --dry-run                            仅评估并输出结果，不写入磁盘
-              --recursive                          递归扫描目录中的 .jpg/.jpeg/.png
+              --recursive                          递归扫描目录中的受支持静态图片
               --jobs <n>                           批量并发数（默认 min(2, max(1, CPU/2))）
               --json                               向 stdout 输出标准 JSON（schemaVersion: 1）
             """
@@ -471,7 +502,7 @@ enum LitheCLI {
             用法：
               lithe inspect <paths...> [--json]
 
-            输出格式、宽高、体积、透明通道、动态 PNG、ICC 配置、方向、DPI 与 JPEG 色度采样信息。
+            输出格式、宽高、体积、透明通道、动态 PNG、ICC 配置、HDR 增益图、方向、DPI 与 JPEG 色度采样信息。
             """
         case "mcp":
             text = """

@@ -11,7 +11,7 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
 
 ## 1. 自检
 
-先确认可执行文件、版本和 4 个内嵌编解码器（`oxipng`、`pngquant`、`cjpegli`、`jpegtran`）均就绪。如果 `Lithe.app` 不在 `/Applications`，请先检查 `~/Applications/Lithe.app` 或用 `mdfind "kMDItemCFBundleIdentifier == 'com.lithe.app'"` 定位实际 `.app` 路径并替换 `<appPath>`：
+先确认可执行文件、版本和 5 个内嵌编解码器（`oxipng`、`pngquant`、`cjpegli`、`jpegtran`、`cwebp`）均就绪。如果 `Lithe.app` 不在 `/Applications`，请先检查 `~/Applications/Lithe.app` 或用 `mdfind "kMDItemCFBundleIdentifier == 'com.lithe.app'"` 定位实际 `.app` 路径并替换 `<appPath>`：
 
 ```bash
 "<appPath>/Contents/Helpers/lithe" version --json
@@ -92,9 +92,10 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
    - 普通压图直接批量调用 `lithe compress <paths...> --json`（或 MCP `compress_images`），不要先逐张调用 `inspect` / `inspect_images`。
    - 仅当用户只想知道格式、尺寸、体积、透明通道等信息而不压缩时，才调用 `inspect` / `inspect_images`。
 
-2. **智能格式转换分工**
-   - **AI 判断是否允许转换格式**：先结合用户意图与项目文件引用（代码、HTML、CSS、Markdown、资源清单等）。若必须固定后缀，显式传 `--format png` 或 `--format jpeg`（MCP：`format: "png"` / `"jpeg"`）。上下文不确定时，优先使用默认非破坏输出（不传 `--in-place`）。
-   - **Lithe 判断是否值得转换格式**：默认 `--format auto` 允许不透明 PNG 在体积明显更小且画质达标时自动转为 JPEG；带透明通道的 PNG 会保持 PNG。
+2. **智能格式转换与 HDR 分工**
+   - **AI 判断是否允许转换格式**：先结合用户意图与项目文件引用（代码、HTML、CSS、Markdown、资源清单等）。若必须固定后缀，显式传目标 `--format`（或 `--no-png-to-jpeg` / MCP `allowPngToJpeg: false`）。上下文不确定时，优先使用默认非破坏输出（不传 `--in-place`）。
+   - **Lithe 判断是否值得转换格式**：默认 `--format auto` 允许不透明 PNG 在体积明显更小且画质达标时自动转为 JPEG（带透明通道保持 PNG）；开启 `--auto-webp`（MCP：`allowAutoWebp: true`）后，传统格式（JPG / PNG / TIFF / BMP）在 WebP 体积与画质更优时自动转为 WebP，HEIC / AVIF 自动保持原格式。
+   - **BMP 与 HDR**：无压缩 BMP 在 `--format auto` 且未开启 `--auto-webp`/缩放时返回 `status: "needs_format_conversion"`，可按需使用 `--format webp|png|jpeg` 或 `--auto-webp` 转换。HDR JPEG / HEIC 默认保留 HDR 增益图，传 `--strip-hdr`（MCP：`preserveHdr: false`）可移除增益图输出更小的 SDR；转换为不支持 HDR 的格式时会自动转为 SDR。
    - **发生转换时必须提醒**：返回 `formatChanged: true` 时，主动向用户说明原/新格式与路径；仅在授权范围内同步更新项目引用。
 
 3. **文件安全与原地替换**
@@ -102,8 +103,9 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
    - `-o` / `--output` 仅用于单图，且指向原图路径时会直接报错拒绝（绝不隐式原地替换）。
    - `--in-place` 仅在用户明确要求原地替换时使用：替换前会复核原图与不可变快照的内容指纹；若压缩期间原图被外部修改，Lithe 会中止替换/删除并保留用户文件。不透明 PNG 自动转 JPEG 时会写入同名 `.jpg`（绝不把 JPEG 字节写进 `.png`）；若同目录已存在独立 `.jpg` 且未传 `--overwrite`，则报错并保留两个原件。
 
-4. **无需压缩与人工复核**
+4. **无需压缩、需转格式与人工复核**
    - `status: "no_benefit"`：原图已是较优结果，保持原图不变并如实告知，不要强行重压。
+   - `status: "needs_format_conversion"`：如无压缩 BMP 需要指定目标格式（`--format webp|png|jpeg`）或 `--auto-webp` 才能压缩。
    - `reviewRecommended: true`：将原图路径与输出文件路径一并列给用户人工核对。**严禁执行或建议 `open -a Lithe <文件>`**——这会触发新的 GUI 压缩任务，并可能按用户的 GUI 设置自动复制结果到剪贴板或将原图移至废纸篓。
 
 ---
@@ -114,8 +116,8 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
 
 | 子命令 | 说明 |
 | :--- | :--- |
-| `lithe compress <paths...> [options]` | 单张或批量压缩/缩放静态 JPG / JPEG / PNG |
-| `lithe inspect <paths...> [--json]` | 查看格式、宽高、体积、透明通道、动态 PNG 与 ICC 信息 |
+| `lithe compress <paths...> [options]` | 单张或批量压缩、转换或缩放静态 JPG / PNG / WebP / HEIC / AVIF / TIFF / BMP |
+| `lithe inspect <paths...> [--json]` | 查看格式、宽高、体积、透明通道、动态 PNG、ICC 与 HDR 增益图信息 |
 | `lithe mcp` | 启动标准 `stdio` MCP Server |
 | `lithe version [--json]` | 输出版本、内嵌工具路径与内置 AI 文档路径自检 |
 | `lithe --help` / `lithe <cmd> --help` | 输出简明用法 |
@@ -126,23 +128,39 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
 | :--- | :--- | :--- |
 | `--preset` | `smaller \| balanced \| clearer`（与 `--quality` 互斥） | `balanced` |
 | `--quality` | `1` – `10`（与 `--preset` 互斥） | 无 |
-| `--format` | `auto \| png \| jpeg` | `auto` |
+| `--format` | `auto \| jpeg \| jpg \| png \| webp \| heic \| avif \| tiff \| bmp` | `auto` |
+| `--no-png-to-jpeg` | 禁止自动将不透明 PNG 转为 JPEG | 允许 |
+| `--auto-webp` | 允许传统格式（JPG / PNG / TIFF / BMP）择优自动转为 WebP | 关闭 |
+| `--strip-hdr` | 移除 HDR 增益图输出 SDR（默认保留 HDR） | 关闭（保留 HDR） |
 | `--png-colors` | `64 \| 128 \| 192 \| 256`（仅用于 PNG 输出） | 无 |
 | `--scale` | `1` – `99`（百分比缩小，与下面尺寸参数互斥） | 无 |
 | `--max-width` / `--max-height` / `--max-long-edge` | 正整数像素（等比缩小，不放大，三者互斥） | 无 |
 | `-o, --output <path>` / `--out-dir <dir>` / `--in-place` | 输出模式（三者互斥） | 非破坏 `-Lithed` |
 | `--overwrite` | 允许覆盖已存在的目标文件 | 关闭 |
 | `--dry-run` | 仅评估并输出结果，不写入磁盘 | 关闭 |
-| `--recursive` | 传入目录时递归扫描 `.jpg`/`.jpeg`/`.png` | 关闭 |
+| `--recursive` | 传入目录时递归扫描受支持的静态图片 | 关闭 |
 | `--jobs <n>` | 批量并发数（每任务独立引擎实例） | `min(2, max(1, CPU核数 / 2))` |
 | `--json` | 向 `stdout` 输出单份 `schemaVersion: 1` 结构化 JSON | 关闭 |
 
-- **退出码**：`0` 全部成功（含 `no_benefit`），`1` 存在单张或部分失败（或 `version` 检测到工具缺失），`2` 参数非法或入口路径错误。
-- **关键 JSON 字段**：`summary`（汇总计数与字节节省）与 `results[]`（`status`、`inputPath`、`outputPath`、`inputFormat`、`outputFormat`、`formatChanged`、`replacedOriginal`、`hasTransparency`、`originalSize`、`outputSize`、`inputBytes`、`outputBytes`、`savedBytes`、`savedPercent`、`ssim`、`backend`、`reviewRecommended`、`notice`、`error`）。
+常用示例：
+
+```bash
+# 批量压缩并将传统格式择优转为 WebP
+lithe compress ./assets --recursive --auto-webp --json
+
+# 将 BMP / HEIC / TIFF 显式转换为 WebP
+lithe compress photo.heic scan.tiff raw.bmp --format webp --json
+
+# 移除 HDR JPEG/HEIC 的 HDR 增益图以进一步减小体积
+lithe compress hdr-photo.heic --strip-hdr --json
+```
+
+- **退出码**：`0` 全部成功（含 `no_benefit` 与 `needs_format_conversion`），`1` 存在单张或部分失败（或 `version` 检测到工具缺失），`2` 参数非法或入口路径错误。
+- **关键 JSON 字段**：`summary`（含 `total`、`compressed`、`noBenefit`、`needsFormatConversion`、`failed` 与字节节省）与 `results[]`（`status`、`inputPath`、`outputPath`、`inputFormat`、`outputFormat`、`formatChanged`、`replacedOriginal`、`hasTransparency`、`sourceHasHDRGainMap`、`preservesHDRGainMap`、`originalSize`、`outputSize`、`inputBytes`、`outputBytes`、`savedBytes`、`savedPercent`、`ssim`、`backend`、`reviewRecommended`、`notice`、`error`）；`inspect` 每项额外包含 `hasHDRGainMap`。
 
 ### MCP 工具
 
-- `compress_images`：`paths`、`preset`、`quality`、`format`、`pngColors`、`resize`（`scale` / `maxWidth` / `maxHeight` / `maxLongEdge`）、`outputPath`、`outputDir`、`inPlace`、`overwrite`、`dryRun`、`recursive`、`jobs`。
+- `compress_images`：`paths`、`preset`、`quality`、`format`（`auto` / `jpeg` / `png` / `webp` / `heic` / `avif` / `tiff` / `bmp`）、`allowPngToJpeg`（默认 `true`）、`allowAutoWebp`（默认 `false`）、`preserveHdr`（默认 `true`）、`pngColors`、`resize`（`scale` / `maxWidth` / `maxHeight` / `maxLongEdge`）、`outputPath`、`outputDir`、`inPlace`、`overwrite`、`dryRun`、`recursive`、`jobs`。
 - `inspect_images`：`paths`。
 - 返回同时包含可读摘要 `content` 和与 CLI `--json` 同构的 `structuredContent`；业务/参数错误返回 `isError: true`。
 

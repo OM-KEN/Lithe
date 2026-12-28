@@ -94,7 +94,7 @@ enum LitheAIOnboardingPrompt {
         let skillPath = "\(normalizedPath)/Contents/Resources/AI/SKILL.md"
         return L10n.fmt(
             "settings.ai.prompt",
-            fallback: "请先阅读本机内置的 Lithe AI 接入指南 \"%@\"（如需查看最新客户端路径说明可补充参考 %@），并结合你当前运行的环境，帮我配置本机的 Lithe（可执行文件：\"%@\"，Skill 文件：\"%@\"），让你以后压缩或缩放本地 JPG/PNG 图片时直接调用它。",
+            fallback: "请先阅读本机内置的 Lithe AI 接入指南 \"%@\"（如需查看最新客户端路径说明可补充参考 %@），并结合你当前运行的环境，帮我配置本机的 Lithe（可执行文件：\"%@\"，Skill 文件：\"%@\"），让你以后压缩或缩放本地 JPG / PNG / WebP / HEIC / AVIF / TIFF / BMP 图片时直接调用它。",
             setupGuidePath,
             onlineSetupGuideURL,
             cliPath,
@@ -112,6 +112,9 @@ struct LitheGeneralSettingsTab: View {
     @AppStorage(LitheDefaults.autoTrashConfirmationSeen) private var confirmationSeen = false
     @AppStorage(LitheDefaults.autoCloseInterval) private var autoCloseInterval = 10.0
     @AppStorage(LitheDefaults.fixedOutputDirectory) private var fixedOutputDirectory = ""
+    @AppStorage(LitheDefaults.allowAutoConvertOpaquePNGToJPEG) private var allowAutoPNGToJPEG = true
+    @AppStorage(LitheDefaults.allowAutoConvertToWebP) private var allowAutoConvertToWebP = false
+    @AppStorage(LitheDefaults.preserveHDRGainMap) private var preserveHDRGainMap = true
     @State private var showingTrashConfirmation = false
     @State private var didCopyAIPrompt = false
     @State private var copyFeedbackTask: Task<Void, Never>?
@@ -187,6 +190,50 @@ struct LitheGeneralSettingsTab: View {
                         .buttonStyle(.link)
                         .font(.system(size: 12))
                     }
+                }
+            }
+
+            Section(L10n.tr("settings.general.formatAndHDR", fallback: "格式与 HDR")) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(
+                        L10n.tr("settings.general.autoPNGToJPEG", fallback: "允许自动将不透明 PNG 转为 JPG"),
+                        isOn: $allowAutoPNGToJPEG
+                    )
+                    Text(L10n.tr(
+                        "settings.general.autoFormat.description",
+                        fallback: "允许自动转换格式，以获得更小体积和更好视觉效果。"
+                    ))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(
+                        L10n.tr("settings.general.autoConvertToWebP", fallback: "允许自动转为 WebP"),
+                        isOn: $allowAutoConvertToWebP
+                    )
+                    Text(L10n.tr(
+                        "settings.general.autoConvertToWebP.description",
+                        fallback: "JPEG / PNG / TIFF / BMP 在 WebP 体积与视觉效果更优时自动转为 WebP；HEIC / AVIF 自动保持原格式。所有格式仍可在检查页手动切换为 WebP。"
+                    ))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle(
+                        L10n.tr("settings.general.preserveHDR", fallback: "保留 HDR 效果"),
+                        isOn: $preserveHDRGainMap
+                    )
+                    Text(L10n.tr(
+                        "settings.general.preserveHDR.description",
+                        fallback: "关闭后会移除 HDR 增益图以获得更小体积，也可在检查页对单张图片单独开关。"
+                    ))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

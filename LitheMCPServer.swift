@@ -9,10 +9,11 @@ final class LitheMCPServer: @unchecked Sendable {
         "2024-11-05",
     ]
     static let serverInstructions = """
-    Lithe compresses and resizes local static JPG/JPEG/PNG images using bundled native codecs (oxipng, pngquant, cjpegli, jpegtran). \
+    Lithe compresses, converts, and resizes local static JPG/JPEG, PNG, WebP, HEIC/HEIF, AVIF, TIFF, and BMP images using bundled native codecs (oxipng, pngquant, cjpegli, jpegtran, cwebp) and Apple ImageIO, with HDR Gain Map preservation/stripping for JPEG and HEIC. \
     Call compress_images directly in batch for ordinary compression without calling inspect_images first. \
-    You decide whether format conversion is allowed (check user intent and project file references; lock format to "png" or "jpeg" when extensions must remain fixed; prefer default non-destructive output when context is uncertain). \
-    Lithe decides whether conversion is worthwhile (format: "auto" converts opaque PNG to JPEG only when clearly smaller and high quality). \
+    You decide whether format conversion is allowed (check user intent and project file references; lock format to the original format or set allowPngToJpeg: false when extensions must remain fixed; prefer default non-destructive output when context is uncertain). \
+    Lithe decides whether conversion is worthwhile (format: "auto" converts opaque PNG to JPEG when allowPngToJpeg is true, and converts traditional formats JPEG/PNG/TIFF/BMP to WebP only when allowAutoWebp is true; HEIC/AVIF never auto-convert). \
+    Uncompressed BMP without resize and with allowAutoWebp: false returns status "needs_format_conversion" — inform the user or convert with an explicit format ("webp", "png", "jpeg") or allowAutoWebp: true. \
     Only set inPlace: true when the user explicitly requests replacing originals. \
     When formatChanged is true, inform the user and update references only within authorized scope. \
     When reviewRecommended is true, share the original and output file paths for manual review; do not launch Lithe GUI.
@@ -329,6 +330,9 @@ final class LitheMCPServer: @unchecked Sendable {
             "preset",
             "quality",
             "format",
+            "allowPngToJpeg",
+            "allowAutoWebp",
+            "preserveHdr",
             "pngColors",
             "resize",
             "outputPath",
@@ -368,11 +372,15 @@ final class LitheMCPServer: @unchecked Sendable {
         var format: HeadlessFormatOption = .auto
         if let rawFormat = arguments["format"], !(rawFormat is NSNull) {
             guard let string = rawFormat as? String,
-                  let parsed = HeadlessFormatOption(rawValue: string) else {
-                throw HeadlessError.invalidArgument("format 仅支持 auto、png 或 jpeg。")
+                  let parsed = HeadlessFormatOption(argument: string) else {
+                throw HeadlessError.invalidArgument("format 仅支持 \(HeadlessFormatOption.supportedArgumentsDescription)。")
             }
             format = parsed
         }
+
+        let allowPngToJpeg = try parseOptionalBool(arguments["allowPngToJpeg"], name: "allowPngToJpeg") ?? true
+        let allowAutoWebp = try parseOptionalBool(arguments["allowAutoWebp"], name: "allowAutoWebp") ?? false
+        let preserveHdr = try parseOptionalBool(arguments["preserveHdr"], name: "preserveHdr") ?? true
 
         var pngColors: Int?
         if let rawColors = arguments["pngColors"], !(rawColors is NSNull) {
@@ -455,7 +463,10 @@ final class LitheMCPServer: @unchecked Sendable {
             overwrite: overwrite,
             dryRun: dryRun,
             recursive: recursive,
-            jobs: jobs
+            jobs: jobs,
+            allowAutoConvertOpaquePNGToJPEG: allowPngToJpeg,
+            allowAutoConvertToWebP: allowAutoWebp,
+            preserveHDRGainMap: preserveHdr
         )
     }
 
@@ -496,8 +507,9 @@ final class LitheMCPServer: @unchecked Sendable {
         let s = report.summary
         var lines: [String] = []
         let modePrefix = report.dryRun ? "[dry-run] " : ""
+        let needsConvText = s.needsFormatConversion > 0 ? "，需转换格式 \(s.needsFormatConversion)" : ""
         lines.append(
-            "\(modePrefix)总计 \(s.total)：已压缩 \(s.compressed)，无明显收益 \(s.noBenefit)，失败 \(s.failed)；体积 \(s.inputBytes)B -> \(s.outputBytes)B（节省 \(s.savedBytes)B，\(String(format: "%.2f", s.savedPercent))%）。"
+            "\(modePrefix)总计 \(s.total)：已压缩 \(s.compressed)，无明显收益 \(s.noBenefit)\(needsConvText)，失败 \(s.failed)；体积 \(s.inputBytes)B -> \(s.outputBytes)B（节省 \(s.savedBytes)B，\(String(format: "%.2f", s.savedPercent))%）。"
         )
         for item in report.results {
             let name = URL(fileURLWithPath: item.inputPath).lastPathComponent
@@ -506,11 +518,18 @@ final class LitheMCPServer: @unchecked Sendable {
                 let destination = item.outputPath ?? "(dry-run)"
                 var detail = "- \(name) -> \(destination)（\(item.inputBytes)B -> \(item.outputBytes)B，-\(String(format: "%.2f", item.savedPercent))%）"
                 if item.formatChanged { detail += " [格式已变更]" }
+                if item.preservesHDRGainMap {
+                    detail += " [HDR 已保留]"
+                } else if item.sourceHasHDRGainMap {
+                    detail += " [HDR 已移除]"
+                }
                 if item.reviewRecommended { detail += " [建议人工核对原图与输出文件路径]" }
                 lines.append(detail)
                 if let notice = item.notice { lines.append("  提示：\(notice)") }
             case "no_benefit":
                 lines.append("- \(name)：原图已是较优结果，未生成新文件。")
+            case "needs_format_conversion":
+                lines.append("- \(name)：需转换格式 — \(item.notice ?? "需要转换格式后才能压缩")")
             default:
                 lines.append("- \(name)：失败 — \(item.error ?? "未知错误")")
             }
@@ -527,7 +546,8 @@ final class LitheMCPServer: @unchecked Sendable {
             let size = item.pixelSize.map { "\($0.width)x\($0.height)" } ?? "unknown"
             let alpha = item.hasTransparency.map { $0 ? "含透明" : "不透明" } ?? "未知透明"
             let icc = item.hasEmbeddedICCProfile == true ? "，含 ICC" : ""
-            return "- \(name)：\(item.format ?? "unknown") \(size)，\(item.byteCount)B，\(alpha)\(icc)"
+            let hdr = item.hasHDRGainMap ? "，含 HDR" : ""
+            return "- \(name)：\(item.format ?? "unknown") \(size)，\(item.byteCount)B，\(alpha)\(icc)\(hdr)"
         }.joined(separator: "\n")
     }
 
@@ -630,9 +650,10 @@ final class LitheMCPServer: @unchecked Sendable {
             [
                 "name": "compress_images",
                 "description": """
-                Compress or resize one or more local static JPG/JPEG/PNG images using Lithe's bundled codecs. \
+                Compress, convert, or resize one or more local static JPG/JPEG, PNG, WebP, HEIC/HEIF, AVIF, TIFF, or BMP images using Lithe's bundled codecs (oxipng, pngquant, cjpegli, jpegtran, cwebp) and Apple ImageIO, with HDR Gain Map preservation/stripping for JPEG and HEIC. \
                 For ordinary compression, call this tool directly in batch without calling inspect_images first. \
-                Format responsibility: the caller decides whether format conversion is allowed (check user intent and project references; set format to "png" or "jpeg" when extensions must stay fixed; prefer default non-destructive output when context is uncertain), while Lithe decides whether conversion is worthwhile (format: "auto" converts opaque PNG to JPEG only when clearly smaller and high quality). \
+                Format responsibility: the caller decides whether format conversion is allowed (check user intent and project references; lock format or set allowPngToJpeg: false when extensions must stay fixed; prefer default non-destructive output when context is uncertain), while Lithe decides whether conversion is worthwhile (format: "auto" converts opaque PNG to JPEG when allowPngToJpeg is true, and converts traditional formats JPEG/PNG/TIFF/BMP to WebP only when allowAutoWebp is true; HEIC/AVIF never auto-convert). \
+                Uncompressed BMP returns status "needs_format_conversion" unless an explicit target format or allowAutoWebp: true (or resize) is provided. \
                 Only set inPlace: true when the user explicitly wants originals replaced. \
                 When formatChanged is true, inform the user and update references only within authorized scope. \
                 When reviewRecommended is true, provide the original and output file paths for manual review (never launch the GUI app).
@@ -646,7 +667,7 @@ final class LitheMCPServer: @unchecked Sendable {
                             "type": "array",
                             "items": ["type": "string"],
                             "minItems": 1,
-                            "description": "Absolute or relative paths to local JPG/JPEG/PNG images (or directories when recursive is true).",
+                            "description": "Absolute or relative paths to local static JPG/JPEG, PNG, WebP, HEIC/HEIF, AVIF, TIFF, or BMP images (or directories when recursive is true).",
                         ],
                         "preset": [
                             "type": "string",
@@ -661,8 +682,23 @@ final class LitheMCPServer: @unchecked Sendable {
                         ],
                         "format": [
                             "type": "string",
-                            "enum": ["auto", "png", "jpeg"],
-                            "description": "Output format policy (default: auto). auto lets opaque PNG convert to JPEG when clearly smaller and high quality.",
+                            "enum": ["auto", "jpeg", "png", "webp", "heic", "avif", "tiff", "bmp"],
+                            "description": "Output format policy (default: auto). Explicit formats convert to the requested target format.",
+                        ],
+                        "allowPngToJpeg": [
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Allow auto-converting opaque PNG to JPEG when format is auto (default: true).",
+                        ],
+                        "allowAutoWebp": [
+                            "type": "boolean",
+                            "default": false,
+                            "description": "Allow auto-converting traditional formats (JPEG/PNG/TIFF/BMP) to WebP when clearly smaller and high quality (default: false; never auto-converts HEIC/AVIF).",
+                        ],
+                        "preserveHdr": [
+                            "type": "boolean",
+                            "default": true,
+                            "description": "Preserve HDR Gain Map on HDR JPEG/HEIC images (default: true). Set false to strip HDR Gain Map for smaller SDR output.",
                         ],
                         "pngColors": [
                             "type": "integer",
@@ -706,7 +742,7 @@ final class LitheMCPServer: @unchecked Sendable {
                         "recursive": [
                             "type": "boolean",
                             "default": false,
-                            "description": "Recursively scan directory inputs for .jpg/.jpeg/.png files (default: false).",
+                            "description": "Recursively scan directory inputs for supported static image files (.jpg/.jpeg/.png/.webp/.heic/.heif/.avif/.tif/.tiff/.bmp) (default: false).",
                         ],
                         "jobs": [
                             "type": "integer",
@@ -718,7 +754,7 @@ final class LitheMCPServer: @unchecked Sendable {
             ],
             [
                 "name": "inspect_images",
-                "description": "Inspect metadata (format, pixel size, byte count, transparency, animated PNG, ICC profile, orientation, DPI, JPEG chroma subsampling) for one or more local images on demand. Not required before ordinary compress_images calls.",
+                "description": "Inspect metadata (format, pixel size, byte count, transparency, animated PNG, ICC profile, HDR Gain Map, orientation, DPI, JPEG chroma subsampling) for one or more local static JPG/JPEG, PNG, WebP, HEIC/HEIF, AVIF, TIFF, or BMP images on demand. Not required before ordinary compress_images calls.",
                 "inputSchema": [
                     "type": "object",
                     "required": ["paths"],

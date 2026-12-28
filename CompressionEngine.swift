@@ -7,17 +7,36 @@ import UniformTypeIdentifiers
 enum CompressionEngineError: LocalizedError {
     case unsupportedFormat
     case animatedPNG
+    case animatedImage(LitheImageFormat)
+    case unsupportedColorModelOrBitDepth(String)
     case decodeFailed
     case encodeFailed(LitheImageFormat)
     case validationFailed(String)
     case cancelled
 
+    var isUnsupportedInput: Bool {
+        switch self {
+        case .unsupportedFormat, .animatedPNG, .animatedImage, .unsupportedColorModelOrBitDepth:
+            true
+        case .decodeFailed, .encodeFailed, .validationFailed, .cancelled:
+            false
+        }
+    }
+
     var errorDescription: String? {
         switch self {
         case .unsupportedFormat:
-            L10n.tr("error.engine.unsupportedFormat", fallback: "仅支持静态 JPG、JPEG 和 PNG")
+            L10n.tr("error.engine.unsupportedFormat", fallback: "仅支持静态 JPG、PNG、WebP、HEIC、AVIF、TIFF 和 BMP")
         case .animatedPNG:
             L10n.tr("error.engine.animatedPNG", fallback: "暂不支持动态 PNG")
+        case let .animatedImage(format):
+            if format == .tiff {
+                L10n.tr("error.engine.multiPageTIFF", fallback: "暂不支持多页 TIFF")
+            } else {
+                L10n.fmt("error.engine.animatedImage", fallback: "暂不支持动态或多帧 %@", format.displayName)
+            }
+        case let .unsupportedColorModelOrBitDepth(reason):
+            L10n.fmt("error.engine.unsupportedColorModelOrBitDepth", fallback: "暂不支持该色彩模式或位深：%@", reason)
         case .decodeFailed:
             L10n.tr("error.engine.decodeFailed", fallback: "图片无法解码")
         case let .encodeFailed(format):
@@ -42,17 +61,47 @@ struct DecodedImage: @unchecked Sendable {
     let iccProfile: Data?
     let hasEmbeddedICCProfile: Bool
     let sourceJPEGSubsampling: JPEGChromaSubsampling?
+    let hasHDRGainMap: Bool
+
+    init(
+        image: CGImage,
+        format: LitheImageFormat,
+        hasTransparency: Bool,
+        sourceOrientation: Int32,
+        dpiWidth: Double?,
+        dpiHeight: Double?,
+        iccProfile: Data?,
+        hasEmbeddedICCProfile: Bool,
+        sourceJPEGSubsampling: JPEGChromaSubsampling?,
+        hasHDRGainMap: Bool = false
+    ) {
+        self.image = image
+        self.format = format
+        self.hasTransparency = hasTransparency
+        self.sourceOrientation = sourceOrientation
+        self.dpiWidth = dpiWidth
+        self.dpiHeight = dpiHeight
+        self.iccProfile = iccProfile
+        self.hasEmbeddedICCProfile = hasEmbeddedICCProfile
+        self.sourceJPEGSubsampling = sourceJPEGSubsampling
+        self.hasHDRGainMap = hasHDRGainMap
+    }
 
     var pixelSize: ImagePixelSize {
         ImagePixelSize(width: image.width, height: image.height)
     }
 
     var isStandardSRGB: Bool {
+        Self.isStandardSRGB(image: image, iccProfile: iccProfile)
+    }
+
+    static func isStandardSRGB(image: CGImage, iccProfile: Data? = nil) -> Bool {
         if image.colorSpace?.name == CGColorSpace.sRGB {
             return true
         }
-        if let iccProfile, let standardData = Self.standardSRGBICCData {
-            return iccProfile == standardData
+        let resolvedICC = iccProfile ?? (image.colorSpace?.copyICCData() as Data?)
+        if let resolvedICC, let standardData = Self.standardSRGBICCData {
+            return resolvedICC == standardData
         }
         return false
     }
@@ -193,7 +242,8 @@ enum ImageResizer {
             dpiHeight: decoded.dpiHeight,
             iccProfile: resizedImage.colorSpace?.copyICCData() as Data? ?? decoded.iccProfile,
             hasEmbeddedICCProfile: decoded.hasEmbeddedICCProfile,
-            sourceJPEGSubsampling: decoded.sourceJPEGSubsampling
+            sourceJPEGSubsampling: decoded.sourceJPEGSubsampling,
+            hasHDRGainMap: decoded.hasHDRGainMap
         )
     }
 }
@@ -206,7 +256,72 @@ enum EmbeddedICCProfileDetector {
             return pngContainsProfile(data)
         case .jpeg:
             return jpegContainsProfile(data)
+        case .webp:
+            return webpContainsProfile(data)
+        case .heic, .avif, .tiff, .bmp:
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  CGImageSourceGetCount(source) > 0,
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+                return false
+            }
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            return imageContainsProfile(image: image, properties: properties)
         }
+    }
+
+    static func containsProfile(
+        at url: URL,
+        format: LitheImageFormat,
+        properties: [CFString: Any]?,
+        image: CGImage
+    ) -> Bool {
+        switch format {
+        case .png, .jpeg:
+            return containsProfile(at: url, format: format)
+        case .webp:
+            if containsProfile(at: url, format: .webp) {
+                return true
+            }
+            return imageContainsProfile(image: image, properties: properties)
+        case .heic, .avif, .tiff, .bmp:
+            return imageContainsProfile(image: image, properties: properties)
+        }
+    }
+
+    private static func imageContainsProfile(
+        image: CGImage,
+        properties: [CFString: Any]?
+    ) -> Bool {
+        guard let iccData = image.colorSpace?.copyICCData() as Data?, !iccData.isEmpty else {
+            return false
+        }
+        if !DecodedImage.isStandardSRGB(image: image, iccProfile: iccData) {
+            return true
+        }
+        return properties?[kCGImagePropertyProfileName] != nil
+    }
+
+    private static func webpContainsProfile(_ data: Data) -> Bool {
+        guard data.count >= 12,
+              data[0] == 0x52, data[1] == 0x49, data[2] == 0x46, data[3] == 0x46, // RIFF
+              data[8] == 0x57, data[9] == 0x45, data[10] == 0x42, data[11] == 0x50 // WEBP
+        else { return false }
+        var offset = 12
+        while offset + 8 <= data.count {
+            let chunkType = data[offset ..< (offset + 4)]
+            let length = Int(data[offset + 4])
+                | (Int(data[offset + 5]) << 8)
+                | (Int(data[offset + 6]) << 16)
+                | (Int(data[offset + 7]) << 24)
+            let payloadStart = offset + 8
+            let paddedLength = length + (length & 1)
+            guard length >= 0, payloadStart + length <= data.count else { return false }
+            if chunkType.elementsEqual([0x49, 0x43, 0x43, 0x50]) { // ICCP
+                return true
+            }
+            offset = payloadStart + paddedLength
+        }
+        return false
     }
 
     private static func pngContainsProfile(_ data: Data) -> Bool {
@@ -329,45 +444,141 @@ enum ImageDecoder {
         if PNGAnimationDetector.containsAnimationControl(at: url) {
             throw CompressionEngineError.animatedPNG
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              CGImageSourceGetCount(source) > 0 else {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw CompressionEngineError.decodeFailed
+        }
+        let imageCount = CGImageSourceGetCount(source)
+        guard imageCount > 0 else {
             throw CompressionEngineError.decodeFailed
         }
         let type = CGImageSourceGetType(source) as String?
         let format: LitheImageFormat
-        if type == UTType.png.identifier {
-            guard CGImageSourceGetCount(source) == 1 else {
+        switch type {
+        case UTType.png.identifier:
+            guard imageCount == 1 else {
                 throw CompressionEngineError.animatedPNG
             }
             format = .png
-        } else if type == UTType.jpeg.identifier {
+        case UTType.jpeg.identifier:
             format = .jpeg
-        } else {
+        case UTType.webP.identifier:
+            if imageCount > 1 || WebPAnimationDetector.containsAnimation(at: url) {
+                throw CompressionEngineError.animatedImage(.webp)
+            }
+            format = .webp
+        case UTType.heic.identifier, UTType.heif.identifier, "public.heics":
+            if type == "public.heics" || imageCount > 1 {
+                throw CompressionEngineError.animatedImage(.heic)
+            }
+            format = .heic
+        case "public.avif", "public.avis":
+            if type == "public.avis" || imageCount > 1 {
+                throw CompressionEngineError.animatedImage(.avif)
+            }
+            format = .avif
+        case UTType.tiff.identifier:
+            guard imageCount == 1 else {
+                throw CompressionEngineError.animatedImage(.tiff)
+            }
+            format = .tiff
+        case UTType.bmp.identifier:
+            guard imageCount == 1 else {
+                throw CompressionEngineError.animatedImage(.bmp)
+            }
+            format = .bmp
+        default:
             throw CompressionEngineError.unsupportedFormat
         }
 
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         guard let rawImage = CGImageSourceCreateImageAtIndex(source, 0, [
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceShouldAllowFloat: false,
         ] as CFDictionary) else {
             throw CompressionEngineError.decodeFailed
         }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+
+        if format == .tiff {
+            try validateTIFFColorModelAndBitDepth(rawImage: rawImage, properties: properties)
+        }
+
         let orientationValue = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
         let normalized = normalize(rawImage, exifOrientation: orientationValue)
         let dpiWidth = (properties?[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue
         let dpiHeight = (properties?[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue
+        let hasTransparency = format.supportsTransparency && containsTransparentPixel(normalized)
+        let hasHDRGainMap = format.supportsHDRGainMap && Self.hasHDRGainMap(in: source)
+        let hasEmbeddedICCProfile = EmbeddedICCProfileDetector.containsProfile(
+            at: url,
+            format: format,
+            properties: properties,
+            image: normalized
+        )
         return DecodedImage(
             image: normalized,
             format: format,
-            hasTransparency: format == .png && containsTransparentPixel(normalized),
+            hasTransparency: hasTransparency,
             sourceOrientation: orientationValue,
             dpiWidth: dpiWidth,
             dpiHeight: dpiHeight,
             iccProfile: normalized.colorSpace?.copyICCData() as Data?,
-            hasEmbeddedICCProfile: EmbeddedICCProfileDetector.containsProfile(at: url, format: format),
-            sourceJPEGSubsampling: format == .jpeg ? JPEGChromaSubsamplingDetector.detect(at: url) : nil
+            hasEmbeddedICCProfile: hasEmbeddedICCProfile,
+            sourceJPEGSubsampling: format == .jpeg ? JPEGChromaSubsamplingDetector.detect(at: url) : nil,
+            hasHDRGainMap: hasHDRGainMap
         )
+    }
+
+    static func hasHDRGainMap(in source: CGImageSource) -> Bool {
+        if CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+            source,
+            0,
+            kCGImageAuxiliaryDataTypeHDRGainMap
+        ) != nil {
+            return true
+        }
+        if #available(macOS 15, *) {
+            if CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                source,
+                0,
+                kCGImageAuxiliaryDataTypeISOGainMap
+            ) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func hasHDRGainMap(at url: URL) -> Bool {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0 else {
+            return false
+        }
+        return hasHDRGainMap(in: source)
+    }
+
+    private static func validateTIFFColorModelAndBitDepth(
+        rawImage: CGImage,
+        properties: [CFString: Any]?
+    ) throws {
+        let propertyDepth = (properties?[kCGImagePropertyDepth] as? NSNumber)?.intValue ?? rawImage.bitsPerComponent
+        let maxBitDepth = max(propertyDepth, rawImage.bitsPerComponent)
+        if maxBitDepth > 8 {
+            throw CompressionEngineError.unsupportedColorModelOrBitDepth("\(maxBitDepth)-bit TIFF")
+        }
+        let colorModelProperty = properties?[kCGImagePropertyColorModel] as? String
+        if rawImage.colorSpace?.model == .cmyk
+            || colorModelProperty == (kCGImagePropertyColorModelCMYK as String) {
+            throw CompressionEngineError.unsupportedColorModelOrBitDepth("CMYK")
+        }
+        if colorModelProperty == (kCGImagePropertyColorModelLab as String) {
+            throw CompressionEngineError.unsupportedColorModelOrBitDepth("Lab")
+        }
+        if let model = rawImage.colorSpace?.model,
+           model != .rgb,
+           model != .monochrome,
+           model != .indexed {
+            throw CompressionEngineError.unsupportedColorModelOrBitDepth("Non-RGB/Gray")
+        }
     }
 
     private static func normalize(_ image: CGImage, exifOrientation: Int32) -> CGImage {
@@ -377,7 +588,21 @@ enum ImageDecoder {
         }
         let ciImage = CIImage(cgImage: image).oriented(orientation)
         let context = CIContext(options: [.cacheIntermediates: false])
-        return context.createCGImage(ciImage, from: ciImage.extent) ?? image
+        let targetColorSpace: CGColorSpace = {
+            if let space = image.colorSpace,
+               space.model == .rgb,
+               space.supportsOutput,
+               let icc = space.copyICCData() as Data?, !icc.isEmpty {
+                return space
+            }
+            return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }()
+        return context.createCGImage(
+            ciImage,
+            from: ciImage.extent,
+            format: .RGBA8,
+            colorSpace: targetColorSpace
+        ) ?? image
     }
 
     static func containsTransparentPixel(_ image: CGImage) -> Bool {
@@ -449,31 +674,85 @@ enum PNGAnimationDetector {
     }
 }
 
+enum WebPAnimationDetector {
+    static func containsAnimation(at url: URL) -> Bool {
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+              data.count >= 12,
+              data[0] == 0x52, data[1] == 0x49, data[2] == 0x46, data[3] == 0x46, // RIFF
+              data[8] == 0x57, data[9] == 0x45, data[10] == 0x42, data[11] == 0x50 // WEBP
+        else { return false }
+        var offset = 12
+        while offset + 8 <= data.count {
+            let chunkType = data[offset ..< (offset + 4)]
+            let length = Int(data[offset + 4])
+                | (Int(data[offset + 5]) << 8)
+                | (Int(data[offset + 6]) << 16)
+                | (Int(data[offset + 7]) << 24)
+            let payloadStart = offset + 8
+            let paddedLength = length + (length & 1)
+            guard length >= 0, payloadStart + length <= data.count else { return false }
+            if chunkType.elementsEqual([0x41, 0x4E, 0x49, 0x4D]) { // ANIM
+                return true
+            }
+            if chunkType.elementsEqual([0x56, 0x50, 0x38, 0x58]), length >= 1 { // VP8X
+                let flags = data[payloadStart]
+                if (flags & 0x02) != 0 { return true }
+            }
+            offset = payloadStart + paddedLength
+        }
+        return false
+    }
+}
+
 enum ImageEncoder {
+    static func utTypeIdentifier(for format: LitheImageFormat) -> String? {
+        switch format {
+        case .jpeg: UTType.jpeg.identifier
+        case .png: UTType.png.identifier
+        case .heic: UTType.heic.identifier
+        case .avif: "public.avif"
+        case .tiff: UTType.tiff.identifier
+        case .bmp: UTType.bmp.identifier
+        case .webp: nil
+        }
+    }
+
     static func encode(
         _ decoded: DecodedImage,
         format: LitheImageFormat,
         quality: Double,
+        tiffCompression: Int? = nil,
         to outputURL: URL
     ) throws {
         try? FileManager.default.removeItem(at: outputURL)
-        let type: UTType = format == .png ? .png : .jpeg
-        guard let destination = CGImageDestinationCreateWithURL(
-            outputURL as CFURL,
-            type.identifier as CFString,
-            1,
-            nil
-        ) else {
+        guard let typeIdentifier = utTypeIdentifier(for: format),
+              let destination = CGImageDestinationCreateWithURL(
+                  outputURL as CFURL,
+                  typeIdentifier as CFString,
+                  1,
+                  nil
+              ) else {
             throw CompressionEngineError.encodeFailed(format)
         }
         var properties: [CFString: Any] = [
             kCGImagePropertyOrientation: 1,
         ]
-        if format == .jpeg {
+        switch format {
+        case .jpeg:
             properties[kCGImageDestinationLossyCompressionQuality] = quality
             properties[kCGImagePropertyJFIFDictionary] = [
                 kCGImagePropertyJFIFIsProgressive: true,
             ] as CFDictionary
+        case .heic, .avif:
+            properties[kCGImageDestinationLossyCompressionQuality] = quality
+        case .tiff:
+            if let tiffCompression {
+                properties[kCGImagePropertyTIFFDictionary] = [
+                    kCGImagePropertyTIFFCompression: tiffCompression,
+                ] as CFDictionary
+            }
+        case .png, .bmp, .webp:
+            break
         }
         if let dpi = decoded.dpiWidth { properties[kCGImagePropertyDPIWidth] = dpi }
         if let dpi = decoded.dpiHeight { properties[kCGImagePropertyDPIHeight] = dpi }
@@ -481,6 +760,290 @@ enum ImageEncoder {
         guard CGImageDestinationFinalize(destination) else {
             throw CompressionEngineError.encodeFailed(format)
         }
+    }
+
+    static func encodeHDR(
+        _ decoded: DecodedImage,
+        sourceURL: URL,
+        format: LitheImageFormat,
+        quality: Double,
+        isResized: Bool,
+        rawPixelSize: ImagePixelSize,
+        to outputURL: URL
+    ) throws {
+        guard format.supportsHDRGainMap else {
+            throw CompressionEngineError.encodeFailed(format)
+        }
+        try? FileManager.default.removeItem(at: outputURL)
+
+        let outputColorSpace: CGColorSpace = {
+            if let space = decoded.image.colorSpace,
+               space.model == .rgb,
+               space.supportsOutput,
+               let icc = space.copyICCData() as Data?, !icc.isEmpty {
+                return space
+            }
+            return CGColorSpace(name: CGColorSpace.displayP3)
+                ?? CGColorSpace(name: CGColorSpace.sRGB)
+                ?? CGColorSpaceCreateDeviceRGB()
+        }()
+
+        var sdrProperties: [String: Any] = [
+            kCGImagePropertyOrientation as String: 1,
+        ]
+        if let dpi = decoded.dpiWidth {
+            sdrProperties[kCGImagePropertyDPIWidth as String] = dpi
+        }
+        if let dpi = decoded.dpiHeight {
+            sdrProperties[kCGImagePropertyDPIHeight as String] = dpi
+        }
+
+        let targetWidth = decoded.image.width
+        let targetHeight = decoded.image.height
+        let targetRect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+        let ciContext = CIContext(options: [.cacheIntermediates: false])
+
+        // Primary path: encode main image via CGImageDestination (honors quality cleanly without
+        // CIContext.heifRepresentation's 2-3x gain-map bitrate inflation) and preserve the
+        // auxiliary gain map (ISO 21496-1 or Apple HDRGainMap + MakerApple headroom keys 33/48).
+        if let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
+           let typeIdentifier = utTypeIdentifier(for: format) {
+            let sourceProperties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let sourceAuxType: CFString? = {
+                if #available(macOS 15, *),
+                   CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                       source,
+                       0,
+                       kCGImageAuxiliaryDataTypeISOGainMap
+                   ) != nil {
+                    return kCGImageAuxiliaryDataTypeISOGainMap
+                }
+                if CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                    source,
+                    0,
+                    kCGImageAuxiliaryDataTypeHDRGainMap
+                ) != nil {
+                    return kCGImageAuxiliaryDataTypeHDRGainMap
+                }
+                return nil
+            }()
+
+            var destinationProperties: [CFString: Any] = [
+                kCGImagePropertyOrientation: 1,
+                kCGImageDestinationLossyCompressionQuality: quality,
+            ]
+            if format == .jpeg {
+                destinationProperties[kCGImagePropertyJFIFDictionary] = [
+                    kCGImagePropertyJFIFIsProgressive: true,
+                ] as CFDictionary
+            }
+            if let dpi = decoded.dpiWidth { destinationProperties[kCGImagePropertyDPIWidth] = dpi }
+            if let dpi = decoded.dpiHeight { destinationProperties[kCGImagePropertyDPIHeight] = dpi }
+            if let makerApple = sourceProperties?[kCGImagePropertyMakerAppleDictionary] as? [String: Any] {
+                var hdrMakerApple: [String: Any] = [:]
+                if let gain = makerApple["33"] { hdrMakerApple["33"] = gain }
+                if let headroom = makerApple["48"] { hdrMakerApple["48"] = headroom }
+                if !hdrMakerApple.isEmpty {
+                    destinationProperties[kCGImagePropertyMakerAppleDictionary] = hdrMakerApple
+                }
+            }
+
+            if !isResized,
+               decoded.sourceOrientation == 1,
+               let sourceAuxType,
+               let auxDict = CGImageSourceCopyAuxiliaryDataInfoAtIndex(source, 0, sourceAuxType),
+               let destination = CGImageDestinationCreateWithURL(
+                   outputURL as CFURL,
+                   typeIdentifier as CFString,
+                   1,
+                   nil
+               ) {
+                CGImageDestinationAddImage(destination, decoded.image, destinationProperties as CFDictionary)
+                CGImageDestinationAddAuxiliaryDataInfo(destination, sourceAuxType, auxDict)
+                if CGImageDestinationFinalize(destination),
+                   ImageDecoder.hasHDRGainMap(at: outputURL) {
+                    return
+                }
+            }
+
+            if let sourceAuxType,
+               let originalAux = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                   source,
+                   0,
+                   sourceAuxType
+               ) as? [CFString: Any],
+               var gainMapCI = CIImage(
+                   contentsOf: sourceURL,
+                   options: [
+                       .auxiliaryHDRGainMap: true,
+                       .applyOrientationProperty: true,
+                       .colorSpace: NSNull(),
+                   ]
+               ),
+               gainMapCI.extent.width > 0,
+               gainMapCI.extent.height > 0 {
+                let rawGainMapContext = CIContext(options: [
+                    .workingColorSpace: NSNull(),
+                    .outputColorSpace: NSNull(),
+                    .cacheIntermediates: false,
+                ])
+                if gainMapCI.extent.origin != .zero {
+                    gainMapCI = gainMapCI.transformed(by: CGAffineTransform(
+                        translationX: -gainMapCI.extent.origin.x,
+                        y: -gainMapCI.extent.origin.y
+                    ))
+                }
+                if isResized, rawPixelSize.width > 0, rawPixelSize.height > 0 {
+                    let scaleX = CGFloat(targetWidth) / CGFloat(rawPixelSize.width)
+                    let scaleY = CGFloat(targetHeight) / CGFloat(rawPixelSize.height)
+                    let scaledGainWidth = max(1, (gainMapCI.extent.width * scaleX).rounded())
+                    let scaledGainHeight = max(1, (gainMapCI.extent.height * scaleY).rounded())
+                    gainMapCI = gainMapCI
+                        .samplingLinear()
+                        .transformed(by: CGAffineTransform(
+                            scaleX: scaledGainWidth / gainMapCI.extent.width,
+                            y: scaledGainHeight / gainMapCI.extent.height
+                        ))
+                        .cropped(to: CGRect(x: 0, y: 0, width: scaledGainWidth, height: scaledGainHeight))
+                }
+
+                let gainWidth = max(1, Int(gainMapCI.extent.width.rounded()))
+                let gainHeight = max(1, Int(gainMapCI.extent.height.rounded()))
+                let origDesc = originalAux[kCGImageAuxiliaryDataInfoDataDescription] as? [CFString: Any]
+                let origPixelFormat = (origDesc?[kCGImagePropertyPixelFormat] as? NSNumber)?.uint32Value
+                let isMonochromeGainMap = origPixelFormat == nil
+                    || origPixelFormat == UInt32(kCVPixelFormatType_OneComponent8)
+
+                var newAux: [CFString: Any]
+                if isMonochromeGainMap {
+                    var gainBytes = [UInt8](repeating: 0, count: gainWidth * gainHeight)
+                    rawGainMapContext.render(
+                        gainMapCI,
+                        toBitmap: &gainBytes,
+                        rowBytes: gainWidth,
+                        bounds: CGRect(x: 0, y: 0, width: gainWidth, height: gainHeight),
+                        format: .L8,
+                        colorSpace: nil
+                    )
+                    newAux = [
+                        kCGImageAuxiliaryDataInfoData: Data(gainBytes),
+                        kCGImageAuxiliaryDataInfoDataDescription: [
+                            kCGImagePropertyWidth: gainWidth,
+                            kCGImagePropertyHeight: gainHeight,
+                            kCGImagePropertyBytesPerRow: gainWidth,
+                            kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8,
+                        ] as [CFString: Any],
+                    ]
+                } else {
+                    let bytesPerRow = gainWidth * 4
+                    var gainBytes = [UInt8](repeating: 0, count: bytesPerRow * gainHeight)
+                    rawGainMapContext.render(
+                        gainMapCI,
+                        toBitmap: &gainBytes,
+                        rowBytes: bytesPerRow,
+                        bounds: CGRect(x: 0, y: 0, width: gainWidth, height: gainHeight),
+                        format: .BGRA8,
+                        colorSpace: nil
+                    )
+                    newAux = [
+                        kCGImageAuxiliaryDataInfoData: Data(gainBytes),
+                        kCGImageAuxiliaryDataInfoDataDescription: [
+                            kCGImagePropertyWidth: gainWidth,
+                            kCGImagePropertyHeight: gainHeight,
+                            kCGImagePropertyBytesPerRow: bytesPerRow,
+                            kCGImagePropertyPixelFormat: kCVPixelFormatType_32BGRA,
+                        ] as [CFString: Any],
+                    ]
+                    if #available(macOS 15, *),
+                       let cs = originalAux[kCGImageAuxiliaryDataInfoColorSpace] {
+                        newAux[kCGImageAuxiliaryDataInfoColorSpace] = cs
+                    }
+                }
+                if let metadata = originalAux[kCGImageAuxiliaryDataInfoMetadata] {
+                    newAux[kCGImageAuxiliaryDataInfoMetadata] = metadata
+                }
+                if let destination = CGImageDestinationCreateWithURL(
+                    outputURL as CFURL,
+                    typeIdentifier as CFString,
+                    1,
+                    nil
+                ) {
+                    CGImageDestinationAddImage(
+                        destination,
+                        decoded.image,
+                        destinationProperties as CFDictionary
+                    )
+                    CGImageDestinationAddAuxiliaryDataInfo(
+                        destination,
+                        sourceAuxType,
+                        newAux as CFDictionary
+                    )
+                    if CGImageDestinationFinalize(destination),
+                       ImageDecoder.hasHDRGainMap(at: outputURL) {
+                        return
+                    }
+                }
+            }
+        }
+
+        // Fallback (macOS 15+): synthesize ISO gain map via CoreImage .hdrImage when direct
+        // auxiliary preservation could not produce an HDR gain map.
+        if #available(macOS 15, *),
+           var hdrCI = CIImage(
+               contentsOf: sourceURL,
+               options: [
+                   .expandToHDR: true,
+                   .applyOrientationProperty: true,
+               ]
+           ), hdrCI.extent.width > 0, hdrCI.extent.height > 0 {
+            if hdrCI.extent.origin != .zero {
+                hdrCI = hdrCI.transformed(by: CGAffineTransform(
+                    translationX: -hdrCI.extent.origin.x,
+                    y: -hdrCI.extent.origin.y
+                ))
+            }
+            if Int(hdrCI.extent.width.rounded()) != targetWidth
+                || Int(hdrCI.extent.height.rounded()) != targetHeight {
+                let scaleX = CGFloat(targetWidth) / hdrCI.extent.width
+                let scaleY = CGFloat(targetHeight) / hdrCI.extent.height
+                hdrCI = hdrCI
+                    .samplingLinear()
+                    .transformed(by: CGAffineTransform(scaleX: scaleX, y: scaleY))
+            }
+            hdrCI = hdrCI.cropped(to: targetRect)
+
+            let sdrCI = CIImage(cgImage: decoded.image).settingProperties(sdrProperties)
+            let options: [CIImageRepresentationOption: Any] = [
+                .hdrImage: hdrCI,
+                CIImageRepresentationOption(
+                    rawValue: kCGImageDestinationLossyCompressionQuality as String
+                ): quality,
+            ]
+            let encodedData: Data?
+            switch format {
+            case .jpeg:
+                encodedData = ciContext.jpegRepresentation(
+                    of: sdrCI,
+                    colorSpace: outputColorSpace,
+                    options: options
+                )
+            case .heic:
+                encodedData = ciContext.heifRepresentation(
+                    of: sdrCI,
+                    format: .RGBA8,
+                    colorSpace: outputColorSpace,
+                    options: options
+                )
+            default:
+                encodedData = nil
+            }
+            if let encodedData, !encodedData.isEmpty {
+                try encodedData.write(to: outputURL, options: .atomic)
+                return
+            }
+        }
+
+        throw CompressionEngineError.encodeFailed(format)
     }
 
     static func encodePPM(_ decoded: DecodedImage, to outputURL: URL) throws {
@@ -748,6 +1311,8 @@ final class CompressionEngine: @unchecked Sendable {
         generation: Int,
         preset: QualityPreset,
         resize: ResizeOption? = nil,
+        preferences: CompressionPreferences = .default,
+        preserveHDR: Bool? = nil,
         fileStore: SessionFileStore
     ) throws -> CompressionResult {
         let operation = OperationKey(itemID: itemID, generation: generation)
@@ -762,9 +1327,34 @@ final class CompressionEngine: @unchecked Sendable {
         let appliedResize: ResizeOption? = isResized ? resize : nil
         let originalBytes = try fileSize(snapshotURL)
         let quality = CompressionQuality.preset(preset)
-        let candidateFormats: [LitheImageFormat] = decoded.format == .jpeg
-            ? [.jpeg]
-            : (decoded.hasTransparency ? [.png] : [.png, .jpeg])
+        let effectivePreserveHDR = preserveHDR ?? preferences.preserveHDRGainMap
+        let shouldAutoWebP = preferences.allowAutoConvertToWebP && decoded.format.isTraditionalFormat
+
+        // BMP without resize and without auto-WebP skips encoding and requests user conversion.
+        if decoded.format == .bmp, !isResized, !shouldAutoWebP {
+            return CompressionResult(
+                inputFormat: .bmp,
+                hasTransparency: decoded.hasTransparency,
+                hasHDRGainMap: false,
+                preserveHDR: effectivePreserveHDR,
+                originalByteCount: originalBytes,
+                originalPixelSize: originalPixelSize,
+                appliedResize: nil,
+                pngCandidates: [],
+                selectedPNGCandidateID: nil,
+                candidatesByFormat: [:],
+                selectedFormat: nil,
+                selection: .needsFormatConversion,
+                reviewRecommended: false,
+                candidateFailureMessage: nil
+            )
+        }
+
+        let candidateFormats = plannedCandidateFormats(
+            for: decoded,
+            preferences: preferences,
+            isResized: isResized
+        )
         let toolInputURL = try toolInputIfNeeded(
             decoded: decoded,
             sourceURL: snapshotURL,
@@ -772,63 +1362,108 @@ final class CompressionEngine: @unchecked Sendable {
             operation: operation,
             candidateFormats: candidateFormats,
             isResized: isResized,
+            preserveHDR: effectivePreserveHDR,
             fileStore: fileStore
         )
+
         var pngCandidates: [CompressionCandidate] = []
         var selectedPNGCandidateID: UUID?
-        var jpegCandidate: CompressionCandidate?
+        var candidatesByFormat: [LitheImageFormat: CompressionCandidate] = [:]
         var candidateFailures: [String] = []
 
         switch decoded.format {
         case .jpeg:
-            var candidates: [CompressionCandidate] = []
-            do {
-                candidates.append(try makeCandidate(
+            if shouldAutoWebP {
+                let jpegBox = CandidateBranchResultBox()
+                let webpBox = CandidateBranchResultBox()
+                let group = DispatchGroup()
+                let queue = DispatchQueue.global(qos: .userInitiated)
+
+                group.enter()
+                queue.async {
+                    defer { group.leave() }
+                    jpegBox.store(Result {
+                        try self.makeJPEGCandidateBranch(
+                            decoded: decoded,
+                            rawPixelSize: originalPixelSize,
+                            sourceURL: snapshotURL,
+                            itemID: itemID,
+                            generation: generation,
+                            quality: quality,
+                            toolInputURL: toolInputURL,
+                            originalBytes: originalBytes,
+                            preset: preset,
+                            isResized: isResized,
+                            preserveHDR: effectivePreserveHDR,
+                            fileStore: fileStore
+                        )
+                    })
+                }
+                group.enter()
+                queue.async {
+                    defer { group.leave() }
+                    webpBox.store(Result {
+                        try self.makeWebPCandidateBranch(
+                            decoded: decoded,
+                            rawPixelSize: originalPixelSize,
+                            sourceURL: snapshotURL,
+                            itemID: itemID,
+                            generation: generation,
+                            quality: quality,
+                            toolInputURL: toolInputURL,
+                            originalBytes: originalBytes,
+                            preset: preset,
+                            isResized: isResized,
+                            preserveHDR: effectivePreserveHDR,
+                            fileStore: fileStore
+                        )
+                    })
+                }
+                group.wait()
+
+                let jpegBranch = try jpegBox.load().get()
+                let webpBranch = try webpBox.load().get()
+                if let candidate = jpegBranch.selectedCandidate {
+                    candidatesByFormat[.jpeg] = candidate
+                }
+                if let candidate = webpBranch.selectedCandidate {
+                    candidatesByFormat[.webp] = candidate
+                }
+                candidateFailures.append(contentsOf: jpegBranch.failures)
+                candidateFailures.append(contentsOf: webpBranch.failures)
+                try throwIfCancelled(operation)
+            } else {
+                let jpegBranch = try makeJPEGCandidateBranch(
                     decoded: decoded,
+                    rawPixelSize: originalPixelSize,
                     sourceURL: snapshotURL,
                     itemID: itemID,
                     generation: generation,
-                    format: .jpeg,
                     quality: quality,
                     toolInputURL: toolInputURL,
-                    variant: "lossy",
+                    originalBytes: originalBytes,
+                    preset: preset,
+                    isResized: isResized,
+                    preserveHDR: effectivePreserveHDR,
                     fileStore: fileStore
-                ))
-            } catch {
-                try propagateCancellation(error)
-                candidateFailures.append("JPEG：\(error.localizedDescription)")
-            }
-            try throwIfCancelled(operation)
-            if !isResized,
-               candidates.first.map({
-                   !isAcceptable($0, originalBytes: originalBytes, preset: preset)
-               }) ?? true {
-                do {
-                    if let lossless = try makeLosslessJPEGCandidate(
-                        decoded: decoded,
-                        sourceURL: snapshotURL,
-                        itemID: itemID,
-                        generation: generation,
-                        quality: quality,
-                        fileStore: fileStore
-                    ) {
-                        candidates.append(lossless)
-                    }
-                } catch {
-                    try propagateCancellation(error)
-                    candidateFailures.append(L10n.fmt("error.engine.jpegLosslessFailed", fallback: "JPEG 无损优化：%@", error.localizedDescription))
+                )
+                if let candidate = jpegBranch.selectedCandidate {
+                    candidatesByFormat[.jpeg] = candidate
                 }
+                candidateFailures.append(contentsOf: jpegBranch.failures)
             }
-            guard !candidates.isEmpty else {
+            if candidatesByFormat[.jpeg] == nil, candidatesByFormat[.webp] == nil {
                 throw CompressionEngineError.validationFailed(
                     candidateFailures.joined(separator: "；")
                 )
             }
-            jpegCandidate = preferredCandidate(candidates, preset: preset)
+
         case .png:
-            if decoded.hasTransparency {
+            let shouldTryJPEG = !decoded.hasTransparency && preferences.allowAutoConvertOpaquePNGToJPEG
+            if !shouldTryJPEG, !shouldAutoWebP {
                 let pngBranch = try makePNGCandidateBranch(
                     decoded: decoded,
+                    rawPixelSize: originalPixelSize,
                     sourceURL: snapshotURL,
                     itemID: itemID,
                     generation: generation,
@@ -841,10 +1476,14 @@ final class CompressionEngine: @unchecked Sendable {
                 )
                 pngCandidates = pngBranch.candidates
                 selectedPNGCandidateID = pngBranch.selectedCandidateID
+                if let selectedPNG = pngBranch.selectedCandidate {
+                    candidatesByFormat[.png] = selectedPNG
+                }
                 candidateFailures.append(contentsOf: pngBranch.failures)
             } else {
                 let pngBox = CandidateBranchResultBox()
-                let jpegBox = CandidateBranchResultBox()
+                let jpegBox = shouldTryJPEG ? CandidateBranchResultBox() : nil
+                let webpBox = shouldAutoWebP ? CandidateBranchResultBox() : nil
                 let group = DispatchGroup()
                 let queue = DispatchQueue.global(qos: .userInitiated)
 
@@ -854,6 +1493,7 @@ final class CompressionEngine: @unchecked Sendable {
                     pngBox.store(Result {
                         try self.makePNGCandidateBranch(
                             decoded: decoded,
+                            rawPixelSize: originalPixelSize,
                             sourceURL: snapshotURL,
                             itemID: itemID,
                             generation: generation,
@@ -866,49 +1506,300 @@ final class CompressionEngine: @unchecked Sendable {
                         )
                     })
                 }
+                if let jpegBox {
+                    group.enter()
+                    queue.async {
+                        defer { group.leave() }
+                        jpegBox.store(Result {
+                            try self.makeOpaquePNGJPEGCandidateBranch(
+                                decoded: decoded,
+                                rawPixelSize: originalPixelSize,
+                                sourceURL: snapshotURL,
+                                itemID: itemID,
+                                generation: generation,
+                                quality: quality,
+                                toolInputURL: toolInputURL,
+                                isResized: isResized,
+                                fileStore: fileStore
+                            )
+                        })
+                    }
+                }
+                if let webpBox {
+                    group.enter()
+                    queue.async {
+                        defer { group.leave() }
+                        webpBox.store(Result {
+                            try self.makeWebPCandidateBranch(
+                                decoded: decoded,
+                                rawPixelSize: originalPixelSize,
+                                sourceURL: snapshotURL,
+                                itemID: itemID,
+                                generation: generation,
+                                quality: quality,
+                                toolInputURL: toolInputURL,
+                                originalBytes: originalBytes,
+                                preset: preset,
+                                isResized: isResized,
+                                preserveHDR: effectivePreserveHDR,
+                                fileStore: fileStore
+                            )
+                        })
+                    }
+                }
+                group.wait()
+
+                let pngBranch = try pngBox.load().get()
+                pngCandidates = pngBranch.candidates
+                selectedPNGCandidateID = pngBranch.selectedCandidateID
+                if let selectedPNG = pngBranch.selectedCandidate {
+                    candidatesByFormat[.png] = selectedPNG
+                }
+                candidateFailures.append(contentsOf: pngBranch.failures)
+
+                if let jpegBox {
+                    let jpegBranch = try jpegBox.load().get()
+                    if let candidate = jpegBranch.selectedCandidate {
+                        candidatesByFormat[.jpeg] = candidate
+                    }
+                    candidateFailures.append(contentsOf: jpegBranch.failures)
+                }
+                if let webpBox {
+                    let webpBranch = try webpBox.load().get()
+                    if let candidate = webpBranch.selectedCandidate {
+                        candidatesByFormat[.webp] = candidate
+                    }
+                    candidateFailures.append(contentsOf: webpBranch.failures)
+                }
+                try throwIfCancelled(operation)
+            }
+            if selectedPNGCandidateID == nil,
+               candidatesByFormat[.jpeg] == nil,
+               candidatesByFormat[.webp] == nil {
+                throw CompressionEngineError.validationFailed(
+                    candidateFailures.joined(separator: "；")
+                )
+            }
+
+        case .webp:
+            let webpBranch = try makeWebPCandidateBranch(
+                decoded: decoded,
+                rawPixelSize: originalPixelSize,
+                sourceURL: snapshotURL,
+                itemID: itemID,
+                generation: generation,
+                quality: quality,
+                toolInputURL: toolInputURL,
+                originalBytes: originalBytes,
+                preset: preset,
+                isResized: isResized,
+                preserveHDR: effectivePreserveHDR,
+                fileStore: fileStore
+            )
+            if let candidate = webpBranch.selectedCandidate {
+                candidatesByFormat[.webp] = candidate
+            }
+            candidateFailures.append(contentsOf: webpBranch.failures)
+            guard candidatesByFormat[.webp] != nil else {
+                throw CompressionEngineError.validationFailed(
+                    candidateFailures.joined(separator: "；")
+                )
+            }
+
+        case .heic:
+            do {
+                candidatesByFormat[.heic] = try makeHEICCandidateWithSSIMStepUp(
+                    decoded: decoded,
+                    rawPixelSize: originalPixelSize,
+                    sourceURL: snapshotURL,
+                    itemID: itemID,
+                    generation: generation,
+                    preset: preset,
+                    toolInputURL: toolInputURL,
+                    isResized: isResized,
+                    preserveHDR: effectivePreserveHDR,
+                    fileStore: fileStore
+                )
+            } catch {
+                try propagateCancellation(error)
+                candidateFailures.append("HEIC：\(error.localizedDescription)")
+            }
+            guard candidatesByFormat[.heic] != nil else {
+                throw CompressionEngineError.validationFailed(
+                    candidateFailures.joined(separator: "；")
+                )
+            }
+
+        case .avif:
+            do {
+                candidatesByFormat[.avif] = try makeCandidate(
+                    decoded: decoded,
+                    rawPixelSize: originalPixelSize,
+                    sourceURL: snapshotURL,
+                    itemID: itemID,
+                    generation: generation,
+                    format: .avif,
+                    quality: quality,
+                    toolInputURL: toolInputURL,
+                    isResized: isResized,
+                    preserveHDR: effectivePreserveHDR,
+                    variant: "lossy",
+                    fileStore: fileStore
+                )
+            } catch {
+                try propagateCancellation(error)
+                candidateFailures.append("AVIF：\(error.localizedDescription)")
+            }
+            guard candidatesByFormat[.avif] != nil else {
+                throw CompressionEngineError.validationFailed(
+                    candidateFailures.joined(separator: "；")
+                )
+            }
+
+        case .tiff:
+            if shouldAutoWebP {
+                let tiffBox = CandidateBranchResultBox()
+                let webpBox = CandidateBranchResultBox()
+                let group = DispatchGroup()
+                let queue = DispatchQueue.global(qos: .userInitiated)
+
                 group.enter()
                 queue.async {
                     defer { group.leave() }
-                    jpegBox.store(Result {
-                        try self.makeOpaquePNGJPEGCandidateBranch(
+                    tiffBox.store(Result {
+                        try self.makeTIFFCandidateBranch(
                             decoded: decoded,
+                            itemID: itemID,
+                            generation: generation,
+                            quality: quality,
+                            preset: preset,
+                            fileStore: fileStore
+                        )
+                    })
+                }
+                group.enter()
+                queue.async {
+                    defer { group.leave() }
+                    webpBox.store(Result {
+                        try self.makeWebPCandidateBranch(
+                            decoded: decoded,
+                            rawPixelSize: originalPixelSize,
                             sourceURL: snapshotURL,
                             itemID: itemID,
                             generation: generation,
                             quality: quality,
                             toolInputURL: toolInputURL,
+                            originalBytes: originalBytes,
+                            preset: preset,
+                            isResized: isResized,
+                            preserveHDR: effectivePreserveHDR,
                             fileStore: fileStore
                         )
                     })
                 }
                 group.wait()
 
-                let pngBranch = try pngBox.load().get()
-                let jpegBranch = try jpegBox.load().get()
-                pngCandidates = pngBranch.candidates
-                selectedPNGCandidateID = pngBranch.selectedCandidateID
-                jpegCandidate = jpegBranch.selectedCandidate
-                candidateFailures.append(contentsOf: pngBranch.failures)
-                candidateFailures.append(contentsOf: jpegBranch.failures)
+                let tiffBranch = try tiffBox.load().get()
+                let webpBranch = try webpBox.load().get()
+                if let candidate = tiffBranch.selectedCandidate {
+                    candidatesByFormat[.tiff] = candidate
+                }
+                if let candidate = webpBranch.selectedCandidate {
+                    candidatesByFormat[.webp] = candidate
+                }
+                candidateFailures.append(contentsOf: tiffBranch.failures)
+                candidateFailures.append(contentsOf: webpBranch.failures)
                 try throwIfCancelled(operation)
+            } else {
+                let tiffBranch = try makeTIFFCandidateBranch(
+                    decoded: decoded,
+                    itemID: itemID,
+                    generation: generation,
+                    quality: quality,
+                    preset: preset,
+                    fileStore: fileStore
+                )
+                if let candidate = tiffBranch.selectedCandidate {
+                    candidatesByFormat[.tiff] = candidate
+                }
+                candidateFailures.append(contentsOf: tiffBranch.failures)
             }
-            if selectedPNGCandidateID == nil, decoded.hasTransparency || jpegCandidate == nil {
+            if candidatesByFormat[.tiff] == nil, candidatesByFormat[.webp] == nil {
                 throw CompressionEngineError.validationFailed(
                     candidateFailures.joined(separator: "；")
                 )
+            }
+
+        case .bmp:
+            if shouldAutoWebP {
+                let webpBranch = try makeWebPCandidateBranch(
+                    decoded: decoded,
+                    rawPixelSize: originalPixelSize,
+                    sourceURL: snapshotURL,
+                    itemID: itemID,
+                    generation: generation,
+                    quality: quality,
+                    toolInputURL: toolInputURL,
+                    originalBytes: originalBytes,
+                    preset: preset,
+                    isResized: isResized,
+                    preserveHDR: effectivePreserveHDR,
+                    fileStore: fileStore
+                )
+                if let candidate = webpBranch.selectedCandidate {
+                    candidatesByFormat[.webp] = candidate
+                }
+                candidateFailures.append(contentsOf: webpBranch.failures)
+            }
+            if isResized, candidatesByFormat[.webp] == nil {
+                do {
+                    candidatesByFormat[.bmp] = try makeCandidate(
+                        decoded: decoded,
+                        rawPixelSize: originalPixelSize,
+                        sourceURL: snapshotURL,
+                        itemID: itemID,
+                        generation: generation,
+                        format: .bmp,
+                        quality: quality,
+                        toolInputURL: toolInputURL,
+                        isResized: isResized,
+                        preserveHDR: effectivePreserveHDR,
+                        variant: "resized",
+                        fileStore: fileStore
+                    )
+                } catch {
+                    try propagateCancellation(error)
+                    candidateFailures.append("BMP：\(error.localizedDescription)")
+                }
             }
         }
 
         let pngCandidate = selectedPNGCandidateID.flatMap { selectedID in
             pngCandidates.first { $0.id == selectedID }
         }
+        var factsByFormat: [LitheImageFormat: CandidateFacts] = [:]
+        for (format, candidate) in candidatesByFormat {
+            factsByFormat[format] = CandidateFacts(
+                format: format,
+                byteCount: candidate.byteCount,
+                ssim: candidate.ssim
+            )
+        }
+        if let pngCandidate {
+            factsByFormat[.png] = CandidateFacts(
+                format: .png,
+                byteCount: pngCandidate.byteCount,
+                ssim: pngCandidate.ssim
+            )
+        }
+
         let decision = CompressionPolicy.choose(
             inputFormat: decoded.format,
             hasTransparency: decoded.hasTransparency,
             originalBytes: originalBytes,
             preset: preset,
-            png: pngCandidate.map { CandidateFacts(format: .png, byteCount: $0.byteCount, ssim: $0.ssim) },
-            jpeg: jpegCandidate.map { CandidateFacts(format: .jpeg, byteCount: $0.byteCount, ssim: $0.ssim) },
+            candidates: factsByFormat,
+            preferences: preferences,
             isResized: isResized
         )
         let selectedFormat: LitheImageFormat?
@@ -918,20 +1809,23 @@ final class CompressionEngine: @unchecked Sendable {
             selectedFormat = format
             review = reviewRecommended
                 || (format == .png && pngCandidate?.isBelowReferenceQuality == true)
-        case .noBenefit:
+        case .noBenefit, .needsFormatConversion:
             selectedFormat = nil
             review = false
         }
         return CompressionResult(
             inputFormat: decoded.format,
             hasTransparency: decoded.hasTransparency,
+            hasHDRGainMap: decoded.hasHDRGainMap,
+            preserveHDR: effectivePreserveHDR,
             originalByteCount: originalBytes,
             originalPixelSize: originalPixelSize,
             appliedResize: appliedResize,
             pngCandidates: pngCandidates,
             selectedPNGCandidateID: selectedPNGCandidateID,
-            jpegCandidate: jpegCandidate,
+            candidatesByFormat: candidatesByFormat,
             selectedFormat: selectedFormat,
+            selection: decision,
             reviewRecommended: review,
             candidateFailureMessage: candidateFailures.isEmpty
                 ? nil
@@ -946,6 +1840,7 @@ final class CompressionEngine: @unchecked Sendable {
         format: LitheImageFormat,
         quality: CompressionQuality,
         resize: ResizeOption? = nil,
+        preserveHDR: Bool = true,
         fileStore: SessionFileStore
     ) throws -> CompressionCandidate {
         let operation = OperationKey(itemID: itemID, generation: generation)
@@ -953,11 +1848,15 @@ final class CompressionEngine: @unchecked Sendable {
         defer { endOperation(operation) }
         try throwIfCancelled(operation)
         let rawDecoded = try ImageDecoder.decode(snapshotURL)
-        let targetPixelSize = resize?.targetSize(for: rawDecoded.pixelSize)
+        let originalPixelSize = rawDecoded.pixelSize
+        let targetPixelSize = resize?.targetSize(for: originalPixelSize)
         let isResized = targetPixelSize != nil
         let decoded = try targetPixelSize.map { try ImageResizer.resize(rawDecoded, to: $0) } ?? rawDecoded
         if format == .jpeg, decoded.hasTransparency {
             throw CompressionEngineError.validationFailed(L10n.tr("error.engine.transparentToJPEG", fallback: "透明图片不能转为 JPEG"))
+        }
+        if format == .bmp, decoded.hasTransparency {
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.transparentToBMP", fallback: "透明图片不能转为 BMP"))
         }
         let toolInputURL = try toolInputIfNeeded(
             decoded: decoded,
@@ -966,16 +1865,34 @@ final class CompressionEngine: @unchecked Sendable {
             operation: operation,
             candidateFormats: [format],
             isResized: isResized,
+            preserveHDR: preserveHDR,
             fileStore: fileStore
         )
+        if format == .heic, case let .preset(preset) = quality {
+            return try makeHEICCandidateWithSSIMStepUp(
+                decoded: decoded,
+                rawPixelSize: originalPixelSize,
+                sourceURL: snapshotURL,
+                itemID: itemID,
+                generation: generation,
+                preset: preset,
+                toolInputURL: toolInputURL,
+                isResized: isResized,
+                preserveHDR: preserveHDR,
+                fileStore: fileStore
+            )
+        }
         return try makeCandidate(
             decoded: decoded,
+            rawPixelSize: originalPixelSize,
             sourceURL: snapshotURL,
             itemID: itemID,
             generation: generation,
             format: format,
             quality: quality,
             toolInputURL: toolInputURL,
+            isResized: isResized,
+            preserveHDR: preserveHDR,
             fileStore: fileStore
         )
     }
@@ -994,7 +1911,7 @@ final class CompressionEngine: @unchecked Sendable {
         try throwIfCancelled(operation)
 
         let rawDecoded = try ImageDecoder.decode(snapshotURL)
-        guard rawDecoded.format == .png else {
+        guard rawDecoded.format == .png || !existingCandidates.isEmpty else {
             throw CompressionEngineError.validationFailed(L10n.tr("error.engine.palettePNGOnly", fallback: "只有 PNG 可以准备调色板候选"))
         }
         let targetPixelSize = resize?.targetSize(for: rawDecoded.pixelSize)
@@ -1013,6 +1930,7 @@ final class CompressionEngine: @unchecked Sendable {
             operation: operation,
             candidateFormats: [.png],
             isResized: isResized,
+            preserveHDR: false,
             fileStore: fileStore
         ) else {
             throw CompressionEngineError.validationFailed(L10n.tr("error.engine.missingNormalizedInput", fallback: "缺少规范化工具输入"))
@@ -1047,6 +1965,40 @@ final class CompressionEngine: @unchecked Sendable {
             )
         }
         return candidates
+    }
+
+    private func plannedCandidateFormats(
+        for decoded: DecodedImage,
+        preferences: CompressionPreferences,
+        isResized: Bool
+    ) -> [LitheImageFormat] {
+        let shouldAutoWebP = preferences.allowAutoConvertToWebP && decoded.format.isTraditionalFormat
+        switch decoded.format {
+        case .jpeg:
+            return shouldAutoWebP ? [.jpeg, .webp] : [.jpeg]
+        case .png:
+            var formats: [LitheImageFormat] = [.png]
+            if !decoded.hasTransparency && preferences.allowAutoConvertOpaquePNGToJPEG {
+                formats.append(.jpeg)
+            }
+            if shouldAutoWebP {
+                formats.append(.webp)
+            }
+            return formats
+        case .webp:
+            return [.webp]
+        case .heic:
+            return [.heic]
+        case .avif:
+            return [.avif]
+        case .tiff:
+            return shouldAutoWebP ? [.tiff, .webp] : [.tiff]
+        case .bmp:
+            if shouldAutoWebP {
+                return isResized ? [.webp, .bmp] : [.webp]
+            }
+            return isResized ? [.bmp] : []
+        }
     }
 
     func cancel() {
@@ -1107,8 +2059,76 @@ final class CompressionEngine: @unchecked Sendable {
         }
     }
 
+    private func makeJPEGCandidateBranch(
+        decoded: DecodedImage,
+        rawPixelSize: ImagePixelSize,
+        sourceURL: URL,
+        itemID: UUID,
+        generation: Int,
+        quality: CompressionQuality,
+        toolInputURL: URL?,
+        originalBytes: Int64,
+        preset: QualityPreset,
+        isResized: Bool,
+        preserveHDR: Bool,
+        fileStore: SessionFileStore
+    ) throws -> CandidateBranchResult {
+        let operation = OperationKey(itemID: itemID, generation: generation)
+        var candidates: [CompressionCandidate] = []
+        var failures: [String] = []
+        do {
+            candidates.append(try makeCandidate(
+                decoded: decoded,
+                rawPixelSize: rawPixelSize,
+                sourceURL: sourceURL,
+                itemID: itemID,
+                generation: generation,
+                format: .jpeg,
+                quality: quality,
+                toolInputURL: toolInputURL,
+                isResized: isResized,
+                preserveHDR: preserveHDR,
+                variant: "lossy",
+                fileStore: fileStore
+            ))
+        } catch {
+            try propagateCancellation(error)
+            failures.append("JPEG：\(error.localizedDescription)")
+        }
+        try throwIfCancelled(operation)
+        let preservesHDR = decoded.hasHDRGainMap && preserveHDR
+        if !isResized,
+           !preservesHDR,
+           candidates.first.map({
+               !isAcceptable($0, originalBytes: originalBytes, preset: preset)
+           }) ?? true {
+            do {
+                if let lossless = try makeLosslessJPEGCandidate(
+                    decoded: decoded,
+                    sourceURL: sourceURL,
+                    itemID: itemID,
+                    generation: generation,
+                    quality: quality,
+                    preserveHDR: preserveHDR,
+                    fileStore: fileStore
+                ) {
+                    candidates.append(lossless)
+                }
+            } catch {
+                try propagateCancellation(error)
+                failures.append(L10n.fmt("error.engine.jpegLosslessFailed", fallback: "JPEG 无损优化：%@", error.localizedDescription))
+            }
+        }
+        return CandidateBranchResult(
+            candidates: candidates,
+            selectedCandidateID: preferredCandidate(candidates, preset: preset)?.id,
+            failures: failures
+        )
+    }
+
     private func makePNGCandidateBranch(
         decoded: DecodedImage,
+        rawPixelSize: ImagePixelSize,
         sourceURL: URL,
         itemID: UUID,
         generation: Int,
@@ -1125,12 +2145,15 @@ final class CompressionEngine: @unchecked Sendable {
         do {
             candidates.append(try makeCandidate(
                 decoded: decoded,
+                rawPixelSize: rawPixelSize,
                 sourceURL: sourceURL,
                 itemID: itemID,
                 generation: generation,
                 format: .png,
                 quality: quality,
                 toolInputURL: toolInputURL,
+                isResized: isResized,
+                preserveHDR: false,
                 variant: "lossy",
                 fileStore: fileStore
             ))
@@ -1168,22 +2191,27 @@ final class CompressionEngine: @unchecked Sendable {
 
     private func makeOpaquePNGJPEGCandidateBranch(
         decoded: DecodedImage,
+        rawPixelSize: ImagePixelSize,
         sourceURL: URL,
         itemID: UUID,
         generation: Int,
         quality: CompressionQuality,
         toolInputURL: URL?,
+        isResized: Bool,
         fileStore: SessionFileStore
     ) throws -> CandidateBranchResult {
         do {
             let candidate = try makeCandidate(
                 decoded: decoded,
+                rawPixelSize: rawPixelSize,
                 sourceURL: sourceURL,
                 itemID: itemID,
                 generation: generation,
                 format: .jpeg,
                 quality: quality,
                 toolInputURL: toolInputURL,
+                isResized: isResized,
+                preserveHDR: false,
                 variant: "lossy",
                 fileStore: fileStore
             )
@@ -1202,25 +2230,307 @@ final class CompressionEngine: @unchecked Sendable {
         }
     }
 
+    private func makeWebPCandidateBranch(
+        decoded: DecodedImage,
+        rawPixelSize: ImagePixelSize,
+        sourceURL: URL,
+        itemID: UUID,
+        generation: Int,
+        quality: CompressionQuality,
+        toolInputURL: URL?,
+        originalBytes: Int64,
+        preset: QualityPreset,
+        isResized: Bool,
+        preserveHDR: Bool,
+        fileStore: SessionFileStore
+    ) throws -> CandidateBranchResult {
+        let operation = OperationKey(itemID: itemID, generation: generation)
+        var candidates: [CompressionCandidate] = []
+        var failures: [String] = []
+        do {
+            candidates.append(try makeCandidate(
+                decoded: decoded,
+                rawPixelSize: rawPixelSize,
+                sourceURL: sourceURL,
+                itemID: itemID,
+                generation: generation,
+                format: .webp,
+                quality: quality,
+                toolInputURL: toolInputURL,
+                isResized: isResized,
+                preserveHDR: preserveHDR,
+                variant: "webp-lossy",
+                fileStore: fileStore
+            ))
+        } catch {
+            try propagateCancellation(error)
+            failures.append("WebP：\(error.localizedDescription)")
+        }
+        try throwIfCancelled(operation)
+        let shouldTryLossless: Bool = {
+            guard toolRunner.bundledTool(named: "cwebp") != nil else { return false }
+            if candidates.isEmpty {
+                return decoded.format != .jpeg
+            }
+            guard decoded.format != .jpeg, let lossy = candidates.first else { return false }
+            return isResized
+                ? lossy.ssim < preset.minimumSSIM
+                : !isAcceptable(lossy, originalBytes: originalBytes, preset: preset)
+        }()
+        if shouldTryLossless {
+            do {
+                candidates.append(try makeLosslessWebPCandidate(
+                    decoded: decoded,
+                    toolInputURL: toolInputURL,
+                    itemID: itemID,
+                    generation: generation,
+                    quality: quality,
+                    preserveHDR: preserveHDR,
+                    fileStore: fileStore
+                ))
+            } catch {
+                try propagateCancellation(error)
+                failures.append(L10n.fmt("error.engine.webpLosslessFailed", fallback: "WebP 无损优化：%@", error.localizedDescription))
+            }
+        }
+        return CandidateBranchResult(
+            candidates: candidates,
+            selectedCandidateID: preferredCandidate(candidates, preset: preset)?.id,
+            failures: failures
+        )
+    }
+
+    private func makeTIFFCandidateBranch(
+        decoded: DecodedImage,
+        itemID: UUID,
+        generation: Int,
+        quality: CompressionQuality,
+        preset: QualityPreset,
+        fileStore: SessionFileStore
+    ) throws -> CandidateBranchResult {
+        let operation = OperationKey(itemID: itemID, generation: generation)
+        var candidates: [CompressionCandidate] = []
+        var failures: [String] = []
+        let compressions: [(name: String, code: Int)] = [
+            ("tiff-zip", 8),
+            ("tiff-lzw", 5),
+        ]
+        for entry in compressions {
+            try throwIfCancelled(operation)
+            do {
+                let outputURL = try fileStore.candidateURL(
+                    itemID: itemID,
+                    format: .tiff,
+                    generation: generation,
+                    variant: entry.name
+                )
+                try ImageEncoder.encode(
+                    decoded,
+                    format: .tiff,
+                    quality: 1,
+                    tiffCompression: entry.code,
+                    to: outputURL
+                )
+                candidates.append(try validatedCandidate(
+                    decoded: decoded,
+                    outputURL: outputURL,
+                    format: .tiff,
+                    quality: quality,
+                    backend: .imageIO,
+                    preserveHDR: false
+                ))
+            } catch {
+                try propagateCancellation(error)
+                failures.append("TIFF (\(entry.name))：\(error.localizedDescription)")
+            }
+        }
+        return CandidateBranchResult(
+            candidates: candidates,
+            selectedCandidateID: preferredCandidate(candidates, preset: preset)?.id,
+            failures: failures
+        )
+    }
+
+    private func makeHEICCandidateWithSSIMStepUp(
+        decoded: DecodedImage,
+        rawPixelSize: ImagePixelSize,
+        sourceURL: URL,
+        itemID: UUID,
+        generation: Int,
+        preset: QualityPreset,
+        toolInputURL: URL?,
+        isResized: Bool,
+        preserveHDR: Bool,
+        fileStore: SessionFileStore
+    ) throws -> CompressionCandidate {
+        let operation = OperationKey(itemID: itemID, generation: generation)
+        let presetQuality: CompressionQuality = .preset(preset)
+        let initial = try makeCandidate(
+            decoded: decoded,
+            rawPixelSize: rawPixelSize,
+            sourceURL: sourceURL,
+            itemID: itemID,
+            generation: generation,
+            format: .heic,
+            quality: presetQuality,
+            toolInputURL: toolInputURL,
+            isResized: isResized,
+            preserveHDR: preserveHDR,
+            variant: "lossy",
+            fileStore: fileStore
+        )
+        if initial.ssim >= preset.minimumSSIM {
+            return initial
+        }
+
+        var candidates = [initial]
+        for fallbackLevel in preset.heicStepUpFallbackLevels {
+            try throwIfCancelled(operation)
+            do {
+                let stepped = try makeCandidate(
+                    decoded: decoded,
+                    rawPixelSize: rawPixelSize,
+                    sourceURL: sourceURL,
+                    itemID: itemID,
+                    generation: generation,
+                    format: .heic,
+                    quality: .advanced(fallbackLevel),
+                    toolInputURL: toolInputURL,
+                    isResized: isResized,
+                    preserveHDR: preserveHDR,
+                    variant: "lossy-stepup-\(fallbackLevel.rawValue)",
+                    fileStore: fileStore
+                )
+                let labeled = CompressionCandidate(
+                    id: stepped.id,
+                    format: stepped.format,
+                    url: stepped.url,
+                    byteCount: stepped.byteCount,
+                    ssim: stepped.ssim,
+                    quality: presetQuality,
+                    backend: stepped.backend,
+                    pngPaletteMaximumColors: stepped.pngPaletteMaximumColors,
+                    pixelSize: stepped.pixelSize,
+                    preservesHDRGainMap: stepped.preservesHDRGainMap
+                )
+                candidates.append(labeled)
+                if labeled.ssim >= preset.minimumSSIM {
+                    break
+                }
+            } catch {
+                try propagateCancellation(error)
+            }
+        }
+        return preferredCandidate(candidates, preset: preset) ?? initial
+    }
+
     private func makeCandidate(
         decoded: DecodedImage,
+        rawPixelSize: ImagePixelSize,
         sourceURL: URL,
         itemID: UUID,
         generation: Int,
         format: LitheImageFormat,
         quality: CompressionQuality,
         toolInputURL: URL?,
+        isResized: Bool,
+        preserveHDR: Bool,
         variant: String? = nil,
         fileStore: SessionFileStore
     ) throws -> CompressionCandidate {
         let operation = OperationKey(itemID: itemID, generation: generation)
         try throwIfCancelled(operation)
+
+        if format == .tiff {
+            let tiffBranch = try makeTIFFCandidateBranch(
+                decoded: decoded,
+                itemID: itemID,
+                generation: generation,
+                quality: quality,
+                preset: quality.preset ?? .balanced,
+                fileStore: fileStore
+            )
+            if let winner = tiffBranch.selectedCandidate {
+                return winner
+            }
+            throw CompressionEngineError.validationFailed(
+                tiffBranch.failures.isEmpty
+                    ? L10n.fmt("error.engine.encodeFailed", fallback: "无法生成 %@", format.displayName)
+                    : tiffBranch.failures.joined(separator: "；")
+            )
+        }
+
         let outputURL = try fileStore.candidateURL(
             itemID: itemID,
             format: format,
             generation: generation,
             variant: variant
         )
+
+        if format == .webp {
+            guard toolRunner.bundledTool(named: "cwebp") != nil else {
+                throw ToolRunnerError.unavailable("cwebp")
+            }
+            guard let toolInputURL else {
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.missingNormalizedInput", fallback: "缺少规范化工具输入"))
+            }
+            try encodeWebPWithBundledTool(
+                sourceURL: toolInputURL,
+                outputURL: outputURL,
+                quality: quality,
+                lossless: false,
+                operation: operation
+            )
+            try throwIfCancelled(operation)
+            return try validatedCandidate(
+                decoded: decoded,
+                outputURL: outputURL,
+                format: .webp,
+                quality: quality,
+                backend: .cwebp,
+                preserveHDR: preserveHDR
+            )
+        }
+
+        if decoded.hasHDRGainMap, preserveHDR, format.supportsHDRGainMap {
+            try ImageEncoder.encodeHDR(
+                decoded,
+                sourceURL: sourceURL,
+                format: format,
+                quality: quality.level.imageIOQuality(for: format),
+                isResized: isResized,
+                rawPixelSize: rawPixelSize,
+                to: outputURL
+            )
+            try throwIfCancelled(operation)
+            return try validatedCandidate(
+                decoded: decoded,
+                outputURL: outputURL,
+                format: format,
+                quality: quality,
+                backend: .imageIO,
+                preserveHDR: true
+            )
+        }
+
+        if format == .heic || format == .avif || format == .bmp {
+            try ImageEncoder.encode(
+                decoded,
+                format: format,
+                quality: quality.level.imageIOQuality(for: format),
+                to: outputURL
+            )
+            try throwIfCancelled(operation)
+            return try validatedCandidate(
+                decoded: decoded,
+                outputURL: outputURL,
+                format: format,
+                quality: quality,
+                backend: .imageIO,
+                preserveHDR: preserveHDR
+            )
+        }
+
         var usedBundledTool = false
         if (format == .png && toolRunner.bundledTool(named: "pngquant") != nil)
             || (format == .jpeg && toolRunner.bundledTool(named: "cjpegli") != nil) {
@@ -1248,6 +2558,8 @@ final class CompressionEngine: @unchecked Sendable {
                         quality: quality,
                         operation: operation
                     )
+                default:
+                    usedBundledTool = false
                 }
             } catch {
                 try propagateCancellation(error)
@@ -1290,7 +2602,8 @@ final class CompressionEngine: @unchecked Sendable {
                     : .imageIO,
                 pngPaletteMaximumColors: usedBundledTool && format == .png
                     ? PNGPaletteCandidatePolicy.initialMaximumColors
-                    : nil
+                    : nil,
+                preserveHDR: preserveHDR
             )
         } catch {
             guard usedBundledTool else { throw error }
@@ -1308,9 +2621,51 @@ final class CompressionEngine: @unchecked Sendable {
                 format: format,
                 quality: quality,
                 backend: .imageIO,
-                pngPaletteMaximumColors: nil
+                pngPaletteMaximumColors: nil,
+                preserveHDR: preserveHDR
             )
         }
+    }
+
+    private func makeLosslessWebPCandidate(
+        decoded: DecodedImage,
+        toolInputURL: URL?,
+        itemID: UUID,
+        generation: Int,
+        quality: CompressionQuality,
+        preserveHDR: Bool,
+        fileStore: SessionFileStore
+    ) throws -> CompressionCandidate {
+        let operation = OperationKey(itemID: itemID, generation: generation)
+        try throwIfCancelled(operation)
+        guard toolRunner.bundledTool(named: "cwebp") != nil else {
+            throw ToolRunnerError.unavailable("cwebp")
+        }
+        guard let toolInputURL else {
+            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.missingNormalizedInput", fallback: "缺少规范化工具输入"))
+        }
+        let outputURL = try fileStore.candidateURL(
+            itemID: itemID,
+            format: .webp,
+            generation: generation,
+            variant: "webp-lossless"
+        )
+        try encodeWebPWithBundledTool(
+            sourceURL: toolInputURL,
+            outputURL: outputURL,
+            quality: quality,
+            lossless: true,
+            operation: operation
+        )
+        try throwIfCancelled(operation)
+        return try validatedCandidate(
+            decoded: decoded,
+            outputURL: outputURL,
+            format: .webp,
+            quality: quality,
+            backend: .cwebp,
+            preserveHDR: preserveHDR
+        )
     }
 
     private func makePNGPaletteCandidate(
@@ -1349,7 +2704,8 @@ final class CompressionEngine: @unchecked Sendable {
             format: .png,
             quality: quality,
             backend: .pngquant,
-            pngPaletteMaximumColors: maximumColors
+            pngPaletteMaximumColors: maximumColors,
+            preserveHDR: false
         )
     }
 
@@ -1359,7 +2715,8 @@ final class CompressionEngine: @unchecked Sendable {
         format: LitheImageFormat,
         quality: CompressionQuality,
         backend: CompressionBackend,
-        pngPaletteMaximumColors: Int? = nil
+        pngPaletteMaximumColors: Int? = nil,
+        preserveHDR: Bool = false
     ) throws -> CompressionCandidate {
         let candidateDecoded = try ImageDecoder.decode(outputURL)
         guard candidateDecoded.format == format else {
@@ -1369,13 +2726,13 @@ final class CompressionEngine: @unchecked Sendable {
               candidateDecoded.image.height == decoded.image.height else {
             throw CompressionEngineError.validationFailed(L10n.tr("error.engine.dimensionsChanged", fallback: "像素尺寸发生变化"))
         }
-        if decoded.hasTransparency, !candidateDecoded.hasTransparency {
+        if decoded.hasTransparency, format.supportsTransparency, !candidateDecoded.hasTransparency {
             throw CompressionEngineError.validationFailed(L10n.tr("error.engine.transparencyLost", fallback: "透明区域丢失"))
         }
         guard candidateDecoded.sourceOrientation == 1 else {
             throw CompressionEngineError.validationFailed(L10n.tr("error.engine.orientationNotNormalized", fallback: "输出方向未规范化"))
         }
-        if decoded.hasEmbeddedICCProfile {
+        if decoded.hasEmbeddedICCProfile, format.supportsWideGamutICC {
             if decoded.isStandardSRGB {
                 let preservesEmbeddedProfile = candidateDecoded.hasEmbeddedICCProfile
                     && candidateDecoded.iccProfile != nil
@@ -1389,13 +2746,25 @@ final class CompressionEngine: @unchecked Sendable {
                 }
             }
         }
-        if let sourceDPI = decoded.dpiWidth,
-           candidateDecoded.dpiWidth.map({ abs(sourceDPI - $0) > 0.5 }) != false {
-            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.dpiXChanged", fallback: "水平像素密度发生变化"))
+        if format.supportsDPIPreservation {
+            if let sourceDPI = decoded.dpiWidth,
+               candidateDecoded.dpiWidth.map({ abs(sourceDPI - $0) > 0.5 }) != false {
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.dpiXChanged", fallback: "水平像素密度发生变化"))
+            }
+            if let sourceDPI = decoded.dpiHeight,
+               candidateDecoded.dpiHeight.map({ abs(sourceDPI - $0) > 0.5 }) != false {
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.dpiYChanged", fallback: "垂直像素密度发生变化"))
+            }
         }
-        if let sourceDPI = decoded.dpiHeight,
-           candidateDecoded.dpiHeight.map({ abs(sourceDPI - $0) > 0.5 }) != false {
-            throw CompressionEngineError.validationFailed(L10n.tr("error.engine.dpiYChanged", fallback: "垂直像素密度发生变化"))
+        let expectHDRGainMap = decoded.hasHDRGainMap && preserveHDR && format.supportsHDRGainMap
+        if expectHDRGainMap {
+            guard candidateDecoded.hasHDRGainMap else {
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.hdrGainMapLost", fallback: "HDR 增益图丢失"))
+            }
+        } else if decoded.hasHDRGainMap, !preserveHDR {
+            guard !candidateDecoded.hasHDRGainMap else {
+                throw CompressionEngineError.validationFailed(L10n.tr("error.engine.hdrGainMapNotStripped", fallback: "HDR 增益图未移除"))
+            }
         }
         let score = StructuralSimilarity.score(
             reference: decoded.image,
@@ -1409,7 +2778,8 @@ final class CompressionEngine: @unchecked Sendable {
             quality: quality,
             backend: backend,
             pngPaletteMaximumColors: pngPaletteMaximumColors,
-            pixelSize: candidateDecoded.pixelSize
+            pixelSize: candidateDecoded.pixelSize,
+            preservesHDRGainMap: candidateDecoded.hasHDRGainMap
         )
     }
 
@@ -1420,6 +2790,7 @@ final class CompressionEngine: @unchecked Sendable {
         operation: OperationKey,
         candidateFormats: [LitheImageFormat],
         isResized: Bool = false,
+        preserveHDR: Bool = true,
         fileStore: SessionFileStore
     ) throws -> URL? {
         let needsBundledToolInput = candidateFormats.contains { format in
@@ -1427,7 +2798,12 @@ final class CompressionEngine: @unchecked Sendable {
             case .png:
                 toolRunner.bundledTool(named: "pngquant") != nil
             case .jpeg:
-                toolRunner.bundledTool(named: "cjpegli") != nil
+                !(decoded.hasHDRGainMap && preserveHDR)
+                    && toolRunner.bundledTool(named: "cjpegli") != nil
+            case .webp:
+                toolRunner.bundledTool(named: "cwebp") != nil
+            case .heic, .avif, .tiff, .bmp:
+                false
             }
         }
         guard needsBundledToolInput else { return nil }
@@ -1495,7 +2871,9 @@ final class CompressionEngine: @unchecked Sendable {
         candidateFormats: [LitheImageFormat],
         fileStore: SessionFileStore
     ) -> Bool {
-        guard candidateFormats == [.jpeg],
+        let externalToolFormats = candidateFormats.filter { $0 == .png || $0 == .jpeg || $0 == .webp }
+        guard !externalToolFormats.isEmpty,
+              externalToolFormats.allSatisfy({ $0 == .jpeg || $0 == .webp }),
               !decoded.hasTransparency else {
             return false
         }
@@ -1637,6 +3015,7 @@ final class CompressionEngine: @unchecked Sendable {
         itemID: UUID,
         generation: Int,
         quality: CompressionQuality,
+        preserveHDR: Bool,
         fileStore: SessionFileStore
     ) throws -> CompressionCandidate? {
         guard let jpegtran = toolRunner.bundledTool(named: "jpegtran") else { return nil }
@@ -1668,7 +3047,8 @@ final class CompressionEngine: @unchecked Sendable {
             outputURL: outputURL,
             format: .jpeg,
             quality: quality,
-            backend: .jpegtran
+            backend: .jpegtran,
+            preserveHDR: preserveHDR
         )
     }
 
@@ -1783,6 +3163,51 @@ final class CompressionEngine: @unchecked Sendable {
         } catch {
             try? FileManager.default.removeItem(at: outputURL)
             return false
+        }
+    }
+
+    private func encodeWebPWithBundledTool(
+        sourceURL: URL,
+        outputURL: URL,
+        quality: CompressionQuality,
+        lossless: Bool,
+        operation: OperationKey
+    ) throws {
+        guard let cwebp = toolRunner.bundledTool(named: "cwebp") else {
+            throw ToolRunnerError.unavailable("cwebp")
+        }
+        try? FileManager.default.removeItem(at: outputURL)
+        let arguments: [String]
+        if lossless {
+            arguments = [
+                "-quiet",
+                "-lossless",
+                "-z", "6",
+                "-metadata", "icc",
+                sourceURL.path,
+                "-o", outputURL.path,
+            ]
+        } else {
+            let qualityValue = quality.level.webpQualityPercent
+            arguments = [
+                "-quiet",
+                "-q", "\(qualityValue)",
+                "-m", "5",
+                "-sharp_yuv",
+                "-metadata", "icc",
+                sourceURL.path,
+                "-o", outputURL.path,
+            ]
+        }
+        do {
+            _ = try toolRunner.run(
+                executableURL: cwebp,
+                arguments: arguments,
+                cancellationCheck: { self.isCancelled(operation) }
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw error
         }
     }
 

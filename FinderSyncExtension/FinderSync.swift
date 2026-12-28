@@ -10,7 +10,7 @@ private struct FinderHandoffPayload: Codable {
 @objc(LitheFinderSync)
 final class LitheFinderSync: FIFinderSync {
     private static let hostBundleIdentifier = "com.lithe.app"
-    private static let supportedExtensions: Set<String> = ["jpg", "jpeg", "png"]
+    private static let supportedExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "tif", "tiff", "bmp"]
     private static let compressNotification = Notification.Name("com.lithe.app.finderSyncCompress")
     private static let readyNotification = Notification.Name("com.lithe.app.finderSyncReady")
     private static let ackNotification = Notification.Name("com.lithe.app.finderSyncAck")

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CoreGraphics
+import CoreImage
 import Darwin
 import Foundation
 import ImageIO
@@ -121,6 +122,14 @@ struct CoreTests {
         try finderExtensionReconcileCleansDuplicatesAndReloadsSafely()
         try sparkleConfigurationAndPostUpdateDetectionWork()
         try localizationBundlesHaveParityMatchingSpecifiersAndResolve()
+        try heicAndAvifStaticCompressionPreservesAlphaAndP3()
+        try webpCompressionViaCwebpPreservesAlphaAndP3AndSupportsManualConversion()
+        try autoFormatConversionPreferencesControlPNGToJPEGAndWebPScope()
+        try hdrJPEGAndHEICPreserveAndStripGainMap()
+        try rotatedDisplayP3HDRHEICAndLowHeadroomGainMapCompressCleanly()
+        try tiffLosslessCompressionAndUnsafeFormatGuards()
+        try bmpNeedsFormatConversionAndManualOrAutoConversion()
+        try headlessMultiFormatAndHDRAndBMPStatus()
         print("CoreTests: PASS")
     }
 
@@ -2237,7 +2246,7 @@ struct CoreTests {
         try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: base) }
         let pidURL = base.appendingPathComponent("pid")
-        let runner = ToolRunner()
+        let runner = ToolRunner(toolsDirectory: vendoredToolsURL())
         let completion = DispatchSemaphore(value: 0)
         let capturedError = CapturedError()
         let startedAt = Date()
@@ -2283,7 +2292,7 @@ struct CoreTests {
         defer { try? FileManager.default.removeItem(at: base) }
         let pidURLs = [base.appendingPathComponent("pid-1"), base.appendingPathComponent("pid-2")]
         let errors = [CapturedError(), CapturedError()]
-        let runner = ToolRunner()
+        let runner = ToolRunner(toolsDirectory: vendoredToolsURL())
         let group = DispatchGroup()
 
         for index in pidURLs.indices {
@@ -6085,6 +6094,962 @@ struct CoreTests {
             outsideFrame == nil,
             "pointer outside panel frame returns nil"
         )
+    }
+
+    private static func makeTransparentPhotoLikeImage(
+        width: Int = 512,
+        height: Int = 384,
+        colorSpace: CGColorSpace? = nil
+    ) -> CGImage {
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            let fy = Double(y) / Double(height)
+            for x in 0..<width {
+                let fx = Double(x) / Double(width)
+                let alpha: Double = x < width / 5 ? Double(x) / Double(max(1, width / 5)) : 1.0
+                let r = (128.0 + 80.0 * sin(fx * 6.0) * cos(fy * 4.0) + 40.0 * fx) * alpha
+                let g = (120.0 + 75.0 * cos(fx * 5.0 + fy * 3.0) + 35.0 * fy) * alpha
+                let b = (132.0 + 70.0 * sin((fx + fy) * 5.0) - 30.0 * fx) * alpha
+                let index = (y * width + x) * 4
+                pixels[index] = UInt8(max(0, min(255, Int(r))))
+                pixels[index + 1] = UInt8(max(0, min(255, Int(g))))
+                pixels[index + 2] = UInt8(max(0, min(255, Int(b))))
+                pixels[index + 3] = UInt8(max(0, min(255, Int(alpha * 255.0))))
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+              let image = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            fatalError("unable to construct transparent photo-like test image")
+        }
+        return image
+    }
+
+    private static func writeCGImage(
+        _ image: CGImage,
+        typeIdentifier: String,
+        to url: URL,
+        properties: [CFString: Any] = [:]
+    ) throws {
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            typeIdentifier as CFString,
+            1,
+            nil
+        ) else {
+            throw CompressionEngineError.encodeFailed(.png)
+        }
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw CompressionEngineError.encodeFailed(.png)
+        }
+    }
+
+    private static func writeSyntheticHDRImage(
+        format: LitheImageFormat,
+        to url: URL
+    ) throws {
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+        let width = 1024
+        let height = 768
+        var sdrPixels = [UInt8](repeating: 0, count: width * height * 4)
+        var floats = [Float](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            let fy = Double(y) / Double(height)
+            for x in 0..<width {
+                let fx = Double(x) / Double(width)
+                let wave1 = sin(fx * 24.0) * cos(fy * 18.0)
+                let wave2 = cos(fx * 42.0 - fy * 31.0) * 0.45
+                let wave3 = sin((fx + fy) * 55.0) * 0.25
+                let sr = max(0.05, min(0.95, 0.50 + 0.24 * wave1 + 0.14 * wave2 + 0.08 * wave3))
+                let sg = max(0.05, min(0.95, 0.48 + 0.22 * wave2 - 0.16 * wave1 + 0.09 * wave3))
+                let sb = max(0.05, min(0.95, 0.52 + 0.20 * wave3 + 0.15 * wave1 - 0.10 * wave2))
+                let idx = (y * width + x) * 4
+                sdrPixels[idx] = UInt8(sr * 255.0)
+                sdrPixels[idx + 1] = UInt8(sg * 255.0)
+                sdrPixels[idx + 2] = UInt8(sb * 255.0)
+                sdrPixels[idx + 3] = 255
+
+                let cx = fx - 0.5
+                let cy = fy - 0.5
+                let dist = sqrt(cx * cx + cy * cy)
+                let boost = dist < 0.30 ? (1.0 + (0.30 - dist) * 4.0) : 1.0
+                // Approximate sRGB/P3 transfer to linear for consistent HDR headroom
+                floats[idx] = Float(pow(sr, 2.2) * boost)
+                floats[idx + 1] = Float(pow(sg, 2.2) * boost)
+                floats[idx + 2] = Float(pow(sb, 2.2) * boost)
+                floats[idx + 3] = 1.0
+            }
+        }
+        guard let sdrProvider = CGDataProvider(data: Data(sdrPixels) as CFData),
+              let baseCG = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: p3,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: sdrProvider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            fatalError("unable to construct textured HDR base image")
+        }
+
+        let context = CIContext()
+        let baseCI = CIImage(cgImage: baseCG)
+        let encodedData: Data?
+
+        if #available(macOS 15, *) {
+            let extP3 = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)!
+            let floatData = floats.withUnsafeBufferPointer { Data(buffer: $0) }
+            guard let provider = CGDataProvider(data: floatData as CFData),
+                  let hdrCG = CGImage(
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 32,
+                    bitsPerPixel: 128,
+                    bytesPerRow: width * 16,
+                    space: extP3,
+                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.floatComponents.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: false,
+                    intent: .defaultIntent
+                  ) else {
+                fatalError("unable to construct synthetic extended HDR CGImage")
+            }
+            let hdrCI = CIImage(cgImage: hdrCG)
+            let options: [CIImageRepresentationOption: Any] = [
+                .hdrImage: hdrCI,
+                CIImageRepresentationOption(
+                    rawValue: kCGImageDestinationLossyCompressionQuality as String
+                ): 0.98,
+            ]
+            switch format {
+            case .jpeg:
+                encodedData = context.jpegRepresentation(of: baseCI, colorSpace: p3, options: options)
+            case .heic:
+                encodedData = context.heifRepresentation(of: baseCI, format: .RGBA8, colorSpace: p3, options: options)
+            default:
+                encodedData = nil
+            }
+        } else {
+            let gainPixels = Data(repeating: 200, count: (width / 2) * (height / 2))
+            let auxData: [CFString: Any] = [
+                kCGImageAuxiliaryDataInfoData: gainPixels as CFData,
+                kCGImageAuxiliaryDataInfoDataDescription: [
+                    kCGImagePropertyWidth: width / 2,
+                    kCGImagePropertyHeight: height / 2,
+                    kCGImagePropertyBytesPerRow: width / 2,
+                    kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8,
+                ],
+            ]
+            let typeID = format == .jpeg ? UTType.jpeg.identifier : UTType.heic.identifier
+            guard let dest = CGImageDestinationCreateWithURL(url as CFURL, typeID as CFString, 1, nil) else {
+                throw CompressionEngineError.encodeFailed(format)
+            }
+            CGImageDestinationAddImage(dest, baseCG, [kCGImageDestinationLossyCompressionQuality: 0.98] as CFDictionary)
+            CGImageDestinationAddAuxiliaryDataInfo(dest, kCGImageAuxiliaryDataTypeHDRGainMap, auxData as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else {
+                throw CompressionEngineError.encodeFailed(format)
+            }
+            return
+        }
+
+        guard let encodedData, !encodedData.isEmpty else {
+            throw CompressionEngineError.encodeFailed(format)
+        }
+        try encodedData.write(to: url, options: .atomic)
+    }
+
+    private static func heicAndAvifStaticCompressionPreservesAlphaAndP3() throws {
+        let tempDir = try makeTempDir("HEICAndAVIF")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try SessionFileStore(baseDirectory: tempDir.appendingPathComponent("session", isDirectory: true))
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredToolsURL()))
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+        let alphaP3 = makeTransparentPhotoLikeImage(colorSpace: p3)
+        let autoWebPPrefs = CompressionPreferences(
+            allowAutoConvertOpaquePNGToJPEG: true,
+            allowAutoConvertToWebP: true,
+            preserveHDRGainMap: true
+        )
+
+        // HEIC
+        let heicURL = tempDir.appendingPathComponent("alpha-p3.heic")
+        try writeCGImage(
+            alphaP3,
+            typeIdentifier: UTType.heic.identifier,
+            to: heicURL,
+            properties: [kCGImageDestinationLossyCompressionQuality: 0.98]
+        )
+        let heicSnapshot = try store.createSnapshot(sourceURL: heicURL, itemID: UUID())
+        let heicResult = try engine.compress(
+            snapshotURL: heicSnapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            preferences: autoWebPPrefs,
+            fileStore: store
+        )
+        expect(heicResult.inputFormat == .heic, "HEIC input format detected")
+        expect(heicResult.selectedFormat == .heic, "HEIC must never auto-convert to WebP even when allowAutoConvertToWebP is true")
+        expect(heicResult.candidatesByFormat[.webp] == nil, "HEIC must not pre-encode WebP candidate automatically")
+        guard let heicCandidate = heicResult.selectedCandidate else {
+            expect(false, "HEIC should produce a selected candidate")
+            return
+        }
+        expect(heicCandidate.byteCount < heicResult.originalByteCount, "HEIC should shrink from high quality")
+        let decodedHEIC = try ImageDecoder.decode(heicCandidate.url)
+        expect(decodedHEIC.format == .heic, "HEIC output decodes as HEIC")
+        expect(decodedHEIC.hasTransparency, "HEIC output preserves transparency")
+        expect(decodedHEIC.iccProfile != nil && !decodedHEIC.isStandardSRGB, "HEIC output preserves Display P3 profile")
+
+        // Manual WebP conversion from HEIC still works
+        let manualWebP = try engine.recompress(
+            snapshotURL: heicSnapshot,
+            itemID: UUID(),
+            generation: 2,
+            format: .webp,
+            quality: .default,
+            fileStore: store
+        )
+        expect(manualWebP.format == .webp && manualWebP.byteCount > 0, "HEIC supports manual WebP conversion")
+
+        // AVIF
+        let avifURL = tempDir.appendingPathComponent("alpha-p3.avif")
+        try writeCGImage(
+            alphaP3,
+            typeIdentifier: "public.avif",
+            to: avifURL,
+            properties: [kCGImageDestinationLossyCompressionQuality: 0.98]
+        )
+        let avifSnapshot = try store.createSnapshot(sourceURL: avifURL, itemID: UUID())
+        let avifResult = try engine.compress(
+            snapshotURL: avifSnapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            preferences: autoWebPPrefs,
+            fileStore: store
+        )
+        expect(avifResult.inputFormat == .avif, "AVIF input format detected")
+        expect(avifResult.selectedFormat == .avif, "AVIF must never auto-convert to WebP even when allowAutoConvertToWebP is true")
+        expect(avifResult.candidatesByFormat[.webp] == nil, "AVIF must not pre-encode WebP candidate automatically")
+        guard let avifCandidate = avifResult.selectedCandidate else {
+            expect(false, "AVIF should produce a selected candidate")
+            return
+        }
+        expect(avifCandidate.byteCount < avifResult.originalByteCount, "AVIF should shrink from high quality")
+        let decodedAVIF = try ImageDecoder.decode(avifCandidate.url)
+        expect(decodedAVIF.format == .avif, "AVIF output decodes as AVIF")
+        expect(decodedAVIF.hasTransparency, "AVIF output preserves transparency")
+        expect(decodedAVIF.iccProfile != nil && !decodedAVIF.isStandardSRGB, "AVIF output preserves Display P3 profile")
+    }
+
+    private static func webpCompressionViaCwebpPreservesAlphaAndP3AndSupportsManualConversion() throws {
+        let tempDir = try makeTempDir("WebPCompress")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try SessionFileStore(baseDirectory: tempDir.appendingPathComponent("session", isDirectory: true))
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredToolsURL()))
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+        let alphaP3 = makeTransparentPhotoLikeImage(colorSpace: p3)
+
+        let sourcePNG = tempDir.appendingPathComponent("alpha-p3.png")
+        try writeCGImage(alphaP3, typeIdentifier: UTType.png.identifier, to: sourcePNG)
+        let sourceWebP = tempDir.appendingPathComponent("alpha-p3.webp")
+        let runner = ToolRunner(toolsDirectory: vendoredToolsURL())
+        let cwebpURL = vendoredToolsURL().appendingPathComponent("cwebp")
+        _ = try runner.run(
+            executableURL: cwebpURL,
+            arguments: ["-quiet", "-lossless", "-z", "1", "-metadata", "icc", sourcePNG.path, "-o", sourceWebP.path]
+        )
+
+        let snapshot = try store.createSnapshot(sourceURL: sourceWebP, itemID: UUID())
+        let result = try engine.compress(
+            snapshotURL: snapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            fileStore: store
+        )
+        expect(result.inputFormat == .webp, "WebP input format detected")
+        expect(result.selectedFormat == .webp, "WebP stays WebP")
+        guard let candidate = result.selectedCandidate else {
+            expect(false, "lossless photo WebP should compress smaller")
+            return
+        }
+        expect(candidate.byteCount < result.originalByteCount, "WebP candidate should be smaller than lossless source")
+        let decoded = try ImageDecoder.decode(candidate.url)
+        expect(decoded.format == .webp, "output decodes as WebP")
+        expect(decoded.hasTransparency, "WebP output preserves transparency")
+        expect(
+            EmbeddedICCProfileDetector.containsProfile(at: candidate.url, format: .webp),
+            "WebP output embeds Display P3 ICC profile"
+        )
+
+        // Manual conversion to PNG and HEIC
+        let manualPNG = try engine.recompress(
+            snapshotURL: snapshot,
+            itemID: UUID(),
+            generation: 2,
+            format: .png,
+            quality: .default,
+            fileStore: store
+        )
+        expect(manualPNG.format == .png && manualPNG.byteCount > 0, "WebP supports manual conversion to PNG")
+        let manualHEIC = try engine.recompress(
+            snapshotURL: snapshot,
+            itemID: UUID(),
+            generation: 3,
+            format: .heic,
+            quality: .default,
+            fileStore: store
+        )
+        expect(manualHEIC.format == .heic && manualHEIC.byteCount > 0, "WebP supports manual conversion to HEIC")
+    }
+
+    private static func autoFormatConversionPreferencesControlPNGToJPEGAndWebPScope() throws {
+        let tempDir = try makeTempDir("AutoFormatPrefs")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try SessionFileStore(baseDirectory: tempDir.appendingPathComponent("session", isDirectory: true))
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredToolsURL()))
+        let photo = makePhotoLikeOpaqueImage()
+
+        let pngURL = tempDir.appendingPathComponent("opaque-photo.png")
+        try writeCGImage(photo, typeIdentifier: UTType.png.identifier, to: pngURL)
+        let pngSnapshot = try store.createSnapshot(sourceURL: pngURL, itemID: UUID())
+
+        // 1. Both disabled: stays PNG, no JPEG, no lazy WebP
+        let keepPNGPrefs = CompressionPreferences(
+            allowAutoConvertOpaquePNGToJPEG: false,
+            allowAutoConvertToWebP: false,
+            preserveHDRGainMap: true
+        )
+        let keepPNGResult = try engine.compress(
+            snapshotURL: pngSnapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            preferences: keepPNGPrefs,
+            fileStore: store
+        )
+        expect(keepPNGResult.selectedFormat == .png, "opaque PNG stays PNG when allowAutoConvertOpaquePNGToJPEG is false")
+        expect(keepPNGResult.candidatesByFormat[.jpeg] == nil, "no JPEG candidate when PNG->JPEG disabled")
+        expect(keepPNGResult.candidatesByFormat[.webp] == nil, "no WebP candidate when allowAutoConvertToWebP is false (lazy WebP)")
+
+        // 2. PNG->JPEG enabled, WebP disabled: selects JPEG, still no lazy WebP
+        let defaultPrefs = CompressionPreferences.default
+        let pngToJPEGResult = try engine.compress(
+            snapshotURL: pngSnapshot,
+            itemID: UUID(),
+            generation: 2,
+            preset: .balanced,
+            preferences: defaultPrefs,
+            fileStore: store
+        )
+        expect(pngToJPEGResult.selectedFormat == .jpeg, "opaque photo PNG converts to JPEG under default preferences")
+        expect(pngToJPEGResult.candidatesByFormat[.webp] == nil, "default preferences do not pre-encode WebP")
+
+        // 3. Auto-WebP enabled on PNG: evaluates WebP candidate
+        let autoWebPPrefs = CompressionPreferences(
+            allowAutoConvertOpaquePNGToJPEG: true,
+            allowAutoConvertToWebP: true,
+            preserveHDRGainMap: true
+        )
+        let pngAutoWebPResult = try engine.compress(
+            snapshotURL: pngSnapshot,
+            itemID: UUID(),
+            generation: 3,
+            preset: .balanced,
+            preferences: autoWebPPrefs,
+            fileStore: store
+        )
+        expect(pngAutoWebPResult.candidatesByFormat[.webp] != nil, "PNG evaluates WebP when allowAutoConvertToWebP is true")
+
+        // 4. JPEG with WebP disabled vs enabled
+        let jpgURL = tempDir.appendingPathComponent("photo.jpg")
+        try writeCGImage(
+            photo,
+            typeIdentifier: UTType.jpeg.identifier,
+            to: jpgURL,
+            properties: [kCGImageDestinationLossyCompressionQuality: 0.98]
+        )
+        let jpgSnapshot = try store.createSnapshot(sourceURL: jpgURL, itemID: UUID())
+        let jpgNoWebP = try engine.compress(
+            snapshotURL: jpgSnapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            preferences: defaultPrefs,
+            fileStore: store
+        )
+        expect(jpgNoWebP.candidatesByFormat[.webp] == nil, "JPEG does not pre-encode WebP when allowAutoConvertToWebP is false")
+
+        let jpgWithWebP = try engine.compress(
+            snapshotURL: jpgSnapshot,
+            itemID: UUID(),
+            generation: 2,
+            preset: .balanced,
+            preferences: autoWebPPrefs,
+            fileStore: store
+        )
+        expect(jpgWithWebP.candidatesByFormat[.webp] != nil, "JPEG evaluates WebP when allowAutoConvertToWebP is true")
+    }
+
+    private static func hdrJPEGAndHEICPreserveAndStripGainMap() throws {
+        let tempDir = try makeTempDir("HDRGainMap")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try SessionFileStore(baseDirectory: tempDir.appendingPathComponent("session", isDirectory: true))
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredToolsURL()))
+
+        let hdrJPEGURL = tempDir.appendingPathComponent("hdr.jpg")
+        try writeSyntheticHDRImage(format: .jpeg, to: hdrJPEGURL)
+        let decodedSrcJPEG = try ImageDecoder.decode(hdrJPEGURL)
+        expect(decodedSrcJPEG.hasHDRGainMap, "synthetic HDR JPEG must have HDR gain map")
+        let jpegSnapshot = try store.createSnapshot(sourceURL: hdrJPEGURL, itemID: UUID())
+
+        // Preserve HDR JPEG
+        let preserveJPEG = try engine.compress(
+            snapshotURL: jpegSnapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            preferences: CompressionPreferences(
+                allowAutoConvertOpaquePNGToJPEG: true,
+                allowAutoConvertToWebP: false,
+                preserveHDRGainMap: true
+            ),
+            fileStore: store
+        )
+        expect(preserveJPEG.hasHDRGainMap && preserveJPEG.preserveHDR, "HDR JPEG result records HDR state")
+        guard let preservedJPEGCandidate = preserveJPEG.selectedCandidate else {
+            expect(false, "HDR JPEG should produce a compressed candidate (orig=\(preserveJPEG.originalByteCount), err=\(preserveJPEG.candidateFailureMessage ?? "nil"))")
+            return
+        }
+        expect(preservedJPEGCandidate.preservesHDRGainMap, "preserved HDR JPEG candidate marks preservesHDRGainMap")
+        expect(ImageDecoder.hasHDRGainMap(at: preservedJPEGCandidate.url), "preserved HDR JPEG output retains gain map")
+
+        // Resized HDR JPEG preserves Gain Map
+        let resizedHDRJPEG = try engine.compress(
+            snapshotURL: jpegSnapshot,
+            itemID: UUID(),
+            generation: 2,
+            preset: .balanced,
+            resize: .maxLongEdge(256),
+            preferences: CompressionPreferences(
+                allowAutoConvertOpaquePNGToJPEG: true,
+                allowAutoConvertToWebP: false,
+                preserveHDRGainMap: true
+            ),
+            fileStore: store
+        )
+        guard let resizedCandidate = resizedHDRJPEG.selectedCandidate else {
+            expect(false, "resized HDR JPEG should produce a candidate")
+            return
+        }
+        expect(resizedCandidate.pixelSize == ImagePixelSize(width: 256, height: 192), "resized HDR JPEG has expected pixel dimensions")
+        expect(resizedCandidate.preservesHDRGainMap && ImageDecoder.hasHDRGainMap(at: resizedCandidate.url), "resized HDR JPEG preserves gain map")
+
+        // Strip HDR JPEG -> routes through cjpegli and strips Gain Map
+        let stripJPEG = try engine.compress(
+            snapshotURL: jpegSnapshot,
+            itemID: UUID(),
+            generation: 3,
+            preset: .balanced,
+            preferences: CompressionPreferences(
+                allowAutoConvertOpaquePNGToJPEG: true,
+                allowAutoConvertToWebP: false,
+                preserveHDRGainMap: false
+            ),
+            fileStore: store
+        )
+        guard let strippedJPEGCandidate = stripJPEG.selectedCandidate else {
+            expect(false, "stripped HDR JPEG should produce a candidate")
+            return
+        }
+        expect(!strippedJPEGCandidate.preservesHDRGainMap, "stripped HDR JPEG marks preservesHDRGainMap = false")
+        expect(!ImageDecoder.hasHDRGainMap(at: strippedJPEGCandidate.url), "stripped HDR JPEG removes gain map")
+        expect(strippedJPEGCandidate.backend == .cjpegli, "stripped HDR JPEG routes through cjpegli")
+
+        // HDR HEIC preserve & strip & recompress toggle
+        let hdrHEICURL = tempDir.appendingPathComponent("hdr.heic")
+        try writeSyntheticHDRImage(format: .heic, to: hdrHEICURL)
+        let decodedSrcHEIC = try ImageDecoder.decode(hdrHEICURL)
+        expect(decodedSrcHEIC.hasHDRGainMap, "synthetic HDR HEIC must have HDR gain map")
+        let heicSnapshot = try store.createSnapshot(sourceURL: hdrHEICURL, itemID: UUID())
+
+        let preserveHEIC = try engine.compress(
+            snapshotURL: heicSnapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            preferences: CompressionPreferences(
+                allowAutoConvertOpaquePNGToJPEG: true,
+                allowAutoConvertToWebP: false,
+                preserveHDRGainMap: true
+            ),
+            fileStore: store
+        )
+        guard let preservedHEICCandidate = preserveHEIC.selectedCandidate else {
+            expect(false, "HDR HEIC should produce a compressed candidate (orig=\(preserveHEIC.originalByteCount), err=\(preserveHEIC.candidateFailureMessage ?? "nil"))")
+            return
+        }
+        expect(preservedHEICCandidate.preservesHDRGainMap && ImageDecoder.hasHDRGainMap(at: preservedHEICCandidate.url), "preserved HDR HEIC retains gain map")
+
+        let strippedHEIC = try engine.recompress(
+            snapshotURL: heicSnapshot,
+            itemID: UUID(),
+            generation: 2,
+            format: .heic,
+            quality: .default,
+            preserveHDR: false,
+            fileStore: store
+        )
+        expect(!strippedHEIC.preservesHDRGainMap && !ImageDecoder.hasHDRGainMap(at: strippedHEIC.url), "recompress with preserveHDR=false strips HEIC gain map")
+    }
+
+    private static func rotatedDisplayP3HDRHEICAndLowHeadroomGainMapCompressCleanly() throws {
+        let tempDir = try makeTempDir("RotatedHDRHEIC")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try SessionFileStore(baseDirectory: tempDir.appendingPathComponent("session", isDirectory: true))
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredToolsURL()))
+
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3)!
+        let ciCtx = CIContext(options: [.cacheIntermediates: false])
+        let width = 800
+        let height = 600
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        var seed: UInt64 = 12345
+        for y in 0..<height {
+            let fy = Double(y) / Double(height)
+            for x in 0..<width {
+                let fx = Double(x) / Double(width)
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                let grain = Double(Int((seed >> 40) & 0x1F) - 16)
+                let wave = sin(fx * 24.0) * cos(fy * 18.0) * 32.0
+                let detail = sin(fx * 110.0 + fy * 85.0) * 14.0
+                let idx = (y * width + x) * 4
+                pixels[idx] = UInt8(max(0, min(255, Int(115 + fx * 110 + wave + detail + grain))))
+                pixels[idx + 1] = UInt8(max(0, min(255, Int(95 + fy * 115 - wave * 0.5 + detail + grain))))
+                pixels[idx + 2] = UInt8(max(0, min(255, Int(135 + (fx - fy) * 65 + detail + grain))))
+                pixels[idx + 3] = 255
+            }
+        }
+        let provider = CGDataProvider(data: Data(pixels) as CFData)!
+        let rawImg = CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: p3,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )!
+
+        // 1. Portrait (EXIF orientation 6) Display P3 ISO HDR HEIC (simulates real iPhone portrait HDR photo)
+        let isoHDRURL = tempDir.appendingPathComponent("iphone-portrait-iso-hdr.heic")
+        if #available(macOS 15, *) {
+            let hdrCI = CIImage(cgImage: rawImg).applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: 2.0, y: 0, z: 0, w: 0),
+                "inputGVector": CIVector(x: 0, y: 2.0, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: 2.0, w: 0),
+            ])
+            let sdrCI = CIImage(cgImage: rawImg).settingProperties([
+                kCGImagePropertyOrientation as String: 6,
+                kCGImagePropertyDPIWidth as String: 72.0,
+                kCGImagePropertyDPIHeight as String: 72.0,
+            ])
+            let data = ciCtx.heifRepresentation(
+                of: sdrCI,
+                format: .RGBA8,
+                colorSpace: p3,
+                options: [
+                    .hdrImage: hdrCI,
+                    CIImageRepresentationOption(
+                        rawValue: kCGImageDestinationLossyCompressionQuality as String
+                    ): 0.98,
+                ]
+            )
+            expect(data != nil, "synthetic portrait ISO HDR HEIC should encode")
+            try data!.write(to: isoHDRURL)
+
+            let decodedISO = try ImageDecoder.decode(isoHDRURL)
+            expect(decodedISO.pixelSize == ImagePixelSize(width: 600, height: 800), "orientation 6 swaps width/height")
+            expect(decodedISO.image.colorSpace?.name == CGColorSpace.displayP3, "normalize preserves Display P3 instead of degrading to DeviceRGB")
+            expect(decodedISO.hasHDRGainMap, "portrait ISO HDR HEIC has gain map")
+
+            let snapshot = try store.createSnapshot(sourceURL: isoHDRURL, itemID: UUID())
+            let result = try engine.compress(
+                snapshotURL: snapshot,
+                itemID: UUID(),
+                generation: 1,
+                preset: .balanced,
+                preferences: .default,
+                fileStore: store
+            )
+            expect(result.selectedCandidate != nil, "portrait ISO HDR HEIC compresses cleanly without failing")
+            if let candidate = result.selectedCandidate {
+                expect(candidate.pixelSize == ImagePixelSize(width: 600, height: 800), "compressed portrait HDR HEIC keeps oriented dimensions")
+                expect(candidate.preservesHDRGainMap && ImageDecoder.hasHDRGainMap(at: candidate.url), "compressed portrait HDR HEIC preserves HDR gain map")
+            }
+        }
+
+        // 2. Portrait (EXIF orientation 6) realistic iPhone Apple HDRGainMap HEIC with MakerApple headroom (33/48)
+        let appleGMURL = tempDir.appendingPathComponent("iphone-portrait-apple-gm.heic")
+        let dst = CGImageDestinationCreateWithURL(appleGMURL as CFURL, "public.heic" as CFString, 1, nil)!
+        CGImageDestinationAddImage(dst, rawImg, [
+            kCGImagePropertyOrientation: 6,
+            kCGImagePropertyDPIWidth: 72.0,
+            kCGImagePropertyDPIHeight: 72.0,
+            kCGImageDestinationLossyCompressionQuality: 0.85,
+            kCGImagePropertyMakerAppleDictionary: [
+                "33": 0.0,
+                "48": 0.01,
+            ],
+        ] as CFDictionary)
+        let gmMeta = CGImageMetadataCreateMutable()
+        CGImageMetadataRegisterNamespaceForPrefix(
+            gmMeta,
+            "http://ns.apple.com/HDRGainMap/1.0/" as CFString,
+            "HDRGainMap" as CFString,
+            nil
+        )
+        CGImageMetadataSetValueWithPath(
+            gmMeta,
+            nil,
+            "HDRGainMap:HDRGainMapVersion" as CFString,
+            "131072" as CFString
+        )
+        let gmAux: [CFString: Any] = [
+            kCGImageAuxiliaryDataInfoData: Data([UInt8](repeating: 50, count: 400 * 300)),
+            kCGImageAuxiliaryDataInfoDataDescription: [
+                kCGImagePropertyWidth: 400,
+                kCGImagePropertyHeight: 300,
+                kCGImagePropertyBytesPerRow: 400,
+                kCGImagePropertyPixelFormat: kCVPixelFormatType_OneComponent8,
+            ] as [CFString: Any],
+            kCGImageAuxiliaryDataInfoMetadata: gmMeta,
+        ]
+        CGImageDestinationAddAuxiliaryDataInfo(dst, kCGImageAuxiliaryDataTypeHDRGainMap, gmAux as CFDictionary)
+        expect(CGImageDestinationFinalize(dst), "synthetic Apple HDRGainMap HEIC finalizes")
+
+        let decodedGM = try ImageDecoder.decode(appleGMURL)
+        expect(decodedGM.hasHDRGainMap, "Apple HDRGainMap HEIC detected")
+        let gmSnapshot = try store.createSnapshot(sourceURL: appleGMURL, itemID: UUID())
+        let gmResult = try engine.compress(
+            snapshotURL: gmSnapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            preferences: .default,
+            fileStore: store
+        )
+        let gmDetails = "orig=\(gmResult.originalByteCount) cand=\(gmResult.heicCandidate?.byteCount ?? -1) ssim=\(gmResult.heicCandidate?.ssim ?? -1) err=\(gmResult.candidateFailureMessage ?? "nil")"
+        expect(gmResult.selectedCandidate != nil, "portrait Apple HDRGainMap HEIC shrinks cleanly at balanced preset (\(gmDetails))")
+        if let candidate = gmResult.selectedCandidate {
+            expect(candidate.byteCount < gmResult.originalByteCount, "preserved Apple HDR HEIC is smaller than original iPhone HEIC")
+            expect(candidate.preservesHDRGainMap && ImageDecoder.hasHDRGainMap(at: candidate.url), "Apple HDRGainMap HEIC retains gain map")
+            if let outSrc = CGImageSourceCreateWithURL(candidate.url as CFURL, nil),
+               let outAux = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                   outSrc,
+                   0,
+                   kCGImageAuxiliaryDataTypeHDRGainMap
+               ) as? [CFString: Any],
+               let outGMData = outAux[kCGImageAuxiliaryDataInfoData] as? Data,
+               !outGMData.isEmpty {
+                let sampleByte = Int(outGMData[outGMData.count / 2])
+                expect(
+                    abs(sampleByte - 50) <= 3,
+                    "gain map raw byte must not suffer gamma shift/overexposure (expected ~50, got \(sampleByte))"
+                )
+            } else {
+                expect(false, "could not read back preserved Apple HDRGainMap raw bytes")
+            }
+            if #available(macOS 15, *) {
+                let outHDR = CIImage(contentsOf: candidate.url, options: [.expandToHDR: true, .applyOrientationProperty: true])
+                expect((outHDR?.contentHeadroom ?? 1.0) > 2.0, "preserved Apple HDRGainMap HEIC keeps real HDR headroom > 2.0 (got \(outHDR?.contentHeadroom ?? 0))")
+            }
+        }
+    }
+
+    private static func tiffLosslessCompressionAndUnsafeFormatGuards() throws {
+        let tempDir = try makeTempDir("TIFFGuards")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try SessionFileStore(baseDirectory: tempDir.appendingPathComponent("session", isDirectory: true))
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredToolsURL()))
+        let photo = makePhotoLikeOpaqueImage()
+
+        // 1. 8-bit uncompressed TIFF compresses losslessly via ZIP/LZW
+        let tiffURL = tempDir.appendingPathComponent("uncompressed.tiff")
+        try writeCGImage(
+            photo,
+            typeIdentifier: UTType.tiff.identifier,
+            to: tiffURL,
+            properties: [
+                kCGImagePropertyTIFFDictionary: [
+                    kCGImagePropertyTIFFCompression: 1,
+                ],
+            ]
+        )
+        let snapshot = try store.createSnapshot(sourceURL: tiffURL, itemID: UUID())
+        let result = try engine.compress(
+            snapshotURL: snapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            fileStore: store
+        )
+        expect(result.inputFormat == .tiff && result.selectedFormat == .tiff, "8-bit TIFF stays TIFF by default")
+        guard let candidate = result.selectedCandidate else {
+            expect(false, "uncompressed 8-bit TIFF should compress losslessly")
+            return
+        }
+        expect(candidate.byteCount < result.originalByteCount, "lossless TIFF output should shrink")
+
+        // 2. Multi-page TIFF rejected safely
+        let multiPageURL = tempDir.appendingPathComponent("multipage.tiff")
+        guard let multiDest = CGImageDestinationCreateWithURL(
+            multiPageURL as CFURL,
+            UTType.tiff.identifier as CFString,
+            2,
+            nil
+        ) else {
+            expect(false, "failed to create multi-page TIFF destination")
+            return
+        }
+        CGImageDestinationAddImage(multiDest, photo, nil)
+        CGImageDestinationAddImage(multiDest, photo, nil)
+        expect(CGImageDestinationFinalize(multiDest), "multi-page TIFF finalized")
+        expectThrows("multi-page TIFF must be rejected safely") {
+            _ = try ImageDecoder.decode(multiPageURL)
+        }
+
+        // 3. 16-bit TIFF rejected safely
+        let width = 32
+        let height = 32
+        let data16 = Data(repeating: 0x7F, count: width * height * 4 * 2)
+        guard let provider16 = CGDataProvider(data: data16 as CFData),
+              let cg16 = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 16,
+                bitsPerPixel: 64,
+                bytesPerRow: width * 8,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue),
+                provider: provider16,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            expect(false, "failed to construct 16-bit CGImage")
+            return
+        }
+        let tiff16URL = tempDir.appendingPathComponent("depth16.tiff")
+        try writeCGImage(cg16, typeIdentifier: UTType.tiff.identifier, to: tiff16URL)
+        expectThrows("16-bit TIFF must be rejected safely") {
+            _ = try ImageDecoder.decode(tiff16URL)
+        }
+
+        // 4. CMYK TIFF rejected safely
+        let dataCMYK = Data(repeating: 0x40, count: width * height * 4)
+        guard let providerCMYK = CGDataProvider(data: dataCMYK as CFData),
+              let cgCMYK = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceCMYK(),
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                provider: providerCMYK,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            expect(false, "failed to construct CMYK CGImage")
+            return
+        }
+        let tiffCMYKURL = tempDir.appendingPathComponent("cmyk.tiff")
+        try writeCGImage(cgCMYK, typeIdentifier: UTType.tiff.identifier, to: tiffCMYKURL)
+        expectThrows("CMYK TIFF must be rejected safely") {
+            _ = try ImageDecoder.decode(tiffCMYKURL)
+        }
+    }
+
+    @MainActor
+    private static func bmpNeedsFormatConversionAndManualOrAutoConversion() throws {
+        let tempDir = try makeTempDir("BMPConversion")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = try SessionFileStore(baseDirectory: tempDir.appendingPathComponent("session", isDirectory: true))
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredToolsURL()))
+        let photo = makePhotoLikeOpaqueImage()
+
+        let bmpURL = tempDir.appendingPathComponent("sample.bmp")
+        try writeCGImage(photo, typeIdentifier: UTType.bmp.identifier, to: bmpURL)
+        let snapshot = try store.createSnapshot(sourceURL: bmpURL, itemID: UUID())
+
+        // 1. Default preferences -> .needsFormatConversion & canInspect == true
+        let defaultResult = try engine.compress(
+            snapshotURL: snapshot,
+            itemID: UUID(),
+            generation: 1,
+            preset: .balanced,
+            preferences: .default,
+            fileStore: store
+        )
+        expect(defaultResult.selection == .needsFormatConversion, "BMP defaults to .needsFormatConversion")
+        expect(defaultResult.needsFormatConversion, "BMP result.needsFormatConversion is true")
+        expect(defaultResult.selectedCandidate == nil, "BMP default result produces no output candidate")
+        expect(defaultResult.candidatesByFormat.isEmpty, "BMP default result skips pre-encoding")
+
+        let item = SessionItem(requestID: UUID(), sourceURL: bmpURL, automaticTrashEnabled: false)
+        item.snapshotURL = snapshot
+        item.inputFormat = .bmp
+        item.status = .needsFormatConversion
+        expect(item.canInspect, "BMP .needsFormatConversion item must have canInspect == true")
+
+        // 2. allowAutoConvertToWebP = true -> WebP compressed
+        let autoWebPResult = try engine.compress(
+            snapshotURL: snapshot,
+            itemID: UUID(),
+            generation: 2,
+            preset: .balanced,
+            preferences: CompressionPreferences(
+                allowAutoConvertOpaquePNGToJPEG: true,
+                allowAutoConvertToWebP: true,
+                preserveHDRGainMap: true
+            ),
+            fileStore: store
+        )
+        expect(autoWebPResult.selectedFormat == .webp, "BMP with auto-WebP selects WebP")
+        expect(autoWebPResult.selectedCandidate != nil, "BMP with auto-WebP compresses directly")
+        expect((autoWebPResult.selectedCandidate?.byteCount ?? Int64.max) < autoWebPResult.originalByteCount, "BMP->WebP is smaller")
+
+        // 3. Manual recompress to WebP / PNG / JPEG
+        for (gen, target) in [(3, LitheImageFormat.webp), (4, LitheImageFormat.png), (5, LitheImageFormat.jpeg)] {
+            let manual = try engine.recompress(
+                snapshotURL: snapshot,
+                itemID: UUID(),
+                generation: gen,
+                format: target,
+                quality: .default,
+                fileStore: store
+            )
+            expect(manual.format == target, "BMP manual conversion produces \(target.displayName)")
+            expect(manual.byteCount < defaultResult.originalByteCount, "BMP manual \(target.displayName) shrinks vs BMP")
+        }
+    }
+
+    private static func headlessMultiFormatAndHDRAndBMPStatus() throws {
+        let tempDir = try makeTempDir("HeadlessMultiFormat")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let toolsDir = vendoredToolsURL()
+        let sessions = tempDir.appendingPathComponent("sessions", isDirectory: true)
+        let photo = makePhotoLikeOpaqueImage()
+
+        let bmpURL = tempDir.appendingPathComponent("sample.bmp")
+        try writeCGImage(photo, typeIdentifier: UTType.bmp.identifier, to: bmpURL)
+
+        // BMP default -> needs_format_conversion
+        let bmpDefaultReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [bmpURL.path],
+                outputDir: tempDir.appendingPathComponent("out-bmp-default").path
+            ),
+            toolsDirectory: toolsDir,
+            sessionBaseDirectory: sessions
+        )
+        expect(bmpDefaultReport.summary.needsFormatConversion == 1, "headless BMP default increments needsFormatConversion")
+        expect(bmpDefaultReport.results.first?.status == "needs_format_conversion", "headless BMP default status is needs_format_conversion")
+        expect(bmpDefaultReport.results.first?.outputPath == nil, "headless BMP default does not write output")
+
+        // BMP with allowAutoConvertToWebP -> compressed to webp
+        let bmpAutoWebPReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [bmpURL.path],
+                outputDir: tempDir.appendingPathComponent("out-bmp-webp").path,
+                allowAutoConvertToWebP: true
+            ),
+            toolsDirectory: toolsDir,
+            sessionBaseDirectory: sessions
+        )
+        expect(bmpAutoWebPReport.summary.compressed == 1, "headless BMP with --auto-webp compresses")
+        expect(bmpAutoWebPReport.results.first?.outputFormat == "webp", "headless BMP with --auto-webp outputs webp")
+
+        // HDR JPEG preserve vs strip
+        let hdrJPEGURL = tempDir.appendingPathComponent("hdr.jpg")
+        try writeSyntheticHDRImage(format: .jpeg, to: hdrJPEGURL)
+        let hdrInspect = try HeadlessCompression.inspect(paths: [hdrJPEGURL.path])
+        expect(hdrInspect.items.first?.hasHDRGainMap == true, "headless inspect detects HDR gain map")
+
+        let hdrKeepReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [hdrJPEGURL.path],
+                outputDir: tempDir.appendingPathComponent("out-hdr-keep").path,
+                preserveHDRGainMap: true
+            ),
+            toolsDirectory: toolsDir,
+            sessionBaseDirectory: sessions
+        )
+        expect(hdrKeepReport.results.first?.status == "compressed", "headless HDR keep compresses")
+        expect(hdrKeepReport.results.first?.preservesHDRGainMap == true, "headless HDR keep preserves gain map")
+        if let keepPath = hdrKeepReport.results.first?.outputPath {
+            expect(ImageDecoder.hasHDRGainMap(at: URL(fileURLWithPath: keepPath)), "headless HDR keep output file has gain map")
+        }
+
+        let hdrStripReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [hdrJPEGURL.path],
+                outputDir: tempDir.appendingPathComponent("out-hdr-strip").path,
+                preserveHDRGainMap: false
+            ),
+            toolsDirectory: toolsDir,
+            sessionBaseDirectory: sessions
+        )
+        expect(hdrStripReport.results.first?.status == "compressed", "headless HDR strip compresses")
+        expect(hdrStripReport.results.first?.preservesHDRGainMap == false, "headless HDR strip removes gain map")
+        if let stripPath = hdrStripReport.results.first?.outputPath {
+            expect(!ImageDecoder.hasHDRGainMap(at: URL(fileURLWithPath: stripPath)), "headless HDR strip output file has no gain map")
+        }
+
+        // TIFF lossless via headless
+        let tiffURL = tempDir.appendingPathComponent("uncompressed.tiff")
+        try writeCGImage(
+            photo,
+            typeIdentifier: UTType.tiff.identifier,
+            to: tiffURL,
+            properties: [kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFCompression: 1]]
+        )
+        let tiffReport = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [tiffURL.path],
+                outputDir: tempDir.appendingPathComponent("out-tiff").path
+            ),
+            toolsDirectory: toolsDir,
+            sessionBaseDirectory: sessions
+        )
+        expect(tiffReport.results.first?.status == "compressed", "headless TIFF compresses losslessly")
+        expect(tiffReport.results.first?.outputFormat == "tiff", "headless TIFF stays TIFF")
     }
 }
 

@@ -28,8 +28,21 @@ enum InspectorBackground: String, CaseIterable {
 
 private enum InspectorColumnRole: Hashable {
     case source
-    case png
-    case jpeg
+    case candidate(LitheImageFormat)
+}
+
+private enum InspectorCandidateSlot: Identifiable {
+    case candidate(CompressionCandidate)
+    case loading(LitheImageFormat)
+
+    var id: LitheImageFormat { format }
+
+    var format: LitheImageFormat {
+        switch self {
+        case let .candidate(candidate): candidate.format
+        case let .loading(format): format
+        }
+    }
 }
 
 struct InspectorActions {
@@ -42,6 +55,31 @@ struct InspectorActions {
     let resize: (ResizeOption?) -> Void
     let preparePNGPaletteCandidates: () -> Void
     let selectPNGCandidate: (UUID) -> Void
+    let setPreserveHDR: (Bool) -> Void
+
+    init(
+        close: @escaping () -> Void,
+        previous: @escaping () -> Void,
+        next: @escaping () -> Void,
+        selectItem: @escaping (UUID) -> Void,
+        selectCandidate: @escaping (LitheImageFormat) -> Void,
+        recompress: @escaping (CompressionQuality) -> Void,
+        resize: @escaping (ResizeOption?) -> Void,
+        preparePNGPaletteCandidates: @escaping () -> Void,
+        selectPNGCandidate: @escaping (UUID) -> Void,
+        setPreserveHDR: @escaping (Bool) -> Void = { _ in }
+    ) {
+        self.close = close
+        self.previous = previous
+        self.next = next
+        self.selectItem = selectItem
+        self.selectCandidate = selectCandidate
+        self.recompress = recompress
+        self.resize = resize
+        self.preparePNGPaletteCandidates = preparePNGPaletteCandidates
+        self.selectPNGCandidate = selectPNGCandidate
+        self.setPreserveHDR = setPreserveHDR
+    }
 }
 
 @MainActor
@@ -167,6 +205,7 @@ struct InspectorView: View {
     @State private var pngCandidateDebounceTask: Task<Void, Never>?
     @State private var background: InspectorBackground = .transparent
     @State private var pendingFormat: LitheImageFormat?
+    @State private var lastComparedFormat: LitheImageFormat?
     @State private var viewportGroup = SynchronizedViewportGroup()
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var initialSidebarWidth: CGFloat = InspectorSidebarWidthPolicy.load()
@@ -230,11 +269,29 @@ struct InspectorView: View {
             synchronizeQuality(from: item)
             synchronizePNGCandidate(from: item)
             pendingFormat = nil
+            lastComparedFormat = nil
             viewportGroup.resetToActualSize()
+        }
+        .onChange(of: item.selectedFormat) { oldFormat, newFormat in
+            if item.inputFormat == .png && !item.hasTransparency {
+                if newFormat == .jpeg || newFormat == .webp {
+                    lastComparedFormat = newFormat
+                }
+            } else if item.inputFormat == .bmp, let oldFormat, oldFormat != newFormat {
+                lastComparedFormat = oldFormat
+            }
+            if let newFormat, !newFormat.supportsLossyQualitySlider {
+                isAdvancedExpanded = false
+            }
+            synchronizeQuality(from: item)
+            synchronizePNGCandidate(from: item)
         }
         .onChange(of: item.selectedCandidate?.id) { _, _ in
             synchronizeQuality(from: item)
             synchronizePNGCandidate(from: item)
+        }
+        .onChange(of: item.preserveHDR) { _, _ in
+            synchronizeQuality(from: item)
         }
         .onChange(of: item.appliedResize) { _, _ in
             synchronizeQuality(from: item)
@@ -334,7 +391,9 @@ struct InspectorView: View {
     private enum SidebarItemStatus {
         case processing
         case failed
+        case unsupported
         case noBenefit
+        case needsFormatConversion
         case outputRemoved
         case reviewRecommended
         case ready
@@ -343,7 +402,9 @@ struct InspectorView: View {
             switch self {
             case .processing: L10n.tr("inspector.sidebar.processing", fallback: "正在重新压缩")
             case .failed: L10n.tr("result.status.generationFailed", fallback: "生成失败")
+            case .unsupported: L10n.tr("result.status.unsupported", fallback: "不支持")
             case .noBenefit: L10n.tr("result.status.noBenefit", fallback: "无需压缩")
+            case .needsFormatConversion: L10n.tr("result.status.needsFormatConversion", fallback: "需转换格式")
             case .outputRemoved: L10n.tr("inspector.sidebar.outputRemoved", fallback: "输出已移除")
             case .reviewRecommended: L10n.tr("result.status.reviewRecommended", fallback: "建议检查")
             case .ready: L10n.tr("inspector.sidebar.ready", fallback: "压缩成功")
@@ -363,8 +424,12 @@ struct InspectorView: View {
             return .processing
         case .failed:
             return .failed
+        case .unsupported:
+            return .unsupported
         case .noBenefit:
             return .noBenefit
+        case .needsFormatConversion:
+            return .needsFormatConversion
         case .ready:
             if !item.publishedOutputExists {
                 return .outputRemoved
@@ -387,10 +452,18 @@ struct InspectorView: View {
             Image(systemName: "exclamationmark.triangle")
                 .font(.system(size: 15, weight: .regular))
                 .foregroundStyle(SwissOptics.amber.opacity(opacity))
+        case .unsupported:
+            Image(systemName: "slash.circle")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(dimmed ? AnyShapeStyle(.primary.opacity(0.52)) : AnyShapeStyle(.secondary))
         case .noBenefit:
             Image(systemName: "minus.circle")
                 .font(.system(size: 15, weight: .regular))
                 .foregroundStyle(dimmed ? AnyShapeStyle(.primary.opacity(0.52)) : AnyShapeStyle(.secondary))
+        case .needsFormatConversion:
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(SwissOptics.amber.opacity(opacity))
         case .outputRemoved:
             Image(systemName: "trash")
                 .font(.system(size: 15, weight: .regular))
@@ -596,10 +669,9 @@ struct InspectorView: View {
     }
 
     private func comparison(_ item: SessionItem) -> some View {
-        let loadingFormat = pendingFormat ?? activeFormat(item)
+        let loadingFormat = item.isRecompressing ? (pendingFormat ?? activeFormat(item)) : nil
         let hasSnapshot = item.snapshotURL != nil
-        let png = displayedPNGCandidate(item)
-        let jpeg = item.jpegCandidate
+        let slots = visibleCandidateSlots(for: item, loadingFormat: loadingFormat)
         let syncedDisplaySize = item.originalPixelSize.map {
             NSSize(width: $0.width, height: $0.height)
         }
@@ -614,44 +686,51 @@ struct InspectorView: View {
                     displaySize: syncedDisplaySize,
                     format: nil,
                     isSelected: false,
+                    isHDR: item.sourceHasHDRGainMap,
                     isLoading: false,
+                    loadingMessage: nil,
                     qualityWarning: nil,
-                    background: background
+                    background: background,
+                    item: item
                 )
             }
-            if let png {
+
+            if slots.isEmpty, item.inputFormat == .bmp {
                 if hasSnapshot {
                     columnDivider
                 }
-                comparisonColumn(
-                    role: .png,
-                    title: "PNG",
-                    detail: candidateDetail(png, original: item.originalByteCount, isResized: item.isResized),
-                    url: png.url,
-                    displaySize: syncedDisplaySize,
-                    format: .png,
-                    isSelected: item.selectedFormat == .png,
-                    isLoading: item.isRecompressing && loadingFormat == .png,
-                    qualityWarning: qualityWarning(png),
-                    background: background
-                )
-            }
-            if let jpeg {
-                if hasSnapshot || png != nil {
-                    columnDivider
+                bmpEmptyComparisonPane(item)
+            } else {
+                ForEach(slots) { slot in
+                    if hasSnapshot || slot.id != slots.first?.id {
+                        columnDivider
+                    }
+                    switch slot {
+                    case let .candidate(candidate):
+                        let isColumnLoading = item.isRecompressing && loadingFormat == candidate.format
+                        comparisonColumn(
+                            role: .candidate(candidate.format),
+                            title: candidate.format.displayName,
+                            detail: candidateDetail(candidate, original: item.originalByteCount, isResized: item.isResized),
+                            url: candidate.url,
+                            displaySize: syncedDisplaySize,
+                            format: candidate.format,
+                            isSelected: item.selectedFormat == candidate.format,
+                            isHDR: candidate.preservesHDRGainMap,
+                            isLoading: isColumnLoading,
+                            loadingMessage: isColumnLoading ? loadingStatusMessage(for: candidate.format, item: item, isInitialGeneration: false) : nil,
+                            qualityWarning: qualityWarning(candidate),
+                            background: background,
+                            item: item
+                        )
+                    case let .loading(format):
+                        loadingComparisonColumn(
+                            format: format,
+                            isHDR: item.sourceHasHDRGainMap && item.preserveHDR && format.supportsHDRGainMap,
+                            message: loadingStatusMessage(for: format, item: item, isInitialGeneration: true)
+                        )
+                    }
                 }
-                comparisonColumn(
-                    role: .jpeg,
-                    title: "JPEG",
-                    detail: candidateDetail(jpeg, original: item.originalByteCount, isResized: item.isResized),
-                    url: jpeg.url,
-                    displaySize: syncedDisplaySize,
-                    format: .jpeg,
-                    isSelected: item.selectedFormat == .jpeg,
-                    isLoading: item.isRecompressing && loadingFormat == .jpeg,
-                    qualityWarning: qualityWarning(jpeg),
-                    background: background
-                )
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -666,6 +745,132 @@ struct InspectorView: View {
             }
         }
         .clipped()
+    }
+
+    private func availableTargetFormats(for item: SessionItem) -> [LitheImageFormat] {
+        switch item.inputFormat {
+        case .bmp:
+            return [.webp, .png, .jpeg]
+        case .png:
+            return item.hasTransparency ? [.png, .webp] : [.png, .jpeg, .webp]
+        case .jpeg:
+            return [.jpeg, .webp]
+        case .heic:
+            return [.heic, .webp]
+        case .avif:
+            return [.avif, .webp]
+        case .tiff:
+            return [.tiff, .webp]
+        case .webp:
+            return [.webp]
+        case nil:
+            var formats = LitheImageFormat.allCases.filter { item.candidate(for: $0) != nil }
+            if !formats.contains(.webp) {
+                formats.append(.webp)
+            }
+            return formats
+        }
+    }
+
+    private func displayedCandidate(for format: LitheImageFormat, item: SessionItem) -> CompressionCandidate? {
+        if format == .png {
+            return displayedPNGCandidate(item)
+        }
+        return item.candidate(for: format)
+    }
+
+    private func candidateSlot(
+        for format: LitheImageFormat,
+        item: SessionItem,
+        loadingFormat: LitheImageFormat?
+    ) -> InspectorCandidateSlot? {
+        if let candidate = displayedCandidate(for: format, item: item) {
+            return .candidate(candidate)
+        }
+        if loadingFormat == format {
+            return .loading(format)
+        }
+        return nil
+    }
+
+    private func visibleCandidateSlots(
+        for item: SessionItem,
+        loadingFormat: LitheImageFormat?
+    ) -> [InspectorCandidateSlot] {
+        let orderedFormats: [LitheImageFormat] = switch item.inputFormat {
+        case .bmp:
+            [.webp, .png, .jpeg]
+        case .png:
+            item.hasTransparency ? [.png, .webp] : [.png, .jpeg, .webp]
+        case .jpeg:
+            [.jpeg, .webp]
+        case .heic:
+            [.heic, .webp]
+        case .avif:
+            [.avif, .webp]
+        case .tiff:
+            [.tiff, .webp]
+        case .webp:
+            [.webp]
+        case nil:
+            LitheImageFormat.allCases
+        }
+
+        let present = orderedFormats.compactMap { candidateSlot(for: $0, item: item, loadingFormat: loadingFormat) }
+        guard present.count > 2 else { return present }
+
+        if item.inputFormat == .png && !item.hasTransparency {
+            let focused = loadingFormat ?? item.selectedFormat ?? .png
+            let secondaryFormat: LitheImageFormat = switch focused {
+            case .webp: .webp
+            case .jpeg: .jpeg
+            default: (lastComparedFormat == .webp || lastComparedFormat == .jpeg) ? lastComparedFormat! : .jpeg
+            }
+            let selectedFormats: [LitheImageFormat] = [.png, secondaryFormat]
+            let chosen = selectedFormats.compactMap { target in
+                present.first { $0.format == target }
+            }
+            if chosen.count == 2 {
+                return chosen
+            }
+        }
+
+        let primaryFormat = loadingFormat ?? item.selectedFormat ?? present[0].format
+        let secondaryFormat = [lastComparedFormat, present.first(where: { $0.format != primaryFormat })?.format]
+            .compactMap { $0 }
+            .first { candidate in candidate != primaryFormat && present.contains(where: { $0.format == candidate }) }
+        let kept = Set([primaryFormat, secondaryFormat].compactMap { $0 })
+        return Array(present.filter { kept.contains($0.format) }.prefix(2))
+    }
+
+    private func selectFormat(_ format: LitheImageFormat, item: SessionItem) {
+        guard !item.isRecompressing else { return }
+        if item.inputFormat == .png && !item.hasTransparency, format == .jpeg || format == .webp {
+            lastComparedFormat = format
+        } else if item.inputFormat == .bmp, let previous = item.selectedFormat, previous != format {
+            lastComparedFormat = previous
+        }
+        if !format.supportsLossyQualitySlider {
+            isAdvancedExpanded = false
+        }
+        pendingFormat = format
+        actions.selectCandidate(format)
+    }
+
+    private func loadingStatusMessage(
+        for format: LitheImageFormat,
+        item: SessionItem,
+        isInitialGeneration: Bool
+    ) -> String {
+        if isInitialGeneration {
+            if format == .webp {
+                return L10n.tr("inspector.generatingWebP", fallback: "正在生成 WebP…")
+            }
+            if item.inputFormat == .bmp {
+                return L10n.fmt("inspector.generatingFormat", fallback: "正在生成 %@…", format.displayName)
+            }
+        }
+        return L10n.tr("inspector.recompressing", fallback: "正在重新压缩…")
     }
 
     private var columnDivider: some View {
@@ -699,14 +904,16 @@ struct InspectorView: View {
         displaySize: NSSize?,
         format: LitheImageFormat?,
         isSelected: Bool,
+        isHDR: Bool,
         isLoading: Bool,
+        loadingMessage: String?,
         qualityWarning: String?,
-        background: InspectorBackground
+        background: InspectorBackground,
+        item: SessionItem
     ) -> some View {
         let selectIfNeeded = {
             if let format, !isSelected {
-                pendingFormat = format
-                actions.selectCandidate(format)
+                selectFormat(format, item: item)
             }
         }
         return ZStack(alignment: .top) {
@@ -715,6 +922,7 @@ struct InspectorView: View {
                 displaySize: displaySize,
                 background: background,
                 isSelected: isSelected,
+                isHDR: isHDR,
                 group: viewportGroup,
                 onSelect: selectIfNeeded
             )
@@ -728,7 +936,7 @@ struct InspectorView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text(L10n.tr("inspector.recompressing", fallback: "正在重新压缩…"))
+                            Text(loadingMessage ?? L10n.tr("inspector.recompressing", fallback: "正在重新压缩…"))
                                 .font(.system(size: 13, weight: .medium))
                         }
                         .foregroundStyle(.primary)
@@ -753,6 +961,7 @@ struct InspectorView: View {
                 isSelected: isSelected,
                 isSelectable: format != nil && !isSelected,
                 isPanning: viewportGroup.isPanning,
+                isHDR: isHDR,
                 qualityWarning: qualityWarning,
                 warningIconColor: warningIconColor,
                 onSelect: selectIfNeeded
@@ -764,8 +973,106 @@ struct InspectorView: View {
         .clipped()
     }
 
+    private func loadingComparisonColumn(
+        format: LitheImageFormat,
+        isHDR: Bool,
+        message: String
+    ) -> some View {
+        ZStack(alignment: .top) {
+            ZStack {
+                Color.black.opacity(colorScheme == .dark ? 0.14 : 0.05)
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(message)
+                        .font(.system(size: 13, weight: .medium))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .inspectorControlSurface(cornerRadius: 12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Rectangle()
+                .fill(SwissOptics.accent)
+                .frame(height: 2)
+                .allowsHitTesting(false)
+
+            InspectorFloatingColumnPill(
+                title: format.displayName,
+                detail: message,
+                isSelected: true,
+                isSelectable: false,
+                isPanning: viewportGroup.isPanning,
+                isHDR: isHDR,
+                qualityWarning: nil,
+                warningIconColor: warningIconColor,
+                onSelect: {}
+            )
+            .padding(.top, 10)
+            .padding(.horizontal, 10)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+    }
+
+    private func bmpEmptyComparisonPane(_ item: SessionItem) -> some View {
+        let targets: [LitheImageFormat] = [.webp, .png, .jpeg]
+        return ZStack {
+            VStack(spacing: 16) {
+                ZStack {
+                    Circle()
+                        .fill(SwissOptics.amberSoft)
+                        .frame(width: 48, height: 48)
+                        .overlay {
+                            Circle()
+                                .strokeBorder(SwissOptics.amberBorder, lineWidth: 1)
+                        }
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(SwissOptics.amber)
+                }
+
+                VStack(spacing: 6) {
+                    Text(L10n.tr("inspector.bmp.emptyTitle", fallback: "BMP 为无压缩格式，需转换格式后压缩"))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(background == .black ? Color.white : (background == .white ? Color.black : Color.primary))
+                        .multilineTextAlignment(.center)
+                    Text(L10n.tr("inspector.bmp.emptySubtitle", fallback: "选择目标格式立即生成压缩结果并并排对比画质与体积"))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(background == .black ? Color.white.opacity(0.68) : (background == .white ? Color.black.opacity(0.60) : Color.secondary))
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: 320)
+
+                HStack(spacing: 10) {
+                    ForEach(targets, id: \.self) { target in
+                        Button {
+                            selectFormat(target, item: item)
+                        } label: {
+                            Text(L10n.fmt("inspector.bmp.convertTo", fallback: "转为 %@", target.displayName))
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .padding(.horizontal, 6)
+                        }
+                        .inspectorActionButtonStyle(prominent: target == .webp)
+                        .disabled(item.isRecompressing)
+                    }
+                }
+            }
+            .padding(24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
     private func controls(_ item: SessionItem) -> some View {
-        VStack(spacing: 0) {
+        let currentFormat = activeFormat(item)
+        let targetFormats = availableTargetFormats(for: item)
+        let showFormatSwitcher = targetFormats.count > 1 && currentFormat != .bmp
+        let showHDRControl = item.sourceHasHDRGainMap
+        let usesFixedResizeWidth = currentFormat == .png || currentFormat == .tiff || showHDRControl
+
+        return VStack(spacing: 0) {
             if !item.isRecompressing, let message = item.generationFailureMessage {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -785,16 +1092,32 @@ struct InspectorView: View {
             }
 
             HStack(spacing: 0) {
-                if activeFormat(item) == .png {
+                if showFormatSwitcher {
+                    formatSwitcherControl(item, formats: targetFormats)
+                    inspectorDockDivider
+                }
+
+                switch currentFormat {
+                case .png:
                     pngControls(item)
-                } else {
-                    jpegControls(item)
+                case .tiff:
+                    tiffControls(item)
+                case .bmp:
+                    bmpControls(item)
+                case .jpeg, .webp, .heic, .avif, nil:
+                    lossyQualityControls(item)
+                }
+
+                if showHDRControl {
+                    inspectorDockDivider
+                    hdrControlButton(item, activeFormat: currentFormat)
+                        .frame(width: 100)
                 }
 
                 if item.originalPixelSize != nil {
                     inspectorDockDivider
                     resizeControlButton(item)
-                        .frame(width: activeFormat(item) == .png ? 136 : nil)
+                        .frame(width: usesFixedResizeWidth ? 112 : nil)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -806,6 +1129,81 @@ struct InspectorView: View {
                     .frame(height: 1)
             }
         }
+    }
+
+    private func formatSwitcherControl(
+        _ item: SessionItem,
+        formats: [LitheImageFormat]
+    ) -> some View {
+        let loadingFormat = item.isRecompressing ? pendingFormat : nil
+        return HStack(spacing: 2) {
+            ForEach(formats, id: \.self) { format in
+                let isSelected = item.selectedFormat == format
+                let isGenerating = loadingFormat == format && item.candidate(for: format) == nil
+                let isCached = item.candidate(for: format) != nil
+                Button {
+                    selectFormat(format, item: item)
+                } label: {
+                    HStack(spacing: 4) {
+                        if isGenerating {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.72)
+                        }
+                        Text(format.displayName)
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .foregroundStyle(
+                        isSelected
+                            ? Color.white
+                            : (isCached ? Color.primary : Color.primary.opacity(0.78))
+                    )
+                    .background {
+                        if isSelected {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(SwissOptics.accent)
+                        } else if isGenerating {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(SwissOptics.accentSoft)
+                        }
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(item.isRecompressing)
+                .help(formatSwitcherTooltip(format: format, isSelected: isSelected, isCached: isCached))
+            }
+        }
+        .padding(3)
+        .background {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(SwissOptics.recess)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(SwissOptics.hairline, lineWidth: 0.7)
+                .allowsHitTesting(false)
+        }
+        .padding(.horizontal, 12)
+        .frame(maxHeight: .infinity)
+    }
+
+    private func formatSwitcherTooltip(
+        format: LitheImageFormat,
+        isSelected: Bool,
+        isCached: Bool
+    ) -> String {
+        if isSelected {
+            return L10n.fmt("inspector.format.current.help", fallback: "当前已选用 %@", format.displayName)
+        }
+        if isCached {
+            return L10n.fmt("inspector.format.switch.help", fallback: "切换为 %@ 结果", format.displayName)
+        }
+        return L10n.fmt("inspector.format.generate.help", fallback: "点击生成并切换为 %@", format.displayName)
     }
 
     private var inspectorDockDivider: some View {
@@ -824,7 +1222,7 @@ struct InspectorView: View {
     }
 
     @ViewBuilder
-    private func jpegControls(_ item: SessionItem) -> some View {
+    private func lossyQualityControls(_ item: SessionItem) -> some View {
         ForEach(QualityPreset.allCases, id: \.self) { preset in
             let isSelected = quality.preset == preset
             Button {
@@ -875,6 +1273,109 @@ struct InspectorView: View {
         .popover(isPresented: $isAdvancedExpanded, arrowEdge: .top) {
             advancedControlsPopover(item)
         }
+    }
+
+    @ViewBuilder
+    private func tiffControls(_ item: SessionItem) -> some View {
+        HStack(spacing: 10) {
+            if let candidate = item.tiffCandidate {
+                Text(L10n.fmt("inspector.tiff.summary", fallback: "TIFF 无损（Deflate / LZW）· %@", byteString(candidate.byteCount)))
+                    .font(.system(size: 12.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            } else {
+                Text(L10n.tr("inspector.tiff.lossless", fallback: "TIFF 无损压缩（Deflate / LZW）"))
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+            if item.webpCandidate == nil {
+                Text(L10n.tr("inspector.tiff.webpHint", fallback: "可切换为 WebP 获得更小体积"))
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func bmpControls(_ item: SessionItem) -> some View {
+        let targets: [LitheImageFormat] = [.webp, .png, .jpeg]
+        ForEach(targets, id: \.self) { target in
+            Button {
+                selectFormat(target, item: item)
+            } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: target == .webp ? "sparkles" : "arrow.triangle.2.circlepath")
+                        .font(.system(size: 15, weight: target == .webp ? .semibold : .regular))
+                    Text(L10n.fmt("inspector.bmp.convertTo", fallback: "转为 %@", target.displayName))
+                        .font(.system(size: 11.5, weight: target == .webp ? .semibold : .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+            }
+            .buttonStyle(SwissDockActionButtonStyle(variant: target == .webp ? .primary : .neutral))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .disabled(item.isRecompressing)
+            .help(L10n.fmt("inspector.format.generate.help", fallback: "点击生成并切换为 %@", target.displayName))
+
+            if target != targets.last {
+                inspectorDockDivider
+            }
+        }
+    }
+
+    private func hdrControlButton(
+        _ item: SessionItem,
+        activeFormat: LitheImageFormat?
+    ) -> some View {
+        let supportsHDR = activeFormat?.supportsHDRGainMap ?? false
+        let isPreserved = item.preserveHDR
+        let isStripped = supportsHDR && !isPreserved
+        let labelText: String = if !supportsHDR {
+            L10n.tr("inspector.hdr.sdrOutput", fallback: "仅支持 SDR")
+        } else if isPreserved {
+            L10n.tr("inspector.hdr.preserve", fallback: "HDR 已保留")
+        } else {
+            L10n.tr("inspector.hdr.stripped", fallback: "HDR 已去除")
+        }
+        let symbolName: String = if !supportsHDR {
+            "sun.min"
+        } else if isPreserved {
+            "sun.max"
+        } else {
+            "sun.min.fill"
+        }
+        let tooltipText: String = if !supportsHDR {
+            L10n.tr("inspector.hdr.unsupported.help", fallback: "当前格式仅支持 SDR，输出不含 HDR 增益图")
+        } else if isPreserved {
+            L10n.tr("inspector.hdr.preserve.help", fallback: "当前保留 HDR 增益图，点击改为去除 HDR 以减小体积")
+        } else {
+            L10n.tr("inspector.hdr.stripped.help", fallback: "当前已去除 HDR（输出 SDR），点击重新保留 HDR")
+        }
+
+        return Button {
+            pendingFormat = activeFormat
+            actions.setPreserveHDR(!item.preserveHDR)
+        } label: {
+            VStack(spacing: 4) {
+                Image(systemName: symbolName)
+                    .font(.system(size: 15, weight: isStripped ? .semibold : .regular))
+                Text(labelText)
+                    .font(.system(size: 11.5, weight: isStripped ? .semibold : .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+            }
+        }
+        .buttonStyle(SwissDockActionButtonStyle(variant: .neutral, isActive: isStripped))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .disabled(item.isRecompressing || !supportsHDR)
+        .background(Color.clear)
+        .help(tooltipText)
     }
 
     @ViewBuilder
@@ -1154,7 +1655,18 @@ struct InspectorView: View {
     }
 
     private func activeFormat(_ item: SessionItem) -> LitheImageFormat? {
-        item.selectedFormat ?? item.pngCandidate?.format ?? item.jpegCandidate?.format ?? item.inputFormat
+        if let selected = item.selectedFormat {
+            return selected
+        }
+        if let primary = item.primarySourceFormatCandidate?.format {
+            return primary
+        }
+        for format in LitheImageFormat.allCases {
+            if item.candidate(for: format) != nil {
+                return format
+            }
+        }
+        return item.inputFormat
     }
 
     private func displayedPNGCandidate(_ item: SessionItem) -> CompressionCandidate? {
@@ -1185,9 +1697,20 @@ struct InspectorView: View {
 
     private func synchronizeQuality(from item: SessionItem) {
         advancedDebounceTask?.cancel()
-        let selectedQuality = item.selectedCandidate?.quality ?? .default
-        quality = selectedQuality
-        advancedLevel = Double(selectedQuality.level.rawValue)
+        let currentFormat = activeFormat(item)
+        let resolvedQuality: CompressionQuality
+        if let currentFormat,
+           currentFormat.supportsLossyQualitySlider,
+           let candidate = item.candidate(for: currentFormat) {
+            resolvedQuality = candidate.quality
+        } else if let selected = item.selectedCandidate,
+                  selected.format.supportsLossyQualitySlider {
+            resolvedQuality = selected.quality
+        } else {
+            resolvedQuality = .default
+        }
+        quality = resolvedQuality
+        advancedLevel = Double(resolvedQuality.level.rawValue)
     }
 
     private func synchronizePNGCandidate(from item: SessionItem) {
@@ -1286,6 +1809,16 @@ struct InspectorView: View {
             return L10n.fmt("inspector.param.jpeg", fallback: "JPEG · Jpegli Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
         case .png:
             return L10n.fmt("inspector.param.png", fallback: "PNG · 调色板压缩 · 质量参考 %lld/100", reference)
+        case .webp:
+            return L10n.fmt("inspector.param.webp", fallback: "WebP · Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
+        case .heic:
+            return L10n.fmt("inspector.param.heic", fallback: "HEIC · Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
+        case .avif:
+            return L10n.fmt("inspector.param.avif", fallback: "AVIF · Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
+        case .tiff:
+            return L10n.fmt("inspector.param.tiff", fallback: "TIFF · 无损压缩 · SSIM 参考 %lld", reference)
+        case .bmp:
+            return L10n.fmt("inspector.param.bmp", fallback: "BMP · 无压缩", reference)
         case nil:
             return L10n.fmt("inspector.param.default", fallback: "SSIM 参考 %lld", reference)
         }
@@ -1302,6 +1835,9 @@ struct InspectorView: View {
         let sizePrefix = isResized ? candidate.pixelSize.map { "\($0.compactDisplayText) · " } ?? "" : ""
         if candidate.format == .png {
             return L10n.fmt("inspector.candidate.pngDetail", fallback: "%@%@ · −%lld%% · 相似度 %@", sizePrefix, byteString(candidate.byteCount), max(0, reduction), similarityString(candidate))
+        }
+        if candidate.format == .tiff {
+            return L10n.fmt("inspector.candidate.tiffDetail", fallback: "%@%@ · −%lld%% · 无损", sizePrefix, byteString(candidate.byteCount), max(0, reduction))
         }
         return "\(sizePrefix)\(byteString(candidate.byteCount)) · −\(max(0, reduction))% · \(candidate.quality.displayName)"
     }
@@ -1325,6 +1861,7 @@ private struct InspectorFloatingColumnPill: View {
     let isSelected: Bool
     let isSelectable: Bool
     let isPanning: Bool
+    var isHDR: Bool = false
     let qualityWarning: String?
     let warningIconColor: Color
     let onSelect: () -> Void
@@ -1375,6 +1912,25 @@ private struct InspectorFloatingColumnPill: View {
                 .font(.system(size: 12.5, weight: .semibold))
                 .foregroundStyle(titleColor)
                 .fixedSize()
+            if isHDR {
+                Text("HDR")
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .tracking(0.3)
+                    .foregroundStyle(
+                        isSelected
+                            ? (colorScheme == .dark ? Color.white : SwissOptics.accentHoverInk)
+                            : SwissOptics.amber
+                    )
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1.5)
+                    .background(
+                        (isSelected ? SwissOptics.accent : SwissOptics.amber)
+                            .opacity(colorScheme == .dark ? 0.26 : 0.16),
+                        in: Capsule()
+                    )
+                    .fixedSize()
+                    .accessibilityLabel(L10n.tr("inspector.pill.hdr", fallback: "HDR"))
+            }
             if let qualityWarning {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11.5))
@@ -2346,6 +2902,7 @@ struct SynchronizedImageCanvas: NSViewRepresentable {
     let displaySize: NSSize?
     let background: InspectorBackground
     let isSelected: Bool
+    var isHDR: Bool = false
     let group: SynchronizedViewportGroup
     let onSelect: () -> Void
 
@@ -2357,6 +2914,7 @@ struct SynchronizedImageCanvas: NSViewRepresentable {
             displaySize: displaySize,
             background: background,
             isSelected: isSelected,
+            isHDR: isHDR,
             onSelect: onSelect
         )
         group.register(view)
@@ -2370,6 +2928,7 @@ struct SynchronizedImageCanvas: NSViewRepresentable {
             displaySize: displaySize,
             background: background,
             isSelected: isSelected,
+            isHDR: isHDR,
             onSelect: onSelect
         )
     }
@@ -2419,6 +2978,7 @@ final class InspectorCanvasView: NSView {
     private let imageView = InspectorImageDocumentView()
     private var observedURL: URL?
     private var observedDisplaySize: NSSize?
+    private var observedIsHDR = false
     private var decodeGeneration = 0
     private var backgroundMode: InspectorBackground = .transparent {
         didSet { needsDisplay = true }
@@ -2548,26 +3108,30 @@ final class InspectorCanvasView: NSView {
         displaySize: NSSize?,
         background: InspectorBackground,
         isSelected: Bool,
+        isHDR: Bool = false,
         onSelect: @escaping () -> Void
     ) {
         backgroundMode = background
         imageView.isSelectedCandidate = isSelected
+        imageView.isHDR = isHDR
         imageView.onSelect = onSelect
         let urlChanged = observedURL != url
         let sizeChanged = observedDisplaySize != displaySize
-        guard urlChanged || sizeChanged else {
+        let hdrChanged = observedIsHDR != isHDR
+        guard urlChanged || sizeChanged || hdrChanged else {
             needsDisplay = true
             imageView.needsDisplay = true
             return
         }
         observedURL = url
         observedDisplaySize = displaySize
+        observedIsHDR = isHDR
         suppressViewportReporting = true
         var resolvedPixelSize: NSSize?
-        if urlChanged {
+        if urlChanged || hdrChanged {
             decodeGeneration &+= 1
             let generation = decodeGeneration
-            if let cached = InspectorImageCache.shared.cachedImage(for: url) {
+            if let cached = InspectorImageCache.shared.cachedImage(for: url, isHDR: isHDR) {
                 imageView.cgImage = cached
                 resolvedPixelSize = NSSize(width: cached.width, height: cached.height)
             } else {
@@ -2579,12 +3143,13 @@ final class InspectorCanvasView: NSView {
                     )
                 }
                 InspectorImageCache.decodeQueue.async { [weak self] in
-                    let decoded = InspectorImageCache.shared.loadImage(for: url)
+                    let decoded = InspectorImageCache.shared.loadImage(for: url, isHDR: isHDR)
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
                             guard let self,
                                   self.decodeGeneration == generation,
-                                  self.observedURL == url else { return }
+                                  self.observedURL == url,
+                                  self.observedIsHDR == isHDR else { return }
                             self.imageView.cgImage = decoded
                             if self.observedDisplaySize == nil,
                                let decoded,
@@ -2788,8 +3353,8 @@ final class InspectorCanvasView: NSView {
         )
     }
 
-    private static func decodedCGImage(_ url: URL) -> CGImage? {
-        InspectorImageCache.shared.loadImage(for: url)
+    private static func decodedCGImage(_ url: URL, isHDR: Bool = false) -> CGImage? {
+        InspectorImageCache.shared.loadImage(for: url, isHDR: isHDR)
     }
 }
 
@@ -2808,17 +3373,17 @@ private final class InspectorImageCache: @unchecked Sendable {
         return cache
     }()
 
-    func cachedImage(for url: URL) -> CGImage? {
-        guard let key = cacheKey(for: url) else { return nil }
+    func cachedImage(for url: URL, isHDR: Bool = false) -> CGImage? {
+        guard let key = cacheKey(for: url, isHDR: isHDR) else { return nil }
         return cache.object(forKey: key)
     }
 
-    func loadImage(for url: URL) -> CGImage? {
-        let key = cacheKey(for: url)
+    func loadImage(for url: URL, isHDR: Bool = false) -> CGImage? {
+        let key = cacheKey(for: url, isHDR: isHDR)
         if let key, let cached = cache.object(forKey: key) {
             return cached
         }
-        guard let decoded = Self.decodeForDisplay(url) else { return nil }
+        guard let decoded = Self.decodeForDisplay(url, isHDR: isHDR) else { return nil }
         if let key {
             let cost = max(1, decoded.bytesPerRow * decoded.height)
             cache.setObject(decoded, forKey: key, cost: cost)
@@ -2830,19 +3395,27 @@ private final class InspectorImageCache: @unchecked Sendable {
         cache.removeAllObjects()
     }
 
-    private func cacheKey(for url: URL) -> NSString? {
+    private func cacheKey(for url: URL, isHDR: Bool) -> NSString? {
+        let mode = isHDR ? "hdr" : "sdr"
         guard let values = try? url.resourceValues(forKeys: [
             .fileSizeKey,
             .contentModificationDateKey,
         ]) else {
-            return url.path as NSString
+            return "\(url.path)|\(mode)" as NSString
         }
         let size = values.fileSize ?? 0
         let mtime = values.contentModificationDate?.timeIntervalSinceReferenceDate ?? 0
-        return "\(url.path)|\(size)|\(mtime)" as NSString
+        return "\(url.path)|\(size)|\(mtime)|\(mode)" as NSString
     }
 
-    private static func decodeForDisplay(_ url: URL) -> CGImage? {
+    private static func decodeForDisplay(_ url: URL, isHDR: Bool) -> CGImage? {
+        if isHDR, let hdrImage = decodeHDRForDisplay(url) {
+            return hdrImage
+        }
+        return decodeSDRForDisplay(url)
+    }
+
+    private static func decodeSDRForDisplay(_ url: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               CGImageSourceGetCount(source) > 0,
               let rawImage = CGImageSourceCreateImageAtIndex(source, 0, [
@@ -2859,13 +3432,98 @@ private final class InspectorImageCache: @unchecked Sendable {
         }
         let ciImage = CIImage(cgImage: rawImage).oriented(orientation)
         let context = CIContext(options: [.cacheIntermediates: false])
-        return context.createCGImage(ciImage, from: ciImage.extent) ?? rawImage
+        let targetColorSpace: CGColorSpace = {
+            if let space = rawImage.colorSpace,
+               space.model == .rgb,
+               space.supportsOutput,
+               let icc = space.copyICCData() as Data?, !icc.isEmpty {
+                return space
+            }
+            return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }()
+        return context.createCGImage(
+            ciImage,
+            from: ciImage.extent,
+            format: .RGBA8,
+            colorSpace: targetColorSpace
+        ) ?? rawImage
+    }
+
+    private static func decodeHDRForDisplay(_ url: URL) -> CGImage? {
+        // Always decode both source and candidate HDR images through the same 16-bit float
+        // extendedLinearDisplayP3 pipeline so left and right columns render identical EDR
+        // highlights regardless of EXIF orientation or gain-map container type.
+        if let ciImage = CIImage(
+            contentsOf: url,
+            options: [
+                .expandToHDR: true,
+                .applyOrientationProperty: true,
+            ]
+        ),
+           let colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) {
+            let context = CIContext(options: [.cacheIntermediates: false])
+            if let rendered = context.createCGImage(
+                ciImage,
+                from: ciImage.extent,
+                format: .RGBAh,
+                colorSpace: colorSpace
+            ) {
+                if #available(macOS 15, *),
+                   ciImage.contentHeadroom > 1.0,
+                   rendered.contentHeadroom <= 1.0,
+                   let tagged = CGImageCreateCopyWithContentHeadroom(ciImage.contentHeadroom, rendered) {
+                    return tagged
+                }
+                return rendered
+            }
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              CGImageSourceGetCount(source) > 0 else {
+            return nil
+        }
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientationValue = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
+        if let hdrImage = CGImageSourceCreateImageAtIndex(source, 0, [
+            kCGImageSourceDecodeRequest: kCGImageSourceDecodeToHDR,
+            kCGImageSourceShouldAllowFloat: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary) {
+            if orientationValue != 1,
+               let orientation = CGImagePropertyOrientation(rawValue: UInt32(orientationValue)),
+               let colorSpace = hdrImage.colorSpace ?? CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) {
+                let oriented = CIImage(cgImage: hdrImage).oriented(orientation)
+                let context = CIContext(options: [.cacheIntermediates: false])
+                if let rendered = context.createCGImage(
+                    oriented,
+                    from: oriented.extent,
+                    format: .RGBAh,
+                    colorSpace: colorSpace
+                ) {
+                    if #available(macOS 15, *),
+                       hdrImage.contentHeadroom > 1.0,
+                       rendered.contentHeadroom <= 1.0,
+                       let tagged = CGImageCreateCopyWithContentHeadroom(hdrImage.contentHeadroom, rendered) {
+                        return tagged
+                    }
+                    return rendered
+                }
+            }
+            return hdrImage
+        }
+        return nil
     }
 }
 
 final class InspectorImageDocumentView: NSView {
     var cgImage: CGImage? {
         didSet { needsDisplay = true }
+    }
+    var isHDR = false {
+        didSet {
+            if oldValue != isHDR {
+                needsDisplay = true
+            }
+        }
     }
     var imagePixelSize: NSSize? {
         cgImage.map { NSSize(width: $0.width, height: $0.height) }
@@ -2903,6 +3561,15 @@ final class InspectorImageDocumentView: NSView {
         layer.isOpaque = false
         layer.backgroundColor = nil
         layer.allowsEdgeAntialiasing = false
+        #if compiler(>=6.2)
+        if #available(macOS 26, *) {
+            layer.preferredDynamicRange = isHDR ? .high : .standard
+        } else {
+            layer.wantsExtendedDynamicRangeContent = isHDR
+        }
+        #else
+        layer.wantsExtendedDynamicRangeContent = isHDR
+        #endif
     }
 
     override func mouseDown(with event: NSEvent) {

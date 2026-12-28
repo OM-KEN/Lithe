@@ -1365,7 +1365,7 @@ private struct ResultImageCard: View {
         switch item.status {
         case .snapshotting, .queued, .processing:
             return true
-        case .ready, .noBenefit, .failed:
+        case .ready, .noBenefit, .needsFormatConversion, .unsupported, .failed:
             return item.isRecompressing
         }
     }
@@ -1405,8 +1405,10 @@ private struct ResultImageCard: View {
             return SwissOptics.accentBorder
         case .failed:
             return SwissOptics.amberBorder
-        case .noBenefit:
+        case .noBenefit, .unsupported:
             return SwissOptics.hairline
+        case .needsFormatConversion:
+            return SwissOptics.amberBorder
         case .ready:
             if !item.publishedOutputExists { return SwissOptics.hairline }
             if item.reviewRecommended { return SwissOptics.amberBorder }
@@ -1444,6 +1446,7 @@ private struct ResultImageCard: View {
             .overlay {
                 ImageCardDragSource(
                     canInspect: canInspect,
+                    inspectsOnSingleClick: item.status == .needsFormatConversion && !item.isRecompressing,
                     canReveal: canReveal,
                     canCopy: canCopy,
                     canRemove: item.canRemoveRecord,
@@ -1806,6 +1809,28 @@ private struct ResultImageCard: View {
                     usesVeil: true
                 )
             }
+        case .needsFormatConversion:
+            if item.isRecompressing {
+                if allowsScanSweep {
+                    SwissHorizontalScanSweep()
+                }
+            } else {
+                statusDie(
+                    code: "CONV",
+                    label: L10n.tr("result.status.needsFormatConversion", fallback: "需转换格式"),
+                    codeColor: SwissOptics.amber,
+                    labelColor: SwissOptics.amber,
+                    usesVeil: true
+                )
+            }
+        case .unsupported:
+            statusDie(
+                code: "N/A",
+                label: L10n.tr("result.status.unsupported", fallback: "不支持"),
+                codeColor: SwissOptics.inkTertiary,
+                labelColor: SwissOptics.inkSecondary,
+                usesVeil: true
+            )
         case .failed:
             statusDie(
                 code: "ERR",
@@ -2096,6 +2121,7 @@ private final class HeaderSummaryDragHoverView: NSView {
 
 private struct ImageCardDragSource: NSViewRepresentable {
     let canInspect: Bool
+    var inspectsOnSingleClick = false
     let canReveal: Bool
     let canCopy: Bool
     let canRemove: Bool
@@ -2121,6 +2147,7 @@ private struct ImageCardDragSource: NSViewRepresentable {
 
     func updateNSView(_ view: ImageCardDragSourceView, context: Context) {
         view.canInspect = canInspect
+        view.inspectsOnSingleClick = inspectsOnSingleClick
         view.canReveal = canReveal
         view.canCopy = canCopy
         view.canRemove = canRemove
@@ -2144,6 +2171,7 @@ private struct ImageCardDragSource: NSViewRepresentable {
 
 final class ImageCardDragSourceView: NSView, NSDraggingSource {
     var canInspect = false
+    var inspectsOnSingleClick = false
     var canReveal = false
     var canCopy = false
     var canRemove = false
@@ -2225,7 +2253,10 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
 
     override func mouseUp(with event: NSEvent) {
         if !didBeginDrag {
-            if event.clickCount == 2, canInspect {
+            if canInspect,
+               event.clickCount == 2
+                || (inspectsOnSingleClick && event.clickCount == 1
+                    && mouseDownModifiers.intersection([.command, .shift]).isEmpty) {
                 onSelect?([])
                 onInspect?()
             } else {
@@ -2901,7 +2932,7 @@ private struct ResultDropOverlay: View {
                                     y: 1
                                 )
 
-                            Text(L10n.tr("result.drop.subtitle", fallback: "支持 JPG、PNG"))
+                            Text(L10n.tr("result.drop.subtitle", fallback: "支持 JPG、PNG、WebP、HEIC、AVIF、TIFF、BMP"))
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(secondaryInk)
                         }

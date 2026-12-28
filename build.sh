@@ -51,6 +51,7 @@ REQUIRED_TOOLS=(
     pngquant
     cjpegli
     jpegtran
+    cwebp
 )
 
 REQUIRED_LICENSES=(
@@ -72,6 +73,9 @@ REQUIRED_LICENSES=(
     Jpegli-libjpeg-turbo-LICENSE.md
     libjpeg-turbo-LICENSE.md
     libjpeg-turbo-README.ijg
+    libwebp-COPYING.txt
+    libwebp-PATENTS.txt
+    libwebp-libpng-LICENSE.txt
     Sparkle-LICENSE.txt
 )
 
