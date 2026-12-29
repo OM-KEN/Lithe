@@ -390,7 +390,7 @@ enum HeadlessCompression {
     static func defaultJobCount(
         activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount
     ) -> Int {
-        min(2, max(1, activeProcessorCount / 2))
+        CompressionConcurrencyPolicy.defaultLimit(activeProcessorCount: activeProcessorCount)
     }
 
     static func resolvedExecutableURL(
@@ -525,8 +525,44 @@ enum HeadlessCompression {
         guard !paths.isEmpty else {
             throw HeadlessError.invalidArgument("请至少提供一个图片路径。")
         }
-        let items = paths.map { inspectSingle(path: $0, fileManager: fileManager) }
-        return HeadlessInspectReport(schemaVersion: schemaVersion, items: items)
+        if paths.count == 1 {
+            return HeadlessInspectReport(
+                schemaVersion: schemaVersion,
+                items: [inspectSingle(path: paths[0], fileManager: fileManager)]
+            )
+        }
+        let workerCount = min(defaultJobCount(), paths.count)
+        let lock = NSLock()
+        var results = Array<HeadlessInspectItem?>(repeating: nil, count: paths.count)
+        var nextIndex = 0
+        let group = DispatchGroup()
+        let queue = DispatchQueue(
+            label: "com.lithe.cli.inspect",
+            qos: .userInitiated,
+            attributes: .concurrent
+        )
+        for _ in 0 ..< workerCount {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                while true {
+                    lock.lock()
+                    let index = nextIndex
+                    nextIndex += 1
+                    lock.unlock()
+                    guard index < paths.count else { return }
+                    let item = inspectSingle(path: paths[index], fileManager: fileManager)
+                    lock.lock()
+                    results[index] = item
+                    lock.unlock()
+                }
+            }
+        }
+        group.wait()
+        return HeadlessInspectReport(
+            schemaVersion: schemaVersion,
+            items: results.compactMap { $0 }
+        )
     }
 
     static func compress(
@@ -575,9 +611,13 @@ enum HeadlessCompression {
         )
         defer { fileStore.cleanup() }
 
+        let workerCount = min(max(1, options.jobs), inputs.count)
         let existingInputs = inputs.filter { fileManager.fileExists(atPath: $0.path) }
         if !existingInputs.isEmpty {
-            try fileStore.ensureTemporaryCapacity(for: existingInputs)
+            try fileStore.ensureTemporaryCapacity(
+                for: existingInputs,
+                concurrencyWindow: workerCount
+            )
         }
 
         let commitCoordinator = BatchCommitCoordinator(
@@ -588,7 +628,6 @@ enum HeadlessCompression {
         let resultsLock = NSLock()
         var results = Array<HeadlessImageResult?>(repeating: nil, count: inputs.count)
         var nextIndex = 0
-        let workerCount = min(max(1, options.jobs), inputs.count)
         let group = DispatchGroup()
         let queue = DispatchQueue(
             label: "com.lithe.cli.workers",
@@ -625,6 +664,7 @@ enum HeadlessCompression {
                         result = processSingleImage(
                             sourceURL: sourceURL,
                             options: options,
+                            outerConcurrency: workerCount,
                             toolsDirectory: resolvedTools,
                             fileStore: fileStore,
                             commitCoordinator: commitCoordinator,
@@ -860,6 +900,7 @@ enum HeadlessCompression {
     private static func processSingleImage(
         sourceURL: URL,
         options: HeadlessCompressOptions,
+        outerConcurrency: Int,
         toolsDirectory: URL,
         fileStore: SessionFileStore,
         commitCoordinator: BatchCommitCoordinator,
@@ -876,6 +917,7 @@ enum HeadlessCompression {
         }
 
         let itemID = UUID()
+        defer { fileStore.removeItemDirectory(for: itemID) }
         let generation = 1
         let snapshotURL: URL
         do {
@@ -889,7 +931,7 @@ enum HeadlessCompression {
         }
 
         let runner = ToolRunner(toolsDirectory: toolsDirectory)
-        let engine = CompressionEngine(toolRunner: runner)
+        let engine = CompressionEngine(toolRunner: runner, outerConcurrency: outerConcurrency)
         guard cancellationToken.register(engine) else {
             return failedResult(
                 inputURL: sourceURL,
@@ -1233,6 +1275,7 @@ enum HeadlessCompression {
                 quality: quality,
                 resize: options.resize,
                 preserveHDR: options.preserveHDRGainMap,
+                predecoded: decoded,
                 fileStore: fileStore
             )
         }
@@ -1265,6 +1308,7 @@ enum HeadlessCompression {
                     preset: preset,
                     resize: options.resize,
                     preferences: preferences,
+                    predecoded: decoded,
                     fileStore: fileStore
                 ))
             case .png where decoded.format == .png:
@@ -1275,6 +1319,7 @@ enum HeadlessCompression {
                     preset: preset,
                     resize: options.resize,
                     preferences: sameFormatPreferences,
+                    predecoded: decoded,
                     fileStore: fileStore
                 )
                 let pngCandidate = result.pngCandidate
@@ -1318,6 +1363,7 @@ enum HeadlessCompression {
                         preset: preset,
                         resize: options.resize,
                         preferences: sameFormatPreferences,
+                        predecoded: decoded,
                         fileStore: fileStore
                     ))
                 }
@@ -1336,6 +1382,8 @@ enum HeadlessCompression {
                     generation: generation,
                     existingCandidates: [],
                     resize: options.resize,
+                    targetMaximumColors: [requestedColors],
+                    predecoded: decoded,
                     fileStore: fileStore
                 )
                 if let matched = paletteCandidates.first(where: {
@@ -1595,9 +1643,9 @@ enum HeadlessCompression {
             )
         }
         let bytes = fileSize(of: url, fileManager: fileManager)
-        let isAPNG = PNGAnimationDetector.containsAnimationControl(at: url)
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               CGImageSourceGetCount(source) > 0 else {
+            let isAPNG = PNGAnimationDetector.containsAnimationControl(at: url)
             return HeadlessInspectItem(
                 path: url.path,
                 format: isAPNG ? LitheImageFormat.png.rawValue : nil,
@@ -1618,10 +1666,22 @@ enum HeadlessCompression {
         let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.int32Value ?? 1
         let dpiWidth = (properties?[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue
         let dpiHeight = (properties?[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue
-        let headerSize = ImageHeaderInspector.inspect(url).map { HeadlessPixelSize($0.pixelSize) }
+        let headerSize: HeadlessPixelSize? = {
+            guard let rawWidth = (properties?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+                  let rawHeight = (properties?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+                  rawWidth > 0, rawHeight > 0 else {
+                return nil
+            }
+            let swapsDimensions = (5 ... 8).contains(orientation)
+            return HeadlessPixelSize(
+                width: swapsDimensions ? rawHeight : rawWidth,
+                height: swapsDimensions ? rawWidth : rawHeight
+            )
+        }()
 
         if type == UTType.png.identifier {
-            let animated = isAPNG || CGImageSourceGetCount(source) > 1
+            let animated = CGImageSourceGetCount(source) > 1
+                || PNGAnimationDetector.containsAnimationControl(at: url)
             let hasICC = EmbeddedICCProfileDetector.containsProfile(at: url, format: .png)
             if animated {
                 return HeadlessInspectItem(
@@ -1640,7 +1700,13 @@ enum HeadlessCompression {
                     hasHDRGainMap: false
                 )
             }
-            let decoded = try? ImageDecoder.decode(url)
+            let decoded = try? ImageDecoder.decode(
+                source: source,
+                url: url,
+                properties: properties,
+                checkTransparency: true,
+                checkPNGAnimation: false
+            )
             return HeadlessInspectItem(
                 path: url.path,
                 format: LitheImageFormat.png.rawValue,
@@ -1677,20 +1743,75 @@ enum HeadlessCompression {
                 hasHDRGainMap: hasHDR
             )
         }
+        if type == UTType.bmp.identifier {
+            if CGImageSourceGetCount(source) > 1 {
+                return HeadlessInspectItem(
+                    path: url.path,
+                    format: LitheImageFormat.bmp.rawValue,
+                    pixelSize: headerSize,
+                    byteCount: bytes,
+                    hasTransparency: nil,
+                    isAnimatedPNG: false,
+                    hasEmbeddedICCProfile: nil,
+                    orientation: orientation,
+                    dpiWidth: dpiWidth,
+                    dpiHeight: dpiHeight,
+                    jpegSubsampling: nil,
+                    error: CompressionEngineError.animatedImage(.bmp).localizedDescription,
+                    hasHDRGainMap: false
+                )
+            }
+            guard let headerSize else {
+                return HeadlessInspectItem(
+                    path: url.path,
+                    format: LitheImageFormat.bmp.rawValue,
+                    pixelSize: nil,
+                    byteCount: bytes,
+                    hasTransparency: nil,
+                    isAnimatedPNG: false,
+                    hasEmbeddedICCProfile: nil,
+                    orientation: orientation,
+                    dpiWidth: dpiWidth,
+                    dpiHeight: dpiHeight,
+                    jpegSubsampling: nil,
+                    error: CompressionEngineError.decodeFailed.localizedDescription,
+                    hasHDRGainMap: false
+                )
+            }
+            return HeadlessInspectItem(
+                path: url.path,
+                format: LitheImageFormat.bmp.rawValue,
+                pixelSize: headerSize,
+                byteCount: bytes,
+                hasTransparency: false,
+                isAnimatedPNG: false,
+                hasEmbeddedICCProfile: properties?[kCGImagePropertyProfileName] != nil,
+                orientation: orientation,
+                dpiWidth: dpiWidth,
+                dpiHeight: dpiHeight,
+                jpegSubsampling: nil,
+                error: nil,
+                hasHDRGainMap: false
+            )
+        }
 
         let detectedFormat: LitheImageFormat? = switch type {
         case UTType.webP.identifier: .webp
         case UTType.heic.identifier, UTType.heif.identifier, "public.heics": .heic
         case "public.avif", "public.avis": .avif
         case UTType.tiff.identifier: .tiff
-        case UTType.bmp.identifier: .bmp
         default: nil
         }
 
         if let format = detectedFormat {
-            let hasHDR = format.supportsHDRGainMap && ImageDecoder.hasHDRGainMap(in: source)
             do {
-                let decoded = try ImageDecoder.decode(url)
+                let decoded = try ImageDecoder.decode(
+                    source: source,
+                    url: url,
+                    properties: properties,
+                    checkTransparency: true,
+                    checkPNGAnimation: false
+                )
                 return HeadlessInspectItem(
                     path: url.path,
                     format: format.rawValue,
@@ -1707,6 +1828,7 @@ enum HeadlessCompression {
                     hasHDRGainMap: decoded.hasHDRGainMap
                 )
             } catch {
+                let hasHDR = format.supportsHDRGainMap && ImageDecoder.hasHDRGainMap(in: source)
                 return HeadlessInspectItem(
                     path: url.path,
                     format: format.rawValue,
@@ -2156,11 +2278,19 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
         guard fileManager.fileExists(atPath: sourceURL.path) else {
             return .failure("压缩期间原图已不存在，已中止替换。", preservedOutputURL: nil)
         }
-        guard fileStore.contentsMatch(snapshotURL, sourceURL) else {
+        guard let snapshotFingerprint = try? fileStore.fingerprint(of: snapshotURL),
+              fileStore.contentsMatch(
+                sourceURL,
+                expectedByteCount: snapshotFingerprint.byteCount,
+                expectedSHA256: snapshotFingerprint.sha256
+              ) else {
             return .failure(
                 "压缩期间原图 \(sourceURL.lastPathComponent) 已被修改，已中止原地替换并保留最新原图。",
                 preservedOutputURL: nil
             )
+        }
+        guard let candidateFingerprint = try? fileStore.fingerprint(of: candidateURL) else {
+            return .failure("临时候选文件无效，已保留原图。", preservedOutputURL: nil)
         }
 
         let directory = sourceURL.deletingLastPathComponent()
@@ -2170,16 +2300,13 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
         do {
             try fileManager.copyItem(at: candidateURL, to: tempURL)
             copyPermissions(from: sourceURL, to: tempURL)
-            guard fileStore.contentsMatch(candidateURL, tempURL) else {
+            guard fileStore.contentsMatch(
+                tempURL,
+                expectedByteCount: candidateFingerprint.byteCount,
+                expectedSHA256: candidateFingerprint.sha256
+            ) else {
                 try? fileManager.removeItem(at: tempURL)
                 return .failure("写入临时候选文件校验失败，已保留原图。", preservedOutputURL: nil)
-            }
-            guard fileStore.contentsMatch(snapshotURL, sourceURL) else {
-                try? fileManager.removeItem(at: tempURL)
-                return .failure(
-                    "压缩期间原图 \(sourceURL.lastPathComponent) 已被修改，已中止原地替换并保留最新原图。",
-                    preservedOutputURL: nil
-                )
             }
             _ = try fileManager.replaceItemAt(
                 sourceURL,
@@ -2202,7 +2329,11 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
                 preservedOutputURL: nil
             )
         }
-        if fileStore.contentsMatch(snapshotURL, backupURL) {
+        if fileStore.contentsMatch(
+            backupURL,
+            expectedByteCount: snapshotFingerprint.byteCount,
+            expectedSHA256: snapshotFingerprint.sha256
+        ) {
             try? fileManager.removeItem(at: backupURL)
             reservedOutputKeys.insert(sourceKey)
             return .success(sourceURL, replacedOriginal: true)
@@ -2241,11 +2372,19 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
         guard fileManager.fileExists(atPath: sourceURL.path) else {
             return .failure("压缩期间原图已不存在，已中止转换。", preservedOutputURL: nil)
         }
-        guard fileStore.contentsMatch(snapshotURL, sourceURL) else {
+        guard let snapshotFingerprint = try? fileStore.fingerprint(of: snapshotURL),
+              fileStore.contentsMatch(
+                sourceURL,
+                expectedByteCount: snapshotFingerprint.byteCount,
+                expectedSHA256: snapshotFingerprint.sha256
+              ) else {
             return .failure(
                 "压缩期间原图 \(sourceURL.lastPathComponent) 已被修改，已中止转换并保留最新原图。",
                 preservedOutputURL: nil
             )
+        }
+        guard let candidateFingerprint = try? fileStore.fingerprint(of: candidateURL) else {
+            return .failure("临时候选文件无效，已保留原图。", preservedOutputURL: nil)
         }
         if targetKey != sourceKey, batchInputKeys.contains(targetKey) {
             return .failure(
@@ -2271,6 +2410,7 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
             if targetExists {
                 try replaceAtomicFile(
                     candidateURL: candidateURL,
+                    candidateFingerprint: candidateFingerprint,
                     targetURL: targetURL,
                     permissionsFrom: sourceURL,
                     fileStore: fileStore
@@ -2278,6 +2418,7 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
             } else {
                 try writeAtomicNewFile(
                     candidateURL: candidateURL,
+                    candidateFingerprint: candidateFingerprint,
                     targetURL: targetURL,
                     permissionsFrom: sourceURL,
                     fileStore: fileStore
@@ -2287,7 +2428,11 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
             return .failure(error.localizedDescription, preservedOutputURL: nil)
         }
 
-        guard fileStore.contentsMatch(candidateURL, targetURL) else {
+        guard fileStore.contentsMatch(
+            targetURL,
+            expectedByteCount: candidateFingerprint.byteCount,
+            expectedSHA256: candidateFingerprint.sha256
+        ) else {
             return .failure(
                 "新文件 \(targetURL.lastPathComponent) 校验失败，已保留原图 \(sourceURL.lastPathComponent)。",
                 preservedOutputURL: nil
@@ -2306,7 +2451,11 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
                 preservedOutputURL: targetURL
             )
         }
-        if fileStore.contentsMatch(snapshotURL, quarantined) {
+        if fileStore.contentsMatch(
+            quarantined,
+            expectedByteCount: snapshotFingerprint.byteCount,
+            expectedSHA256: snapshotFingerprint.sha256
+        ) {
             do {
                 try fileManager.removeItem(at: quarantined)
                 return .success(targetURL, replacedOriginal: true)
@@ -2332,6 +2481,7 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
 
     private func writeAtomicNewFile(
         candidateURL: URL,
+        candidateFingerprint: PublishedFingerprint? = nil,
         targetURL: URL,
         permissionsFrom sourceURL: URL,
         fileStore: SessionFileStore
@@ -2344,7 +2494,17 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
             .appendingPathComponent(".lithe-\(UUID().uuidString).tmp")
         try fileManager.copyItem(at: candidateURL, to: tempURL)
         copyPermissions(from: sourceURL, to: tempURL)
-        guard fileStore.contentsMatch(candidateURL, tempURL) else {
+        let verified: Bool
+        if let candidateFingerprint {
+            verified = fileStore.contentsMatch(
+                tempURL,
+                expectedByteCount: candidateFingerprint.byteCount,
+                expectedSHA256: candidateFingerprint.sha256
+            )
+        } else {
+            verified = fileStore.contentsMatch(candidateURL, tempURL)
+        }
+        guard verified else {
             try? fileManager.removeItem(at: tempURL)
             throw FileLifecycleError.invalidFile(tempURL)
         }
@@ -2370,6 +2530,7 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
 
     private func replaceAtomicFile(
         candidateURL: URL,
+        candidateFingerprint: PublishedFingerprint? = nil,
         targetURL: URL,
         permissionsFrom sourceURL: URL,
         fileStore: SessionFileStore
@@ -2380,7 +2541,17 @@ private final class BatchCommitCoordinator: @unchecked Sendable {
         let backupURL = directory.appendingPathComponent(backupName)
         try fileManager.copyItem(at: candidateURL, to: tempURL)
         copyPermissions(from: sourceURL, to: tempURL)
-        guard fileStore.contentsMatch(candidateURL, tempURL) else {
+        let verified: Bool
+        if let candidateFingerprint {
+            verified = fileStore.contentsMatch(
+                tempURL,
+                expectedByteCount: candidateFingerprint.byteCount,
+                expectedSHA256: candidateFingerprint.sha256
+            )
+        } else {
+            verified = fileStore.contentsMatch(candidateURL, tempURL)
+        }
+        guard verified else {
             try? fileManager.removeItem(at: tempURL)
             throw FileLifecycleError.invalidFile(tempURL)
         }

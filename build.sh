@@ -230,6 +230,7 @@ mkdir -p "$MACOS_DIR" "$FRAMEWORKS_DIR" "$HELPERS_DIR" "$APPEX_MACOS_DIR" "$APPE
 COMMON_SWIFTC_ARGS=(
     -O
     -F Vendor/Sparkle
+    -framework Accelerate
     -framework AppKit
     -framework SwiftUI
     -framework FinderSync
@@ -239,17 +240,20 @@ COMMON_SWIFTC_ARGS=(
     -framework UniformTypeIdentifiers
     -framework CryptoKit
     -framework MetalKit
+    -lz
     -Xlinker -rpath -Xlinker @executable_path/../Frameworks
 )
 
 HELPER_SWIFTC_ARGS=(
     -O
+    -framework Accelerate
     -framework Foundation
     -framework CoreGraphics
     -framework CoreImage
     -framework ImageIO
     -framework UniformTypeIdentifiers
     -framework CryptoKit
+    -lz
 )
 
 require_nonempty_file CompressionAnimation.metal

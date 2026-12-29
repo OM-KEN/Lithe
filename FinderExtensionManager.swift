@@ -211,6 +211,7 @@ final class FinderExtensionManager: @unchecked Sendable {
     static let relativeBundlePath = "Contents/PlugIns/LitheFinderSync.appex"
     static let desiredEnabledKey = "finderExtensionDesiredEnabled"
     static let lastSyncedFingerprintKey = "finderExtensionLastSyncedFingerprint"
+    static let statusUserInfoKey = "status"
     private static let pluginkitURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
 
     private let toolRunner: ToolRunner
@@ -218,6 +219,10 @@ final class FinderExtensionManager: @unchecked Sendable {
     private let defaults: UserDefaults
     private let reloadDelay: TimeInterval
     private let customPluginkitRunner: PluginkitRunner?
+    private let pluginkitQueue = DispatchQueue(
+        label: "com.lithe.finderExtension.pluginkit",
+        qos: .userInitiated
+    )
 
     init(
         toolRunner: ToolRunner = ToolRunner(),
@@ -269,6 +274,12 @@ final class FinderExtensionManager: @unchecked Sendable {
     }
 
     func currentStatus() -> FinderExtensionStatus {
+        pluginkitQueue.sync {
+            currentStatusLocked()
+        }
+    }
+
+    private func currentStatusLocked() -> FinderExtensionStatus {
         guard hasBundledExtension() else {
             return .unavailable
         }
@@ -285,127 +296,133 @@ final class FinderExtensionManager: @unchecked Sendable {
     }
 
     func enable() -> FinderExtensionEnableOutcome {
-        guard hasBundledExtension() else {
-            return .unavailable
-        }
-        let extensionPath = bundledExtensionURL.path
-        var lastError: String?
+        pluginkitQueue.sync {
+            guard hasBundledExtension() else {
+                return .unavailable
+            }
+            let extensionPath = bundledExtensionURL.path
+            var lastError: String?
 
-        if let queryOutput = try? runPluginkit(["-m", "-A", "-D", "-v", "-i", Self.bundleIdentifier]) {
-            unregisterDuplicatePaths(from: queryOutput)
-        }
+            if let queryOutput = try? runPluginkit(["-m", "-A", "-D", "-v", "-i", Self.bundleIdentifier]) {
+                unregisterDuplicatePaths(from: queryOutput)
+            }
 
-        do {
-            _ = try runPluginkit(["-a", extensionPath])
-        } catch {
-            lastError = error.localizedDescription
-        }
+            do {
+                _ = try runPluginkit(["-a", extensionPath])
+            } catch {
+                lastError = error.localizedDescription
+            }
 
-        do {
-            _ = try runPluginkit(["-e", "use", "-i", Self.bundleIdentifier])
-        } catch {
-            lastError = error.localizedDescription
-        }
+            do {
+                _ = try runPluginkit(["-e", "use", "-i", Self.bundleIdentifier])
+            } catch {
+                lastError = error.localizedDescription
+            }
 
-        let verified = currentStatus()
-        if verified == .enabled {
-            recordSyncedState(enabled: true)
-        }
-        postStatusDidChange()
-        switch verified {
-        case .enabled:
-            return .enabled
-        case .disabled, .notRegistered:
-            return .needsManualEnablement(lastError)
-        case .unavailable:
-            return .unavailable
-        case let .error(message):
-            return .failed(message)
+            let verified = currentStatusLocked()
+            if verified == .enabled {
+                recordSyncedState(enabled: true)
+            }
+            postStatusDidChange(verified)
+            switch verified {
+            case .enabled:
+                return .enabled
+            case .disabled, .notRegistered:
+                return .needsManualEnablement(lastError)
+            case .unavailable:
+                return .unavailable
+            case let .error(message):
+                return .failed(message)
+            }
         }
     }
 
     func disable() -> FinderExtensionStatus {
-        guard hasBundledExtension() else {
-            return .unavailable
+        pluginkitQueue.sync {
+            guard hasBundledExtension() else {
+                return .unavailable
+            }
+            _ = try? runPluginkit(["-e", "ignore", "-i", Self.bundleIdentifier])
+            let verified = currentStatusLocked()
+            if !verified.isEnabled {
+                recordSyncedState(enabled: false)
+            }
+            postStatusDidChange(verified)
+            return verified
         }
-        _ = try? runPluginkit(["-e", "ignore", "-i", Self.bundleIdentifier])
-        let verified = currentStatus()
-        if !verified.isEnabled {
-            recordSyncedState(enabled: false)
-        }
-        postStatusDidChange()
-        return verified
     }
 
     func reconcileOnLaunch(forceReload: Bool = false) -> FinderExtensionStatus {
-        guard hasBundledExtension() else {
-            return .unavailable
-        }
-        let queryOutput: String
-        do {
-            queryOutput = try runPluginkit(["-m", "-A", "-D", "-v", "-i", Self.bundleIdentifier])
-        } catch {
-            return .error(error.localizedDescription)
-        }
+        pluginkitQueue.sync {
+            guard hasBundledExtension() else {
+                return .unavailable
+            }
+            let queryOutput: String
+            do {
+                queryOutput = try runPluginkit(["-m", "-A", "-D", "-v", "-i", Self.bundleIdentifier])
+            } catch {
+                return .error(error.localizedDescription)
+            }
 
-        let preferredEntry = FinderExtensionStatusParser.preferredEntry(
-            in: queryOutput,
-            bundleIdentifier: Self.bundleIdentifier,
-            expectedBundlePath: bundledExtensionURL.path
-        )
-        let status = FinderExtensionStatusParser.parse(
-            output: queryOutput,
-            bundleIdentifier: Self.bundleIdentifier,
-            expectedBundlePath: bundledExtensionURL.path
-        )
-        let duplicates = FinderExtensionStatusParser.duplicateBundlePaths(
-            in: queryOutput,
-            bundleIdentifier: Self.bundleIdentifier,
-            expectedBundlePath: bundledExtensionURL.path
-        )
+            let preferredEntry = FinderExtensionStatusParser.preferredEntry(
+                in: queryOutput,
+                bundleIdentifier: Self.bundleIdentifier,
+                expectedBundlePath: bundledExtensionURL.path
+            )
+            let status = FinderExtensionStatusParser.parse(
+                output: queryOutput,
+                bundleIdentifier: Self.bundleIdentifier,
+                expectedBundlePath: bundledExtensionURL.path
+            )
+            let duplicates = FinderExtensionStatusParser.duplicateBundlePaths(
+                in: queryOutput,
+                bundleIdentifier: Self.bundleIdentifier,
+                expectedBundlePath: bundledExtensionURL.path
+            )
 
-        if preferredEntry?.flag == "-" {
-            defaults.set(false, forKey: Self.desiredEnabledKey)
-            return .disabled
-        }
+            if preferredEntry?.flag == "-" {
+                defaults.set(false, forKey: Self.desiredEnabledKey)
+                return .disabled
+            }
 
-        let wasDesiredEnabled = defaults.bool(forKey: Self.desiredEnabledKey)
-        let isUnelectedOrSuperseded = preferredEntry == nil
-            || preferredEntry?.flag == "?"
-            || preferredEntry?.flag == "="
-        let shouldEnsureEnabled = status == .enabled || (isUnelectedOrSuperseded && wasDesiredEnabled)
-        guard shouldEnsureEnabled else {
-            return status
-        }
+            let wasDesiredEnabled = defaults.bool(forKey: Self.desiredEnabledKey)
+            let isUnelectedOrSuperseded = preferredEntry == nil
+                || preferredEntry?.flag == "?"
+                || preferredEntry?.flag == "="
+            let shouldEnsureEnabled = status == .enabled || (isUnelectedOrSuperseded && wasDesiredEnabled)
+            guard shouldEnsureEnabled else {
+                return status
+            }
 
-        let fingerprint = currentBundleFingerprint()
-        let lastSyncedFingerprint = defaults.string(forKey: Self.lastSyncedFingerprintKey)
-        let needsReload = forceReload
-            || !duplicates.isEmpty
-            || status != .enabled
-            || fingerprint != lastSyncedFingerprint
+            let fingerprint = currentBundleFingerprint()
+            let lastSyncedFingerprint = defaults.string(forKey: Self.lastSyncedFingerprintKey)
+            let needsReload = forceReload
+                || !duplicates.isEmpty
+                || status != .enabled
+                || fingerprint != lastSyncedFingerprint
 
-        guard needsReload else {
-            defaults.set(true, forKey: Self.desiredEnabledKey)
-            return .enabled
-        }
+            guard needsReload else {
+                defaults.set(true, forKey: Self.desiredEnabledKey)
+                return .enabled
+            }
 
-        _ = try? runPluginkit(["-e", "ignore", "-i", Self.bundleIdentifier])
-        for duplicatePath in duplicates {
-            _ = try? runPluginkit(["-r", duplicatePath])
-        }
-        if reloadDelay > 0 {
-            Thread.sleep(forTimeInterval: reloadDelay)
-        }
-        _ = try? runPluginkit(["-a", bundledExtensionURL.path])
-        _ = try? runPluginkit(["-e", "use", "-i", Self.bundleIdentifier])
+            _ = try? runPluginkit(["-e", "ignore", "-i", Self.bundleIdentifier])
+            for duplicatePath in duplicates {
+                _ = try? runPluginkit(["-r", duplicatePath])
+            }
+            if reloadDelay > 0 {
+                Thread.sleep(forTimeInterval: reloadDelay)
+            }
+            _ = try? runPluginkit(["-a", bundledExtensionURL.path])
+            _ = try? runPluginkit(["-e", "use", "-i", Self.bundleIdentifier])
 
-        let verified = currentStatus()
-        if verified == .enabled {
-            recordSyncedState(enabled: true, fingerprint: fingerprint)
+            let verified = currentStatusLocked()
+            if verified == .enabled {
+                recordSyncedState(enabled: true, fingerprint: fingerprint)
+            }
+            postStatusDidChange(verified)
+            return verified
         }
-        postStatusDidChange()
-        return verified
     }
 
     @MainActor
@@ -443,11 +460,12 @@ final class FinderExtensionManager: @unchecked Sendable {
         }
     }
 
-    private func postStatusDidChange() {
+    private func postStatusDidChange(_ status: FinderExtensionStatus) {
         DispatchQueue.main.async {
             NotificationCenter.default.post(
                 name: .litheFinderExtensionStatusDidChange,
-                object: nil
+                object: self,
+                userInfo: [Self.statusUserInfoKey: status]
             )
         }
     }
@@ -466,12 +484,17 @@ final class FinderExtensionState {
 
     @ObservationIgnored private let manager: FinderExtensionManager
     @ObservationIgnored private var refreshGeneration = 0
+    @ObservationIgnored private var isReconciling = false
+    @ObservationIgnored private var isRefreshing = false
+    @ObservationIgnored private var statusWaiters: [@MainActor (FinderExtensionStatus) -> Void] = []
 
     init(manager: FinderExtensionManager = .shared) {
         self.manager = manager
     }
 
     func refresh() {
+        guard !isReconciling, !isUpdating, !isRefreshing else { return }
+        isRefreshing = true
         refreshGeneration &+= 1
         let generation = refreshGeneration
         let manager = self.manager
@@ -479,14 +502,54 @@ final class FinderExtensionState {
             let latest = manager.currentStatus()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard let self, self.refreshGeneration == generation else { return }
-                    self.applyRefreshedStatus(latest)
+                    guard let self else { return }
+                    self.isRefreshing = false
+                    if self.refreshGeneration == generation {
+                        self.applyRefreshedStatus(latest)
+                    }
+                    self.drainStatusWaiters(with: self.status)
                 }
             }
         }
     }
 
+    func refreshIfNeeded() {
+        guard !isReconciling, !isUpdating, !isRefreshing, !hasLoadedInitialStatus else { return }
+        refresh()
+    }
+
+    func awaitStatus(completion: @escaping @MainActor (FinderExtensionStatus) -> Void) {
+        if isReconciling || isRefreshing {
+            statusWaiters.append(completion)
+            return
+        }
+        if hasLoadedInitialStatus && !isUpdating {
+            completion(status)
+            return
+        }
+        statusWaiters.append(completion)
+        if !isUpdating {
+            refresh()
+        }
+    }
+
+    func handleStatusDidChangeNotification(_ notification: Notification) {
+        guard !isUpdating, !isReconciling else { return }
+        if let latest = notification.userInfo?[FinderExtensionManager.statusUserInfoKey] as? FinderExtensionStatus {
+            applyRefreshedStatus(latest)
+            return
+        }
+        refresh()
+    }
+
     func reconcileOnLaunch(forceReload: Bool = false, completion: (@MainActor () -> Void)? = nil) {
+        if isReconciling {
+            if let completion {
+                statusWaiters.append { _ in completion() }
+            }
+            return
+        }
+        isReconciling = true
         refreshGeneration &+= 1
         let generation = refreshGeneration
         let manager = self.manager
@@ -494,12 +557,28 @@ final class FinderExtensionState {
             let latest = manager.reconcileOnLaunch(forceReload: forceReload)
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    if let self, self.refreshGeneration == generation {
+                    guard let self else {
+                        completion?()
+                        return
+                    }
+                    self.isReconciling = false
+                    if self.refreshGeneration == generation {
                         self.applyRefreshedStatus(latest)
                     }
+                    let resolved = self.status
+                    self.drainStatusWaiters(with: resolved)
                     completion?()
                 }
             }
+        }
+    }
+
+    private func drainStatusWaiters(with resolved: FinderExtensionStatus) {
+        guard !statusWaiters.isEmpty else { return }
+        let waiters = statusWaiters
+        statusWaiters.removeAll()
+        for waiter in waiters {
+            waiter(resolved)
         }
     }
 
@@ -551,6 +630,7 @@ final class FinderExtensionState {
                             self.needsManualSetup = true
                             self.message = L10n.fmt("finder.enable.failed", fallback: "开启失败：%@", errorMessage)
                         }
+                        self.drainStatusWaiters(with: self.status)
                     }
                 }
             } else {
@@ -565,6 +645,7 @@ final class FinderExtensionState {
                         self.message = latest.isEnabled
                             ? L10n.tr("finder.disable.manualHint", fallback: "未能自动关闭，请在「系统设置 → 通用 → 登录项与扩展 → 访达」中取消勾选。")
                             : nil
+                        self.drainStatusWaiters(with: self.status)
                     }
                 }
             }

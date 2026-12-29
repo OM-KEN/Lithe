@@ -215,15 +215,28 @@ final class LitheFinderSync: FIFinderSync {
         return NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostBundleIdentifier)
     }
 
+    private static let menuIconLock = NSLock()
+    private static var cachedLightMenuIcon: NSImage?
+    private static var cachedDarkMenuIcon: NSImage?
+    private static var cachedFallbackMenuIcon: NSImage?
+
     private static func menuIcon() -> NSImage? {
+        let isDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle")?
+            .caseInsensitiveCompare("Dark") == .orderedSame
+
+        menuIconLock.lock()
+        if let cached = isDark ? cachedDarkMenuIcon : cachedLightMenuIcon {
+            menuIconLock.unlock()
+            return cached
+        }
+        menuIconLock.unlock()
+
         let targetSize = NSSize(width: 16, height: 16)
         if let iconURL = Bundle.main.url(forResource: "LitheMenuIcon", withExtension: "pdf"),
            let pdfImage = NSImage(contentsOf: iconURL) {
             // FinderSync serializes NSMenuItem images across XPC, where PDF template
             // flags can be dropped in Dark Mode. Provide crisp 1x/2x appearance-tinted
             // bitmaps while still marking isTemplate = true for highlight inversion.
-            let isDark = UserDefaults.standard.string(forKey: "AppleInterfaceStyle")?
-                .caseInsensitiveCompare("Dark") == .orderedSame
             let tintColor = isDark
                 ? NSColor(calibratedWhite: 0.90, alpha: 1.0)
                 : NSColor(calibratedWhite: 0.14, alpha: 1.0)
@@ -257,9 +270,22 @@ final class LitheFinderSync: FIFinderSync {
             if !image.representations.isEmpty {
                 image.isTemplate = true
                 image.accessibilityDescription = localizedMenuTitle()
+                menuIconLock.lock()
+                if isDark {
+                    cachedDarkMenuIcon = image
+                } else {
+                    cachedLightMenuIcon = image
+                }
+                menuIconLock.unlock()
                 return image
             }
         }
+        menuIconLock.lock()
+        if let cachedFallback = cachedFallbackMenuIcon {
+            menuIconLock.unlock()
+            return cachedFallback
+        }
+        menuIconLock.unlock()
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         guard let image = NSImage(
             systemSymbolName: "arrow.down.right.and.arrow.up.left",
@@ -268,6 +294,9 @@ final class LitheFinderSync: FIFinderSync {
             return nil
         }
         image.isTemplate = true
+        menuIconLock.lock()
+        cachedFallbackMenuIcon = image
+        menuIconLock.unlock()
         return image
     }
 

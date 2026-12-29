@@ -535,6 +535,47 @@ enum QualityLevel: Int, Codable, CaseIterable, Sendable {
         default: parameters.jpegQuality
         }
     }
+
+    func displayQualityPercent(for format: LitheImageFormat) -> Int {
+        switch format {
+        case .webp: webpQualityPercent
+        case .heic: heicQualityPercent
+        case .avif: avifQualityPercent
+        default: parameters.jpegQualityPercent
+        }
+    }
+}
+
+enum CompressionConcurrencyPolicy {
+    static func defaultLimit(
+        activeProcessorCount: Int = ProcessInfo.processInfo.activeProcessorCount
+    ) -> Int {
+        min(4, max(2, activeProcessorCount / 2))
+    }
+}
+
+enum OxiPNGPolicy {
+    static let largeImagePixelThreshold = 16_000_000
+
+    static func postQuantizationLevel() -> Int { 2 }
+
+    static func losslessFallbackLevel(pixelCount: Int) -> Int {
+        pixelCount > largeImagePixelThreshold ? 2 : 3
+    }
+
+    static func threadCount(
+        cpuCount: Int = ProcessInfo.processInfo.activeProcessorCount,
+        outerConcurrency: Int = 1,
+        innerParallelism: Int = 1
+    ) -> Int? {
+        let effectiveConcurrency = max(1, outerConcurrency) * max(1, innerParallelism)
+        guard effectiveConcurrency > 1 else { return nil }
+        let safeCPU = max(1, cpuCount)
+        if safeCPU <= effectiveConcurrency {
+            return 1
+        }
+        return max(2, safeCPU / effectiveConcurrency)
+    }
 }
 
 enum QualityPreset: String, Codable, CaseIterable, Sendable {

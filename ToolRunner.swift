@@ -191,6 +191,7 @@ final class ToolRunner: @unchecked Sendable {
     func run(
         executableURL: URL,
         arguments: [String],
+        currentDirectoryURL: URL? = nil,
         timeout: TimeInterval = 120,
         cancellationCheck: @escaping @Sendable () -> Bool = { false }
     ) throws -> ToolResult {
@@ -223,6 +224,9 @@ final class ToolRunner: @unchecked Sendable {
         }
         process.executableURL = executableURL
         process.arguments = arguments
+        if let currentDirectoryURL {
+            process.currentDirectoryURL = currentDirectoryURL
+        }
         process.standardOutput = output
         process.standardError = error
         process.terminationHandler = { _ in

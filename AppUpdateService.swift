@@ -258,7 +258,7 @@ final class AppUpdateService: ObservableObject {
     }
 
     fileprivate func handleSparklePrepareForInstall(_ item: SUAppcastItem?) {
-        if FinderExtensionManager.shared.currentStatus().isEnabled {
+        if FinderExtensionState.shared.status.isEnabled {
             defaults.set(true, forKey: FinderExtensionManager.desiredEnabledKey)
         }
     }

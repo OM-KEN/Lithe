@@ -42,6 +42,8 @@ enum SystemActions {
 }
 
 enum ZipService {
+    private static let storedSuffixes = ".jpg:.jpeg:.png:.webp:.heic:.heif:.avif:.JPG:.JPEG:.PNG:.WEBP:.HEIC:.HEIF:.AVIF"
+
     static func createZip(
         entries: [(sourceURL: URL, archiveName: String)],
         sessionURL: URL,
@@ -61,12 +63,14 @@ enum ZipService {
         try? FileManager.default.removeItem(at: sessionURL)
         do {
             _ = try toolRunner.run(
-                executableURL: URL(fileURLWithPath: "/usr/bin/ditto"),
+                executableURL: URL(fileURLWithPath: "/usr/bin/zip"),
                 arguments: [
-                    "-c", "-k",
-                    "--norsrc", "--noextattr", "--noqtn", "--noacl",
-                    staging.path, sessionURL.path
-                ]
+                    "-q", "-r", "-X",
+                    "-n", storedSuffixes,
+                    sessionURL.path,
+                    ".",
+                ],
+                currentDirectoryURL: staging
             )
             _ = try toolRunner.run(
                 executableURL: URL(fileURLWithPath: "/usr/bin/unzip"),

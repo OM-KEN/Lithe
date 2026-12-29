@@ -199,23 +199,24 @@ struct SwissHorizontalScanSweep: View {
                 ZStack {
                     LinearGradient(
                         stops: [
-                            .init(color: .clear, location: 0.0),
+                            .init(color: .clear, location: 0.00),
+                            .init(color: SwissOptics.accent.opacity(0.06), location: 0.08),
                             .init(color: SwissOptics.accent.opacity(0.14), location: 0.14),
-                            .init(color: Color.white.opacity(0.26), location: 0.24),
-                            .init(color: Color.white.opacity(0.50), location: 0.34),
-                            .init(color: Color.white.opacity(0.70), location: 0.43),
-                            .init(color: Color.white.opacity(0.78), location: 0.50),
-                            .init(color: Color.white.opacity(0.70), location: 0.57),
-                            .init(color: Color.white.opacity(0.50), location: 0.66),
-                            .init(color: Color.white.opacity(0.26), location: 0.76),
+                            .init(color: Color.white.opacity(0.24), location: 0.23),
+                            .init(color: Color.white.opacity(0.48), location: 0.34),
+                            .init(color: Color.white.opacity(0.68), location: 0.43),
+                            .init(color: Color.white.opacity(0.76), location: 0.50),
+                            .init(color: Color.white.opacity(0.68), location: 0.57),
+                            .init(color: Color.white.opacity(0.48), location: 0.66),
+                            .init(color: Color.white.opacity(0.24), location: 0.77),
                             .init(color: SwissOptics.accent.opacity(0.14), location: 0.86),
-                            .init(color: .clear, location: 1.0),
+                            .init(color: SwissOptics.accent.opacity(0.06), location: 0.92),
+                            .init(color: .clear, location: 1.00),
                         ],
                         startPoint: .leading,
                         endPoint: .trailing
                     )
-                    .frame(width: w * 2.25, height: h * 2.2)
-                    .blur(radius: 14)
+                    .frame(width: w * 2.35, height: h * 2.2)
                     .rotationEffect(.degrees(18))
                     .offset(x: travel * w, y: 0)
                 }
@@ -526,10 +527,18 @@ struct LitheLogoMarkView: View {
     }
 }
 
-private enum LitheLogoMarkLoader {
+enum LitheLogoMarkLoader {
     private static let lock = NSLock()
     private static var cachedMarks: [Int: NSImage] = [:]
     private static let sourceCGImage: CGImage? = loadTrimmedCGImage()
+
+    static func warmUpInBackground(pointSizes: [CGFloat] = [32]) {
+        DispatchQueue.global(qos: .utility).async {
+            for size in pointSizes {
+                _ = markImage(maxExtent: size)
+            }
+        }
+    }
 
     static func markImage(maxExtent: CGFloat) -> NSImage? {
         let key = max(1, Int(maxExtent.rounded()))
@@ -670,18 +679,26 @@ private enum LitheLogoMarkLoader {
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
 
         var minX = width
-        var maxX = 0
+        var maxX = -1
         var minY = height
-        var maxY = 0
-        for y in 0..<height {
-            let rowStart = y * bytesPerRow
-            for x in 0..<width {
-                if pixels[rowStart + x * 4 + 3] > 8 {
-                    if x < minX { minX = x }
-                    if x > maxX { maxX = x }
-                    if y < minY { minY = y }
-                    if y > maxY { maxY = y }
+        var maxY = -1
+        pixels.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for y in 0 ..< height {
+                let rowStart = y * bytesPerRow
+                var rowLeft = 0
+                while rowLeft < width, base[rowStart + rowLeft * 4 + 3] <= 8 {
+                    rowLeft += 1
                 }
+                guard rowLeft < width else { continue }
+                if y < minY { minY = y }
+                if y > maxY { maxY = y }
+                if rowLeft < minX { minX = rowLeft }
+                var rowRight = width - 1
+                while rowRight > rowLeft, base[rowStart + rowRight * 4 + 3] <= 8 {
+                    rowRight -= 1
+                }
+                if rowRight > maxX { maxX = rowRight }
             }
         }
         guard minX <= maxX, minY <= maxY else { return nil }

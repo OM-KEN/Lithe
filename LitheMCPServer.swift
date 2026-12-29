@@ -747,7 +747,7 @@ final class LitheMCPServer: @unchecked Sendable {
                         "jobs": [
                             "type": "integer",
                             "minimum": 1,
-                            "description": "Outer batch concurrency (default: min(2, max(1, CPU / 2))).",
+                            "description": "Outer batch concurrency (default: min(4, max(2, CPU / 2))).",
                         ],
                     ],
                 ],

@@ -271,6 +271,7 @@ struct InspectorView: View {
             pendingFormat = nil
             lastComparedFormat = nil
             viewportGroup.resetToActualSize()
+            prefetchAdjacentItems(around: item)
         }
         .onChange(of: item.selectedFormat) { oldFormat, newFormat in
             if item.inputFormat == .png && !item.hasTransparency {
@@ -312,6 +313,7 @@ struct InspectorView: View {
             model.markInspectorItemVisited(item.id)
             synchronizeQuality(from: item)
             synchronizePNGCandidate(from: item)
+            prefetchAdjacentItems(around: item)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 viewportGroup.resetToActualSize()
             }
@@ -319,6 +321,7 @@ struct InspectorView: View {
         .onDisappear {
             advancedDebounceTask?.cancel()
             pngCandidateDebounceTask?.cancel()
+            InspectorImageCache.shared.cancelPrefetch()
         }
     }
 
@@ -918,6 +921,7 @@ struct InspectorView: View {
         }
         return ZStack(alignment: .top) {
             SynchronizedImageCanvas(
+                itemID: item.id,
                 url: url,
                 displaySize: displaySize,
                 background: background,
@@ -1798,30 +1802,37 @@ struct InspectorView: View {
         return L10n.tr("inspector.warning.lowQuality", fallback: "此结果低于当前档位的质量参考，建议以 100% 大小检查文字、边缘和渐变。")
     }
 
+    private func prefetchAdjacentItems(around item: SessionItem) {
+        let items = model.inspectableItems
+        guard items.count > 1,
+              let index = items.firstIndex(where: { $0.id == item.id }) else {
+            InspectorImageCache.shared.cancelPrefetch()
+            return
+        }
+        var neighborIndices: [Int] = []
+        if index + 1 < items.count { neighborIndices.append(index + 1) }
+        if index - 1 >= 0 { neighborIndices.append(index - 1) }
+
+        var targets: [(url: URL, isHDR: Bool)] = []
+        for neighborIndex in neighborIndices {
+            let neighbor = items[neighborIndex]
+            if let snapshot = neighbor.snapshotURL {
+                targets.append((url: snapshot, isHDR: neighbor.sourceHasHDRGainMap))
+            }
+            for slot in visibleCandidateSlots(for: neighbor, loadingFormat: nil) {
+                if case let .candidate(candidate) = slot {
+                    targets.append((url: candidate.url, isHDR: candidate.preservesHDRGainMap))
+                }
+            }
+        }
+        InspectorImageCache.shared.prefetch(targets)
+    }
+
     private func parameterSummary(
         level: QualityLevel,
         format: LitheImageFormat?
     ) -> String {
-        let parameters = level.parameters
-        let reference = Int((parameters.referenceSSIM * 100).rounded())
-        switch format {
-        case .jpeg:
-            return L10n.fmt("inspector.param.jpeg", fallback: "JPEG · Jpegli Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
-        case .png:
-            return L10n.fmt("inspector.param.png", fallback: "PNG · 调色板压缩 · 质量参考 %lld/100", reference)
-        case .webp:
-            return L10n.fmt("inspector.param.webp", fallback: "WebP · Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
-        case .heic:
-            return L10n.fmt("inspector.param.heic", fallback: "HEIC · Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
-        case .avif:
-            return L10n.fmt("inspector.param.avif", fallback: "AVIF · Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
-        case .tiff:
-            return L10n.fmt("inspector.param.tiff", fallback: "TIFF · 无损压缩 · SSIM 参考 %lld", reference)
-        case .bmp:
-            return L10n.fmt("inspector.param.bmp", fallback: "BMP · 无压缩", reference)
-        case nil:
-            return L10n.fmt("inspector.param.default", fallback: "SSIM 参考 %lld", reference)
-        }
+        InspectorParameterSummary.text(level: level, format: format)
     }
 
     private func candidateDetail(
@@ -2898,6 +2909,7 @@ struct ViewportState {
 }
 
 struct SynchronizedImageCanvas: NSViewRepresentable {
+    let itemID: UUID
     let url: URL
     let displaySize: NSSize?
     let background: InspectorBackground
@@ -2910,6 +2922,7 @@ struct SynchronizedImageCanvas: NSViewRepresentable {
         let view = InspectorCanvasView()
         view.viewportGroup = group
         view.update(
+            itemID: itemID,
             url: url,
             displaySize: displaySize,
             background: background,
@@ -2924,6 +2937,7 @@ struct SynchronizedImageCanvas: NSViewRepresentable {
     func updateNSView(_ nsView: InspectorCanvasView, context: Context) {
         nsView.viewportGroup = group
         nsView.update(
+            itemID: itemID,
             url: url,
             displaySize: displaySize,
             background: background,
@@ -2976,12 +2990,17 @@ final class InspectorCanvasView: NSView {
     private let scrollView = InspectorZoomScrollView()
     private let clipView = InspectorCenteringClipView()
     private let imageView = InspectorImageDocumentView()
+    private var observedItemID: UUID?
     private var observedURL: URL?
     private var observedDisplaySize: NSSize?
     private var observedIsHDR = false
     private var decodeGeneration = 0
     private var backgroundMode: InspectorBackground = .transparent {
-        didSet { needsDisplay = true }
+        didSet {
+            if oldValue != backgroundMode {
+                needsDisplay = true
+            }
+        }
     }
     private var panStartWindowPoint: NSPoint?
     private var panStartViewportState: ViewportState?
@@ -3104,6 +3123,7 @@ final class InspectorCanvasView: NSView {
     }
 
     func update(
+        itemID: UUID? = nil,
         url: URL,
         displaySize: NSSize?,
         background: InspectorBackground,
@@ -3113,16 +3133,16 @@ final class InspectorCanvasView: NSView {
     ) {
         backgroundMode = background
         imageView.isSelectedCandidate = isSelected
-        imageView.isHDR = isHDR
         imageView.onSelect = onSelect
+        let hadPreviousURL = observedURL != nil
+        let isSameItem = itemID != nil && observedItemID == itemID
         let urlChanged = observedURL != url
         let sizeChanged = observedDisplaySize != displaySize
         let hdrChanged = observedIsHDR != isHDR
-        guard urlChanged || sizeChanged || hdrChanged else {
-            needsDisplay = true
-            imageView.needsDisplay = true
+        guard urlChanged || sizeChanged || hdrChanged || observedItemID != itemID else {
             return
         }
+        observedItemID = itemID
         observedURL = url
         observedDisplaySize = displaySize
         observedIsHDR = isHDR
@@ -3132,10 +3152,16 @@ final class InspectorCanvasView: NSView {
             decodeGeneration &+= 1
             let generation = decodeGeneration
             if let cached = InspectorImageCache.shared.cachedImage(for: url, isHDR: isHDR) {
+                imageView.isHDR = isHDR
                 imageView.cgImage = cached
                 resolvedPixelSize = NSSize(width: cached.width, height: cached.height)
             } else {
-                imageView.cgImage = nil
+                // Retain the previous image only when recompressing the same item so updating the
+                // candidate URL never flashes blank, while switching to another item clears stale pixels.
+                if !(isSameItem && hadPreviousURL) {
+                    imageView.isHDR = isHDR
+                    imageView.cgImage = nil
+                }
                 if displaySize == nil, let header = ImageHeaderInspector.inspect(url) {
                     resolvedPixelSize = NSSize(
                         width: header.pixelSize.width,
@@ -3150,6 +3176,7 @@ final class InspectorCanvasView: NSView {
                                   self.decodeGeneration == generation,
                                   self.observedURL == url,
                                   self.observedIsHDR == isHDR else { return }
+                            self.imageView.isHDR = isHDR
                             self.imageView.cgImage = decoded
                             if self.observedDisplaySize == nil,
                                let decoded,
@@ -3358,7 +3385,35 @@ final class InspectorCanvasView: NSView {
     }
 }
 
-private final class InspectorImageCache: @unchecked Sendable {
+enum InspectorParameterSummary {
+    static func text(
+        level: QualityLevel,
+        format: LitheImageFormat?
+    ) -> String {
+        let parameters = level.parameters
+        let reference = Int((parameters.referenceSSIM * 100).rounded())
+        switch format {
+        case .jpeg:
+            return L10n.fmt("inspector.param.jpeg", fallback: "JPEG · Jpegli Q%lld · SSIM 参考 %lld", parameters.jpegQualityPercent, reference)
+        case .png:
+            return L10n.fmt("inspector.param.png", fallback: "PNG · 调色板压缩 · 质量参考 %lld/100", reference)
+        case .webp:
+            return L10n.fmt("inspector.param.webp", fallback: "WebP · Q%lld · SSIM 参考 %lld", level.webpQualityPercent, reference)
+        case .heic:
+            return L10n.fmt("inspector.param.heic", fallback: "HEIC · Q%lld · SSIM 参考 %lld", level.heicQualityPercent, reference)
+        case .avif:
+            return L10n.fmt("inspector.param.avif", fallback: "AVIF · Q%lld · SSIM 参考 %lld", level.avifQualityPercent, reference)
+        case .tiff:
+            return L10n.fmt("inspector.param.tiff", fallback: "TIFF · 无损压缩 · SSIM 参考 %lld", reference)
+        case .bmp:
+            return L10n.fmt("inspector.param.bmp", fallback: "BMP · 无压缩", reference)
+        case nil:
+            return L10n.fmt("inspector.param.default", fallback: "SSIM 参考 %lld", reference)
+        }
+    }
+}
+
+final class InspectorImageCache: @unchecked Sendable {
     static let shared = InspectorImageCache()
     static let decodeQueue = DispatchQueue(
         label: "com.lithe.inspector.decode",
@@ -3366,12 +3421,39 @@ private final class InspectorImageCache: @unchecked Sendable {
         attributes: .concurrent
     )
 
+    static func recommendedCacheCostLimit(
+        physicalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+    ) -> Int {
+        let minLimit: UInt64 = 256 * 1_024 * 1_024
+        let maxLimit: UInt64 = 1_024 * 1_024 * 1_024
+        let scaled = physicalMemory / 16
+        return Int(min(maxLimit, max(minLimit, scaled)))
+    }
+
+    static func isImmutableSessionURL(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        guard name.hasPrefix("source.") || name.hasPrefix("candidate-") else {
+            return false
+        }
+        return url.pathComponents.contains { $0.hasPrefix("session-") }
+    }
+
     private let cache: NSCache<NSString, CGImage> = {
         let cache = NSCache<NSString, CGImage>()
-        cache.totalCostLimit = 256 * 1_024 * 1_024
+        cache.totalCostLimit = InspectorImageCache.recommendedCacheCostLimit()
         cache.countLimit = 24
         return cache
     }()
+
+    private let prefetchQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.lithe.inspector.prefetch"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+
+    var totalCostLimit: Int { cache.totalCostLimit }
 
     func cachedImage(for url: URL, isHDR: Bool = false) -> CGImage? {
         guard let key = cacheKey(for: url, isHDR: isHDR) else { return nil }
@@ -3391,12 +3473,38 @@ private final class InspectorImageCache: @unchecked Sendable {
         return decoded
     }
 
+    func prefetch(_ entries: [(url: URL, isHDR: Bool)]) {
+        prefetchQueue.cancelAllOperations()
+        guard !entries.isEmpty else { return }
+        let operation = BlockOperation()
+        operation.qualityOfService = .utility
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let self, let operation else { return }
+            for entry in entries {
+                if operation.isCancelled { return }
+                if self.cachedImage(for: entry.url, isHDR: entry.isHDR) != nil {
+                    continue
+                }
+                _ = self.loadImage(for: entry.url, isHDR: entry.isHDR)
+            }
+        }
+        prefetchQueue.addOperation(operation)
+    }
+
+    func cancelPrefetch() {
+        prefetchQueue.cancelAllOperations()
+    }
+
     func removeAll() {
+        prefetchQueue.cancelAllOperations()
         cache.removeAllObjects()
     }
 
-    private func cacheKey(for url: URL, isHDR: Bool) -> NSString? {
+    func cacheKey(for url: URL, isHDR: Bool) -> NSString? {
         let mode = isHDR ? "hdr" : "sdr"
+        if Self.isImmutableSessionURL(url) {
+            return "\(url.path)|\(mode)" as NSString
+        }
         guard let values = try? url.resourceValues(forKeys: [
             .fileSizeKey,
             .contentModificationDateKey,
@@ -3431,9 +3539,8 @@ private final class InspectorImageCache: @unchecked Sendable {
             return rawImage
         }
         let ciImage = CIImage(cgImage: rawImage).oriented(orientation)
-        let context = CIContext(options: [.cacheIntermediates: false])
         let targetColorSpace: CGColorSpace = {
-            if let space = rawImage.colorSpace,
+            if let space = DecodedImage.effectiveColorSpace(for: rawImage),
                space.model == .rgb,
                space.supportsOutput,
                let icc = space.copyICCData() as Data?, !icc.isEmpty {
@@ -3441,7 +3548,7 @@ private final class InspectorImageCache: @unchecked Sendable {
             }
             return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         }()
-        return context.createCGImage(
+        return SharedCIContext.standard.createCGImage(
             ciImage,
             from: ciImage.extent,
             format: .RGBA8,
@@ -3461,8 +3568,7 @@ private final class InspectorImageCache: @unchecked Sendable {
             ]
         ),
            let colorSpace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) {
-            let context = CIContext(options: [.cacheIntermediates: false])
-            if let rendered = context.createCGImage(
+            if let rendered = SharedCIContext.standard.createCGImage(
                 ciImage,
                 from: ciImage.extent,
                 format: .RGBAh,
@@ -3492,8 +3598,7 @@ private final class InspectorImageCache: @unchecked Sendable {
                let orientation = CGImagePropertyOrientation(rawValue: UInt32(orientationValue)),
                let colorSpace = hdrImage.colorSpace ?? CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) {
                 let oriented = CIImage(cgImage: hdrImage).oriented(orientation)
-                let context = CIContext(options: [.cacheIntermediates: false])
-                if let rendered = context.createCGImage(
+                if let rendered = SharedCIContext.standard.createCGImage(
                     oriented,
                     from: oriented.extent,
                     format: .RGBAh,

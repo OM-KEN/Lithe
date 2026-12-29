@@ -494,7 +494,7 @@ enum LitheCLI {
               --overwrite                          允许覆盖已存在的目标文件
               --dry-run                            仅评估并输出结果，不写入磁盘
               --recursive                          递归扫描目录中的受支持静态图片
-              --jobs <n>                           批量并发数（默认 min(2, max(1, CPU/2))）
+              --jobs <n>                           批量并发数（默认 min(4, max(2, CPU/2))）
               --json                               向 stdout 输出标准 JSON（schemaVersion: 1）
             """
         case "inspect":

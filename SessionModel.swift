@@ -96,12 +96,40 @@ enum LitheDefaults {
         )
     }
 
-    static func decodeResizePresets(from data: Data) -> [ResizePresetItem] {
-        guard !data.isEmpty,
-              let decoded = try? JSONDecoder().decode([ResizePresetItem].self, from: data) else {
-            return ResizePresetItem.defaults
+    private final class ResizePresetsCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastData: Data?
+        private var lastPresets: [ResizePresetItem] = ResizePresetItem.defaults
+
+        func decode(_ data: Data) -> [ResizePresetItem] {
+            guard !data.isEmpty else { return ResizePresetItem.defaults }
+            lock.lock()
+            if lastData == data {
+                let cached = lastPresets
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+
+            let decoded: [ResizePresetItem]
+            if let parsed = try? JSONDecoder().decode([ResizePresetItem].self, from: data) {
+                decoded = ResizePresetItem.normalized(parsed)
+            } else {
+                decoded = ResizePresetItem.defaults
+            }
+
+            lock.lock()
+            lastData = data
+            lastPresets = decoded
+            lock.unlock()
+            return decoded
         }
-        return ResizePresetItem.normalized(decoded)
+    }
+
+    private static let resizePresetsCache = ResizePresetsCache()
+
+    static func decodeResizePresets(from data: Data) -> [ResizePresetItem] {
+        resizePresetsCache.decode(data)
     }
 
     static func encodeResizePresets(_ presets: [ResizePresetItem]) -> Data {
@@ -679,7 +707,10 @@ final class SessionItem: Identifiable {
     let id: UUID
     let requestID: UUID
     var sourceURL: URL {
-        didSet { refreshFilePresence() }
+        didSet {
+            guard !suppressFilePresenceRefresh else { return }
+            refreshFilePresence()
+        }
     }
     let automaticTrashEnabled: Bool
     var status: SessionItemStatus = .snapshotting
@@ -700,7 +731,10 @@ final class SessionItem: Identifiable {
     var candidatesByFormat: [LitheImageFormat: CompressionCandidate] = [:]
     var selectedFormat: LitheImageFormat?
     var publishedURL: URL? {
-        didSet { refreshFilePresence() }
+        didSet {
+            guard !suppressFilePresenceRefresh else { return }
+            refreshFilePresence()
+        }
     }
     var publishedFingerprint: PublishedFingerprint?
     var reviewRecommended = false
@@ -711,19 +745,21 @@ final class SessionItem: Identifiable {
     var thumbnail: NSImage?
     private(set) var publishedOutputExists = false
     private(set) var sourceFileExists = false
+    @ObservationIgnored private var suppressFilePresenceRefresh = false
 
     init(
         id: UUID = UUID(),
         requestID: UUID,
         sourceURL: URL,
         automaticTrashEnabled: Bool,
-        loadThumbnailSynchronously: Bool = false
+        loadThumbnailSynchronously: Bool = false,
+        knownSourceFileExists: Bool? = nil
     ) {
         self.id = id
         self.requestID = requestID
         self.sourceURL = sourceURL
         self.automaticTrashEnabled = automaticTrashEnabled
-        self.sourceFileExists = FileManager.default.fileExists(atPath: sourceURL.path)
+        self.sourceFileExists = knownSourceFileExists ?? FileManager.default.fileExists(atPath: sourceURL.path)
         if loadThumbnailSynchronously {
             thumbnail = ImageThumbnailLoader.makeThumbnail(for: sourceURL)
         }
@@ -832,12 +868,30 @@ final class SessionItem: Identifiable {
 
     func refreshFilePresence() {
         let nextPublished = publishedURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        if publishedOutputExists != nextPublished {
-            publishedOutputExists = nextPublished
-        }
         let nextSource = FileManager.default.fileExists(atPath: sourceURL.path)
-        if sourceFileExists != nextSource {
-            sourceFileExists = nextSource
+        _ = applyFilePresence(publishedExists: nextPublished, sourceExists: nextSource)
+    }
+
+    @discardableResult
+    func applyFilePresence(publishedExists: Bool, sourceExists: Bool) -> Bool {
+        var changed = false
+        if publishedOutputExists != publishedExists {
+            publishedOutputExists = publishedExists
+            changed = true
+        }
+        if sourceFileExists != sourceExists {
+            sourceFileExists = sourceExists
+            changed = true
+        }
+        return changed
+    }
+
+    func setPublishedURL(_ url: URL?, knownExists: Bool) {
+        suppressFilePresenceRefresh = true
+        publishedURL = url
+        suppressFilePresenceRefresh = false
+        if publishedOutputExists != knownExists {
+            publishedOutputExists = knownExists
         }
     }
 
@@ -919,6 +973,27 @@ final class SessionModel {
             item.refreshFilePresence()
         }
         outputPresenceRevision &+= 1
+    }
+
+    @discardableResult
+    func applyBackgroundOutputPresence(
+        _ updates: [(id: UUID, publishedExists: Bool, sourceExists: Bool)]
+    ) -> Bool {
+        var anyChanged = false
+        let byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        for update in updates {
+            guard let item = byID[update.id] else { continue }
+            if item.applyFilePresence(
+                publishedExists: update.publishedExists,
+                sourceExists: update.sourceExists
+            ) {
+                anyChanged = true
+            }
+        }
+        if anyChanged {
+            outputPresenceRevision &+= 1
+        }
+        return anyChanged
     }
 
     var compressionProgress: CompressionProgress {

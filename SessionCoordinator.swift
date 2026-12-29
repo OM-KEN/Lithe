@@ -10,6 +10,101 @@ private struct InitialCompressionJob: Sendable {
     let preferences: CompressionPreferences
 }
 
+private struct BatchResizeJob: Sendable {
+    let itemID: UUID
+    let generation: Int
+    let snapshotURL: URL
+    let sourceURL: URL
+    let currentPublishedURL: URL?
+    let currentFingerprint: PublishedFingerprint?
+    let preset: QualityPreset
+    let option: ResizeOption?
+    let preferences: CompressionPreferences
+    let preserveHDR: Bool
+    let destinationDirectory: URL?
+}
+
+private final class IndexedAutoTrashItems: @unchecked Sendable {
+    private let lock = NSLock()
+    private var slots: [UUID?]
+
+    init(count: Int) {
+        slots = Array(repeating: nil, count: count)
+    }
+
+    func set(_ itemID: UUID, at index: Int) {
+        lock.lock()
+        slots[index] = itemID
+        lock.unlock()
+    }
+
+    func compactIDs() -> [UUID] {
+        lock.lock()
+        defer { lock.unlock() }
+        return slots.compactMap { $0 }
+    }
+}
+
+private final class ThumbnailTaskQueue: @unchecked Sendable {
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.lithe.thumbnails"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 2
+        return queue
+    }()
+    private let lock = NSLock()
+    private var operationsByItemID: [UUID: BlockOperation] = [:]
+
+    func enqueue(
+        itemID: UUID,
+        url: URL,
+        completion: @escaping @MainActor @Sendable (NSImage) -> Void
+    ) {
+        let operation = BlockOperation()
+        operation.qualityOfService = .utility
+        operation.addExecutionBlock { [weak self, weak operation] in
+            guard let operation, !operation.isCancelled else { return }
+            let image = ImageThumbnailLoader.makeThumbnail(for: url)
+            self?.finish(operation, for: itemID)
+            guard !operation.isCancelled, let image else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(image)
+                }
+            }
+        }
+        lock.lock()
+        let previous = operationsByItemID[itemID]
+        operationsByItemID[itemID] = operation
+        lock.unlock()
+        previous?.cancel()
+        queue.addOperation(operation)
+    }
+
+    func cancel(itemID: UUID) {
+        lock.lock()
+        let operation = operationsByItemID.removeValue(forKey: itemID)
+        lock.unlock()
+        operation?.cancel()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        operationsByItemID.removeAll()
+        lock.unlock()
+        queue.cancelAllOperations()
+    }
+
+    private func finish(_ operation: BlockOperation, for itemID: UUID) {
+        lock.lock()
+        if operationsByItemID[itemID] === operation {
+            operationsByItemID.removeValue(forKey: itemID)
+        }
+        lock.unlock()
+    }
+}
+
 private struct TrashCandidate: Sendable {
     let itemID: UUID
     let sourceURL: URL
@@ -100,6 +195,9 @@ final class SessionCoordinator: @unchecked Sendable {
     nonisolated let fileStore: SessionFileStore
     nonisolated let compressionEngine: CompressionEngine
     nonisolated let worker = DispatchQueue(label: "com.lithe.worker", qos: .userInitiated)
+    private nonisolated let intakeQueue = DispatchQueue(label: "com.lithe.intake", qos: .userInitiated)
+    private nonisolated let presenceQueue = DispatchQueue(label: "com.lithe.presence", qos: .utility)
+    private nonisolated let thumbnailQueue = ThumbnailTaskQueue()
     nonisolated let generationGate = GenerationCommitGate()
     nonisolated let cancellationState = SessionCancellationState()
     private nonisolated let batchEngines = BatchEngineRegistry()
@@ -111,21 +209,24 @@ final class SessionCoordinator: @unchecked Sendable {
     )
     private var inspectorController: InspectorWindowController?
     private var autoCloseTimer: Timer?
+    private var pendingIntakeCount = 0
     private var pendingBatchCount = 0
     private var activeRecompressionCount = 0
     private var needsClipboardRefreshAfterRecompression = false
     private var activeTrashCount = 0
     private var trashInFlightSourceURLs: Set<URL> = []
+    private var isPresenceRefreshInFlight = false
+    private var lastPresenceRefreshTime: TimeInterval = 0
     private let onOpenSettings: (() -> Void)?
     private let onOpenAbout: (() -> Void)?
 
     var hasActiveSession: Bool {
-        (!model.items.isEmpty || !model.zipItems.isEmpty || !model.trashRecords.isEmpty)
+        (pendingIntakeCount > 0 || !model.items.isEmpty || !model.zipItems.isEmpty || !model.trashRecords.isEmpty)
             && !model.isClosing
     }
 
     var hasInFlightWork: Bool {
-        model.isBusy
+        pendingIntakeCount > 0 || model.isBusy
     }
 
     init(
@@ -134,7 +235,7 @@ final class SessionCoordinator: @unchecked Sendable {
         onOpenSettings: (() -> Void)? = nil,
         onOpenAbout: (() -> Void)? = nil
     ) throws {
-        self.fileStore = try fileStore ?? SessionFileStore()
+        self.fileStore = try fileStore ?? SessionFileStore(useSessionLock: true)
         self.compressionEngine = compressionEngine
         self.onOpenSettings = onOpenSettings
         self.onOpenAbout = onOpenAbout
@@ -151,50 +252,104 @@ final class SessionCoordinator: @unchecked Sendable {
     func receive(urls: [URL]) {
         guard !model.isClosing else { return }
         panelController.refreshScreenForNewInvocation()
-        var seen: Set<URL> = []
-        let supported = urls.compactMap { url -> URL? in
-            let standardized = url.standardizedFileURL
-            guard Self.isSupportedRegularImage(standardized),
-                  seen.insert(standardized).inserted else { return nil }
-            return standardized
+        pendingIntakeCount += 1
+        autoCloseTimer?.invalidate()
+        let fileStore = self.fileStore
+        intakeQueue.async { [weak self] in
+            var seen: Set<URL> = []
+            let supported = urls.compactMap { url -> URL? in
+                let standardized = url.standardizedFileURL
+                guard Self.isSupportedRegularImage(standardized),
+                      seen.insert(standardized).inserted else { return nil }
+                return standardized
+            }
+            var capacityError: Error?
+            if !supported.isEmpty {
+                do {
+                    try fileStore.ensureTemporaryCapacity(for: supported)
+                } catch {
+                    capacityError = error
+                }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingIntakeCount = max(0, self.pendingIntakeCount - 1)
+                    guard !self.model.isClosing else { return }
+                    guard !supported.isEmpty else {
+                        self.model.bannerMessage = L10n.tr("session.banner.supportedFormatsOnly", fallback: "仅支持本地静态 JPG、PNG、WebP、HEIC、AVIF、TIFF 和 BMP 文件")
+                        self.model.bannerUndoAction = nil
+                        self.showPanel()
+                        self.resetAutoCloseTimer()
+                        return
+                    }
+                    if let capacityError {
+                        self.model.bannerMessage = capacityError.localizedDescription
+                        self.model.bannerUndoAction = nil
+                        self.showPanel()
+                        self.resetAutoCloseTimer()
+                        return
+                    }
+                    self.enqueueCompression(
+                        urls: supported,
+                        animateOverlay: true,
+                        bannerMessage: nil
+                    )
+                }
+            }
         }
-        guard !supported.isEmpty else {
-            model.bannerMessage = L10n.tr("session.banner.supportedFormatsOnly", fallback: "仅支持本地静态 JPG、PNG、WebP、HEIC、AVIF、TIFF 和 BMP 文件")
-            model.bannerUndoAction = nil
-            showPanel()
-            resetAutoCloseTimer()
-            return
-        }
-        enqueueCompression(
-            urls: supported,
-            animateOverlay: true,
-            bannerMessage: nil
-        )
     }
 
     func receiveDropped(urls: [URL]) {
         guard !model.isClosing, !urls.isEmpty else { return }
         let existingPublishedURLs = Set(model.items.compactMap(\.publishedURL))
-        let classification = PanelDropIntakePolicy.classify(
-            urls: urls,
-            existingPublishedURLs: existingPublishedURLs,
-            isSupportedImage: Self.isSupportedRegularImage
-        )
-        guard !classification.compressibleURLs.isEmpty else {
-            if let message = classification.bannerMessage {
-                model.bannerMessage = message
-                model.bannerUndoAction = nil
+        pendingIntakeCount += 1
+        autoCloseTimer?.invalidate()
+        let fileStore = self.fileStore
+        intakeQueue.async { [weak self] in
+            let classification = PanelDropIntakePolicy.classify(
+                urls: urls,
+                existingPublishedURLs: existingPublishedURLs,
+                isSupportedImage: Self.isSupportedRegularImage
+            )
+            var capacityError: Error?
+            if !classification.compressibleURLs.isEmpty {
+                do {
+                    try fileStore.ensureTemporaryCapacity(for: classification.compressibleURLs)
+                } catch {
+                    capacityError = error
+                }
             }
-            showPanel()
-            resetAutoCloseTimer()
-            return
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingIntakeCount = max(0, self.pendingIntakeCount - 1)
+                    guard !self.model.isClosing else { return }
+                    guard !classification.compressibleURLs.isEmpty else {
+                        if let message = classification.bannerMessage {
+                            self.model.bannerMessage = message
+                            self.model.bannerUndoAction = nil
+                        }
+                        self.showPanel()
+                        self.resetAutoCloseTimer()
+                        return
+                    }
+                    if let capacityError {
+                        self.model.bannerMessage = capacityError.localizedDescription
+                        self.model.bannerUndoAction = nil
+                        self.showPanel()
+                        self.resetAutoCloseTimer()
+                        return
+                    }
+                    self.enqueueCompression(
+                        urls: classification.compressibleURLs,
+                        animateOverlay: false,
+                        bannerMessage: classification.bannerMessage
+                    )
+                    self.panelController.triggerDropOpticalBurst()
+                }
+            }
         }
-        enqueueCompression(
-            urls: classification.compressibleURLs,
-            animateOverlay: false,
-            bannerMessage: classification.bannerMessage
-        )
-        panelController.triggerDropOpticalBurst()
     }
 
     private func enqueueCompression(
@@ -202,16 +357,6 @@ final class SessionCoordinator: @unchecked Sendable {
         animateOverlay: Bool,
         bannerMessage: String?
     ) {
-        do {
-            try fileStore.ensureTemporaryCapacity(for: urls)
-        } catch {
-            model.bannerMessage = error.localizedDescription
-            model.bannerUndoAction = nil
-            showPanel()
-            resetAutoCloseTimer()
-            return
-        }
-
         let requestID = UUID()
         let automaticTrash = UserDefaults.standard.bool(forKey: LitheDefaults.autoTrashOriginals)
         let destinationDirectory = fixedDestinationDirectory()
@@ -220,7 +365,8 @@ final class SessionCoordinator: @unchecked Sendable {
             SessionItem(
                 requestID: requestID,
                 sourceURL: $0,
-                automaticTrashEnabled: automaticTrash
+                automaticTrashEnabled: automaticTrash,
+                knownSourceFileExists: true
             )
         }
         if animateOverlay {
@@ -250,17 +396,13 @@ final class SessionCoordinator: @unchecked Sendable {
         worker.async { [weak self] in
             self?.processBatch(jobs, requestID: requestID)
         }
-        let thumbnailTargets = newItems.map { ($0.id, $0.sourceURL) }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            for (itemID, sourceURL) in thumbnailTargets {
-                guard let image = ImageThumbnailLoader.makeThumbnail(for: sourceURL) else { continue }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let item = self?.model.item(id: itemID),
-                              item.thumbnail == nil else { return }
-                        item.thumbnail = image
-                    }
-                }
+        for item in newItems {
+            let itemID = item.id
+            let sourceURL = item.sourceURL
+            thumbnailQueue.enqueue(itemID: itemID, url: sourceURL) { [weak self] image in
+                guard let current = self?.model.item(id: itemID),
+                      current.thumbnail == nil else { return }
+                current.thumbnail = image
             }
         }
     }
@@ -271,17 +413,25 @@ final class SessionCoordinator: @unchecked Sendable {
         generationGate.cancelAll()
         batchEngines.cancelAll()
         compressionEngine.cancel()
+        thumbnailQueue.cancelAll()
         fileStore.cleanup()
     }
 
     private nonisolated func processBatch(_ jobs: [InitialCompressionJob], requestID: UUID) {
         let clipboardResults = IndexedClipboardResults(count: jobs.count)
+        let autoTrashItems = IndexedAutoTrashItems(count: jobs.count)
         if jobs.count <= 1 {
             if let job = jobs.first {
-                processSingleBatchJob(job, index: 0, clipboardResults: clipboardResults)
+                processSingleBatchJob(
+                    job,
+                    index: 0,
+                    outerConcurrency: 1,
+                    clipboardResults: clipboardResults,
+                    autoTrashItems: autoTrashItems
+                )
             }
         } else {
-            let maxConcurrent = min(3, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+            let maxConcurrent = CompressionConcurrencyPolicy.defaultLimit()
             let semaphore = DispatchSemaphore(value: maxConcurrent)
             let group = DispatchGroup()
             let concurrentQueue = DispatchQueue.global(qos: .userInitiated)
@@ -301,18 +451,22 @@ final class SessionCoordinator: @unchecked Sendable {
                     self?.processSingleBatchJob(
                         job,
                         index: index,
-                        clipboardResults: clipboardResults
+                        outerConcurrency: maxConcurrent,
+                        clipboardResults: clipboardResults,
+                        autoTrashItems: autoTrashItems
                     )
                 }
             }
             group.wait()
         }
         let finalClipboardResults = clipboardResults.compactResults()
+        let finalAutoTrashIDs = autoTrashItems.compactIDs()
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 self.finishBatch(
                     requestID: requestID,
-                    clipboardURLs: ClipboardBatchPolicy.URLs(for: finalClipboardResults)
+                    clipboardURLs: ClipboardBatchPolicy.URLs(for: finalClipboardResults),
+                    autoTrashItemIDs: finalAutoTrashIDs
                 )
             }
         }
@@ -321,7 +475,9 @@ final class SessionCoordinator: @unchecked Sendable {
     private nonisolated func processSingleBatchJob(
         _ job: InitialCompressionJob,
         index: Int,
-        clipboardResults: IndexedClipboardResults
+        outerConcurrency: Int,
+        clipboardResults: IndexedClipboardResults,
+        autoTrashItems: IndexedAutoTrashItems
     ) {
         guard !cancellationState.isCancelled else { return }
         let generation: Int = DispatchQueue.main.sync {
@@ -336,7 +492,8 @@ final class SessionCoordinator: @unchecked Sendable {
         guard generation >= 0 else { return }
 
         let jobEngine = CompressionEngine(
-            toolRunner: ToolRunner(toolsDirectory: compressionEngine.toolRunner.resolvedToolsDirectory)
+            toolRunner: ToolRunner(toolsDirectory: compressionEngine.toolRunner.resolvedToolsDirectory),
+            outerConcurrency: outerConcurrency
         )
         guard batchEngines.register(jobEngine, for: job.itemID) else { return }
         defer { batchEngines.unregister(itemID: job.itemID, engine: jobEngine) }
@@ -378,6 +535,9 @@ final class SessionCoordinator: @unchecked Sendable {
                         }
                       ) else { return }
                 clipboardResults.set(.ready(publication.0), at: index)
+                if job.automaticTrashEnabled {
+                    autoTrashItems.set(job.itemID, at: index)
+                }
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         self.applyInitialResult(
@@ -388,9 +548,6 @@ final class SessionCoordinator: @unchecked Sendable {
                             publishedURL: publication.0,
                             fingerprint: publication.1
                         )
-                        if job.automaticTrashEnabled {
-                            self.trashOriginals(itemIDs: [job.itemID], automatic: true)
-                        }
                     }
                 }
             } else if result.needsFormatConversion {
@@ -462,18 +619,15 @@ final class SessionCoordinator: @unchecked Sendable {
             item.selectedFormat = result.selectedFormat
             item.reviewRecommended = result.reviewRecommended
             item.generationFailureMessage = result.candidateFailureMessage
-            item.publishedURL = publishedURL
+            item.setPublishedURL(publishedURL, knownExists: true)
             item.publishedFingerprint = fingerprint
             item.status = .ready
-            let thumbSource = result.selectedCandidate?.url ?? snapshot
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let image = ImageThumbnailLoader.makeThumbnail(for: thumbSource) else { return }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let current = self?.model.item(id: itemID),
-                              current.generation == generation else { return }
-                        current.thumbnail = image
-                    }
+            if item.thumbnail == nil || item.isResized {
+                let thumbSource = result.selectedCandidate?.url ?? snapshot
+                thumbnailQueue.enqueue(itemID: itemID, url: thumbSource) { [weak self] image in
+                    guard let current = self?.model.item(id: itemID),
+                          current.generation == generation else { return }
+                    current.thumbnail = image
                 }
             }
         }
@@ -536,13 +690,20 @@ final class SessionCoordinator: @unchecked Sendable {
         showPanel()
     }
 
-    private func finishBatch(requestID: UUID, clipboardURLs: [URL]) {
+    private func finishBatch(
+        requestID: UUID,
+        clipboardURLs: [URL],
+        autoTrashItemIDs: [UUID]
+    ) {
         pendingBatchCount = max(0, pendingBatchCount - 1)
         if pendingBatchCount == 0 { model.activities.remove(.processing) }
         if !model.isClosing,
            UserDefaults.standard.bool(forKey: LitheDefaults.autoCopyResults),
            !clipboardURLs.isEmpty {
             LithePasteboard.write(fileURLs: clipboardURLs, requestID: requestID)
+        }
+        if !model.isClosing, !autoTrashItemIDs.isEmpty {
+            trashOriginals(itemIDs: autoTrashItemIDs, automatic: true)
         }
         showPanel()
         resetAutoCloseTimer()
@@ -601,7 +762,7 @@ final class SessionCoordinator: @unchecked Sendable {
             dropTargetActivity: { [weak self] active in self?.setActivity(.dropTarget, active: active) },
             dropFiles: { [weak self] urls in self?.receiveDropped(urls: urls) },
             hoverActivity: { [weak self] active in
-                if active { self?.model.refreshOutputPresence() }
+                if active { self?.scheduleOutputPresenceRefresh() }
                 self?.setActivity(.hovering, active: active)
             },
             animationActivity: { [weak self] active in self?.setActivity(.compressionAnimation, active: active) },
@@ -610,7 +771,7 @@ final class SessionCoordinator: @unchecked Sendable {
                 self?.setActivity(.resizePopover, active: active)
             },
             panelMoved: { [weak self] in self?.resetAutoCloseTimer() },
-            refreshOutputPresence: { [weak self] in self?.model.refreshOutputPresence() },
+            refreshOutputPresence: { [weak self] in self?.scheduleOutputPresenceRefresh(force: true) },
             removeImageRecord: { [weak self] id in self?.removeImageRecord(id) },
             removeImageRecords: { [weak self] ids in self?.removeImageRecords(ids) },
             removeZipRecord: { [weak self] id in self?.removeZipRecord(id) }
@@ -660,9 +821,18 @@ final class SessionCoordinator: @unchecked Sendable {
             cancelPNGPreparation(itemID: id)
             batchEngines.cancel(itemID: id)
             compressionEngine.cancel(itemID: id)
+            thumbnailQueue.cancel(itemID: id)
             _ = generationGate.begin(itemID: id)
         }
         model.removeImageRecords(ids: removableIDs)
+        let fileStore = self.fileStore
+        worker.async {
+            DispatchQueue.global(qos: .utility).async {
+                for id in removableIDs {
+                    fileStore.removeItemDirectory(for: id)
+                }
+            }
+        }
         showPanel()
         resetAutoCloseTimer()
     }
@@ -915,6 +1085,7 @@ final class SessionCoordinator: @unchecked Sendable {
             return
         }
         cancelPNGPreparation(itemID: id)
+        batchEngines.cancel(itemID: id)
         compressionEngine.cancel(itemID: id)
         let generation = generationGate.begin(itemID: id)
         guard generation >= 0 else { return }
@@ -927,6 +1098,7 @@ final class SessionCoordinator: @unchecked Sendable {
         let sourceURL = item.sourceURL
         let currentURL = item.publishedURL
         let currentFingerprint = item.publishedFingerprint
+        let originalBytes = item.originalByteCount
         let appliedResize = item.appliedResize
         let isResized = item.isResized
         let destination = fixedDestinationDirectory()
@@ -955,9 +1127,7 @@ final class SessionCoordinator: @unchecked Sendable {
                 }
                 try self.validateRecompressedCandidate(
                     candidate,
-                    originalBytes: DispatchQueue.main.sync {
-                        MainActor.assumeIsolated { self.model.item(id: id)?.originalByteCount ?? 0 }
-                    },
+                    originalBytes: originalBytes,
                     isResized: isResized
                 )
                 guard let publication = try self.generationGate.commitIfCurrent(
@@ -1037,6 +1207,7 @@ final class SessionCoordinator: @unchecked Sendable {
     private func publishExistingCandidate(_ candidate: CompressionCandidate, itemID id: UUID) {
         guard let item = model.item(id: id) else { return }
         cancelPNGPreparation(itemID: id)
+        batchEngines.cancel(itemID: id)
         compressionEngine.cancel(itemID: id)
         let generation = generationGate.begin(itemID: id)
         guard generation >= 0 else { return }
@@ -1142,8 +1313,208 @@ final class SessionCoordinator: @unchecked Sendable {
         let targets = itemIDs.compactMap { model.item(id: $0) }
         let applicable = BatchResizePolicy.applicableItems(in: targets, for: option)
         guard !applicable.isEmpty else { return }
+        if applicable.count == 1, let single = applicable.first {
+            resizeItem(itemID: single.id, option: option)
+            return
+        }
+
+        let destination = fixedDestinationDirectory()
+        let basePreferences = LitheDefaults.compressionPreferences()
+        var jobs: [BatchResizeJob] = []
+        jobs.reserveCapacity(applicable.count)
+
         for item in applicable {
-            resizeItem(itemID: item.id, option: option)
+            guard let snapshot = item.snapshotURL,
+                  let originalSize = item.originalPixelSize else { continue }
+            if let option {
+                guard option.targetSize(for: originalSize) != nil else { continue }
+            } else {
+                guard item.isResized else { continue }
+            }
+            cancelPNGPreparation(itemID: item.id)
+            batchEngines.cancel(itemID: item.id)
+            compressionEngine.cancel(itemID: item.id)
+            let generation = generationGate.begin(itemID: item.id)
+            guard generation >= 0 else { continue }
+            item.generation = generation
+            item.isRecompressing = true
+            item.generationFailureMessage = nil
+            var preferences = basePreferences
+            preferences.preserveHDRGainMap = item.preserveHDR
+            jobs.append(BatchResizeJob(
+                itemID: item.id,
+                generation: generation,
+                snapshotURL: snapshot,
+                sourceURL: item.sourceURL,
+                currentPublishedURL: item.publishedURL,
+                currentFingerprint: item.publishedFingerprint,
+                preset: item.selectedCandidate?.quality.preset ?? .balanced,
+                option: option,
+                preferences: preferences,
+                preserveHDR: item.preserveHDR,
+                destinationDirectory: destination
+            ))
+        }
+
+        guard !jobs.isEmpty else { return }
+        activeRecompressionCount += jobs.count
+        model.activities.insert(.recompressing)
+        autoCloseTimer?.invalidate()
+
+        worker.async { [weak self] in
+            self?.processBatchResize(jobs)
+        }
+    }
+
+    private nonisolated func processBatchResize(_ jobs: [BatchResizeJob]) {
+        let maxConcurrent = CompressionConcurrencyPolicy.defaultLimit()
+        let semaphore = DispatchSemaphore(value: maxConcurrent)
+        let group = DispatchGroup()
+        let concurrentQueue = DispatchQueue.global(qos: .userInitiated)
+        for job in jobs {
+            if cancellationState.isCancelled {
+                finishStaleRecompression(itemID: job.itemID, generation: job.generation)
+                continue
+            }
+            semaphore.wait()
+            if cancellationState.isCancelled {
+                semaphore.signal()
+                finishStaleRecompression(itemID: job.itemID, generation: job.generation)
+                continue
+            }
+            group.enter()
+            concurrentQueue.async { [weak self] in
+                defer {
+                    semaphore.signal()
+                    group.leave()
+                }
+                self?.processSingleResizeJob(job, outerConcurrency: maxConcurrent)
+            }
+        }
+        group.wait()
+    }
+
+    private nonisolated func processSingleResizeJob(
+        _ job: BatchResizeJob,
+        outerConcurrency: Int
+    ) {
+        let id = job.itemID
+        let generation = job.generation
+        guard !cancellationState.isCancelled,
+              generationGate.isCurrent(itemID: id, generation: generation) else {
+            finishStaleRecompression(itemID: id, generation: generation)
+            return
+        }
+        let jobEngine = CompressionEngine(
+            toolRunner: ToolRunner(toolsDirectory: compressionEngine.toolRunner.resolvedToolsDirectory),
+            outerConcurrency: outerConcurrency
+        )
+        guard batchEngines.register(jobEngine, for: id) else {
+            finishStaleRecompression(itemID: id, generation: generation)
+            return
+        }
+        defer { batchEngines.unregister(itemID: id, engine: jobEngine) }
+
+        do {
+            let result = try jobEngine.compress(
+                snapshotURL: job.snapshotURL,
+                itemID: id,
+                generation: generation,
+                preset: job.preset,
+                resize: job.option,
+                preferences: job.preferences,
+                preserveHDR: job.preserveHDR,
+                fileStore: fileStore
+            )
+            guard !cancellationState.isCancelled else {
+                finishStaleRecompression(itemID: id, generation: generation)
+                return
+            }
+            if let selected = result.selectedCandidate {
+                guard let publication = try generationGate.commitIfCurrent(
+                    itemID: id,
+                    generation: generation,
+                    { () -> (URL, PublishedFingerprint, preservedOldOutput: Bool) in
+                        self.publishLock.lock()
+                        defer { self.publishLock.unlock() }
+                        if job.currentPublishedURL != nil {
+                            return try self.fileStore.republish(
+                                candidateURL: selected.url,
+                                sourceURL: job.sourceURL,
+                                format: selected.format,
+                                currentPublishedURL: job.currentPublishedURL,
+                                currentFingerprint: job.currentFingerprint,
+                                fixedDestinationDirectory: job.destinationDirectory
+                            )
+                        }
+                        let published = try self.fileStore.publishInitial(
+                            candidateURL: selected.url,
+                            sourceURL: job.sourceURL,
+                            format: selected.format,
+                            fixedDestinationDirectory: job.destinationDirectory
+                        )
+                        return (published.0, published.1, preservedOldOutput: false)
+                    }
+                ) else {
+                    finishStaleRecompression(itemID: id, generation: generation)
+                    return
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.finishResizeRecompression(
+                            itemID: id,
+                            generation: generation,
+                            result: result,
+                            publication: publication,
+                            error: nil
+                        )
+                    }
+                }
+            } else {
+                var preservedOldOutput = false
+                guard let removalOutcome = generationGate.commitIfCurrent(
+                    itemID: id,
+                    generation: generation,
+                    { () -> PublishedArtifactRemovalOutcome? in
+                        guard let currentURL = job.currentPublishedURL,
+                              let currentFingerprint = job.currentFingerprint else { return nil }
+                        self.publishLock.lock()
+                        defer { self.publishLock.unlock() }
+                        return self.fileStore.removePublishedArtifactIfUnmodified(
+                            currentURL,
+                            expectedFingerprint: currentFingerprint
+                        )
+                    }
+                ) else {
+                    finishStaleRecompression(itemID: id, generation: generation)
+                    return
+                }
+                if removalOutcome == .preservedChanged {
+                    preservedOldOutput = true
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self.finishResizeNoBenefit(
+                            itemID: id,
+                            generation: generation,
+                            result: result,
+                            preservedOldOutput: preservedOldOutput
+                        )
+                    }
+                }
+            }
+        } catch {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.finishResizeRecompression(
+                        itemID: id,
+                        generation: generation,
+                        result: nil,
+                        publication: nil,
+                        error: error
+                    )
+                }
+            }
         }
     }
 
@@ -1159,6 +1530,7 @@ final class SessionCoordinator: @unchecked Sendable {
         }
 
         cancelPNGPreparation(itemID: id)
+        batchEngines.cancel(itemID: id)
         compressionEngine.cancel(itemID: id)
         let generation = generationGate.begin(itemID: id)
         guard generation >= 0 else { return }
@@ -1327,21 +1699,16 @@ final class SessionCoordinator: @unchecked Sendable {
         item.candidatesByFormat = result.candidatesByFormat
         item.selectedFormat = result.selectedFormat
         item.reviewRecommended = result.reviewRecommended
-        item.publishedURL = publication.0
+        item.setPublishedURL(publication.0, knownExists: true)
         item.publishedFingerprint = publication.1
         item.preservedOldOutput = publication.preservedOldOutput
         item.generationFailureMessage = result.candidateFailureMessage
         item.status = .ready
         if let thumbSource = result.selectedCandidate?.url ?? item.snapshotURL {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let image = ImageThumbnailLoader.makeThumbnail(for: thumbSource) else { return }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let current = self?.model.item(id: itemID),
-                              current.generation == generation else { return }
-                        current.thumbnail = image
-                    }
-                }
+            thumbnailQueue.enqueue(itemID: itemID, url: thumbSource) { [weak self] image in
+                guard let current = self?.model.item(id: itemID),
+                      current.generation == generation else { return }
+                current.thumbnail = image
             }
         }
         if publication.preservedOldOutput {
@@ -1385,21 +1752,16 @@ final class SessionCoordinator: @unchecked Sendable {
         item.candidatesByFormat = result.candidatesByFormat
         item.selectedFormat = nil
         item.reviewRecommended = false
-        item.publishedURL = nil
+        item.setPublishedURL(nil, knownExists: false)
         item.publishedFingerprint = nil
         item.preservedOldOutput = preservedOldOutput
         item.generationFailureMessage = result.candidateFailureMessage
         item.status = result.needsFormatConversion ? .needsFormatConversion : .noBenefit
         if let snapshot = item.snapshotURL {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                guard let image = ImageThumbnailLoader.makeThumbnail(for: snapshot) else { return }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let current = self?.model.item(id: itemID),
-                              current.generation == generation else { return }
-                        current.thumbnail = image
-                    }
-                }
+            thumbnailQueue.enqueue(itemID: itemID, url: snapshot) { [weak self] image in
+                guard let current = self?.model.item(id: itemID),
+                      current.generation == generation else { return }
+                current.thumbnail = image
             }
         }
         if preservedOldOutput {
@@ -1461,22 +1823,17 @@ final class SessionCoordinator: @unchecked Sendable {
             item.preserveHDR = candidate.preservesHDRGainMap
         }
         item.outputPixelSize = candidate.pixelSize ?? item.outputPixelSize
-        item.publishedURL = publication.0
+        item.setPublishedURL(publication.0, knownExists: true)
         item.publishedFingerprint = publication.1
         item.preservedOldOutput = publication.preservedOldOutput
         item.generationFailureMessage = nil
         item.reviewRecommended = candidate.isBelowReferenceQuality
         item.status = .ready
         let thumbSource = candidate.url
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let image = ImageThumbnailLoader.makeThumbnail(for: thumbSource) else { return }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let current = self?.model.item(id: itemID),
-                          current.generation == generation else { return }
-                    current.thumbnail = image
-                }
-            }
+        thumbnailQueue.enqueue(itemID: itemID, url: thumbSource) { [weak self] image in
+            guard let current = self?.model.item(id: itemID),
+                  current.generation == generation else { return }
+            current.thumbnail = image
         }
         if publication.preservedOldOutput {
             model.bannerMessage = L10n.tr("session.banner.oldOutputPreserved", fallback: "旧输出已被修改，因此已保留")
@@ -1970,7 +2327,9 @@ final class SessionCoordinator: @unchecked Sendable {
         autoCloseTimer?.invalidate()
         cancellationState.cancel()
         generationGate.cancelAll()
+        batchEngines.cancelAll()
         compressionEngine.cancel()
+        thumbnailQueue.cancelAll()
         inspectorController?.close()
         panelController.hide()
         worker.async { [weak self] in
@@ -2003,8 +2362,50 @@ final class SessionCoordinator: @unchecked Sendable {
 
     private func showPanel() {
         guard model.allowsResultPanelPresentation else { return }
-        model.refreshOutputPresence()
         panelController.show()
+    }
+
+    private func scheduleOutputPresenceRefresh(force: Bool = false) {
+        guard !model.isClosing, !model.items.isEmpty, !isPresenceRefreshInFlight else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force, now - lastPresenceRefreshTime < 0.75 {
+            return
+        }
+        isPresenceRefreshInFlight = true
+        lastPresenceRefreshTime = now
+        let snapshot = model.items.map { item in
+            (
+                id: item.id,
+                publishedPath: item.publishedURL?.path,
+                sourcePath: item.sourceURL.path,
+                wasPublishedPresent: item.publishedOutputExists,
+                wasSourcePresent: item.sourceFileExists
+            )
+        }
+        presenceQueue.async { [weak self] in
+            let fm = FileManager.default
+            var changed: [(id: UUID, publishedExists: Bool, sourceExists: Bool)] = []
+            for entry in snapshot {
+                let publishedExists = entry.publishedPath.map { fm.fileExists(atPath: $0) } ?? false
+                let sourceExists = fm.fileExists(atPath: entry.sourcePath)
+                if publishedExists != entry.wasPublishedPresent || sourceExists != entry.wasSourcePresent {
+                    changed.append((
+                        id: entry.id,
+                        publishedExists: publishedExists,
+                        sourceExists: sourceExists
+                    ))
+                }
+            }
+            let updates = changed
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isPresenceRefreshInFlight = false
+                    guard !self.model.isClosing, !updates.isEmpty else { return }
+                    _ = self.model.applyBackgroundOutputPresence(updates)
+                }
+            }
+        }
     }
 
     private func fixedDestinationDirectory() -> URL? {
@@ -2016,7 +2417,7 @@ final class SessionCoordinator: @unchecked Sendable {
         return URL(fileURLWithPath: path, isDirectory: true)
     }
 
-    private static func isSupportedRegularImage(_ url: URL) -> Bool {
+    private nonisolated static func isSupportedRegularImage(_ url: URL) -> Bool {
         guard LitheImageFormat.supportedFileExtensions.contains(url.pathExtension.lowercased()),
               let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
               values.isRegularFile == true else { return false }

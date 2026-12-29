@@ -121,18 +121,34 @@ enum OutputNaming {
 }
 
 final class SessionFileStore: @unchecked Sendable {
+    private struct TrackedNormalizedInput {
+        let url: URL
+        let itemID: UUID
+        var byteCount: Int64
+        var lastAccess: UInt64
+    }
+
+    static let defaultNormalizedInputBudgetBytes: Int64 = 512 * 1_024 * 1_024
+
     let rootURL: URL
+    let normalizedInputBudgetBytes: Int64
     private let fileManager: FileManager
     private let manifestURL: URL
     private let lockFDGuard = NSLock()
     private var lockFD: Int32 = -1
+    private let normalizedInputLock = NSLock()
+    private var normalizedInputsByPath: [String: TrackedNormalizedInput] = [:]
+    private var normalizedInputPinCounts: [UUID: Int] = [:]
+    private var normalizedInputAccessClock: UInt64 = 0
 
     init(
         fileManager: FileManager = .default,
         baseDirectory: URL? = nil,
-        useSessionLock: Bool = false
+        useSessionLock: Bool = false,
+        normalizedInputBudgetBytes: Int64 = SessionFileStore.defaultNormalizedInputBudgetBytes
     ) throws {
         self.fileManager = fileManager
+        self.normalizedInputBudgetBytes = max(0, normalizedInputBudgetBytes)
         let base = baseDirectory ?? fileManager.temporaryDirectory
             .appendingPathComponent("com.lithe.app", isDirectory: true)
         try fileManager.createDirectory(at: base, withIntermediateDirectories: true)
@@ -175,11 +191,14 @@ final class SessionFileStore: @unchecked Sendable {
     static func cleanAbandonedSessions(
         fileManager: FileManager = .default,
         baseDirectory: URL? = nil,
+        excludingSessionURL: URL? = nil,
         requireSessionLock: Bool = false,
-        minimumAge: TimeInterval = 0
+        minimumAge: TimeInterval = 0,
+        legacyLocklessMinimumAge: TimeInterval? = nil
     ) {
         let base = baseDirectory ?? fileManager.temporaryDirectory
             .appendingPathComponent("com.lithe.app", isDirectory: true)
+        let excludedPath = excludingSessionURL?.standardizedFileURL.path
         guard let children = try? fileManager.contentsOfDirectory(
             at: base,
             includingPropertiesForKeys: [
@@ -191,6 +210,9 @@ final class SessionFileStore: @unchecked Sendable {
         ) else { return }
         let now = Date()
         for child in children where child.lastPathComponent.hasPrefix("session-") {
+            if let excludedPath, child.standardizedFileURL.path == excludedPath {
+                continue
+            }
             let values = try? child.resourceValues(forKeys: [
                 .isDirectoryKey,
                 .isSymbolicLinkKey,
@@ -212,7 +234,20 @@ final class SessionFileStore: @unchecked Sendable {
             if requireSessionLock {
                 let lockURL = child.appendingPathComponent(".lithe-lock")
                 let fd = Darwin.open(lockURL.path, O_RDWR | O_NOFOLLOW)
-                guard fd >= 0 else { continue }
+                if fd < 0 {
+                    if errno == ENOENT,
+                       let legacyAge = legacyLocklessMinimumAge,
+                       let modified = values?.contentModificationDate,
+                       now.timeIntervalSince(modified) >= legacyAge {
+                        let currentValues = try? child.resourceValues(forKeys: [.contentModificationDateKey])
+                        if let refreshedModified = currentValues?.contentModificationDate,
+                           now.timeIntervalSince(refreshedModified) >= legacyAge,
+                           (try? Data(contentsOf: manifest)) == Data("Lithe session v1".utf8) {
+                            try? fileManager.removeItem(at: child)
+                        }
+                    }
+                    continue
+                }
                 guard litheFlock(fd, LOCK_EX | LOCK_NB) == 0 else {
                     Darwin.close(fd)
                     continue
@@ -238,9 +273,19 @@ final class SessionFileStore: @unchecked Sendable {
         }
     }
 
-    func ensureTemporaryCapacity(for sources: [URL], safetyMultiplier: Int64 = 3) throws {
-        let required = sources.reduce(Int64(0)) { partial, url in
-            partial + ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0)
+    func ensureTemporaryCapacity(
+        for sources: [URL],
+        concurrencyWindow: Int? = nil,
+        safetyMultiplier: Int64 = 3
+    ) throws {
+        let sizes = sources.map { url -> Int64 in
+            (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        }
+        let required: Int64
+        if let window = concurrencyWindow, window > 0, window < sizes.count {
+            required = sizes.sorted(by: >).prefix(window).reduce(Int64(0), +)
+        } else {
+            required = sizes.reduce(Int64(0), +)
         }
         let values = try rootURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         let available = values.volumeAvailableCapacityForImportantUsage ?? Int64.max
@@ -251,6 +296,79 @@ final class SessionFileStore: @unchecked Sendable {
                 available: available
             )
         }
+    }
+
+    func removeItemDirectory(for id: UUID) {
+        normalizedInputLock.lock()
+        normalizedInputsByPath = normalizedInputsByPath.filter { $0.value.itemID != id }
+        normalizedInputPinCounts.removeValue(forKey: id)
+        normalizedInputLock.unlock()
+
+        let url = rootURL.appendingPathComponent(id.uuidString, isDirectory: true)
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        try? fileManager.removeItem(at: url)
+    }
+
+    func pinNormalizedInput(itemID: UUID) {
+        normalizedInputLock.lock()
+        normalizedInputPinCounts[itemID, default: 0] += 1
+        normalizedInputLock.unlock()
+    }
+
+    func unpinNormalizedInput(itemID: UUID) {
+        let urlsToEvict: [URL]
+        normalizedInputLock.lock()
+        if let count = normalizedInputPinCounts[itemID] {
+            if count <= 1 {
+                normalizedInputPinCounts.removeValue(forKey: itemID)
+            } else {
+                normalizedInputPinCounts[itemID] = count - 1
+            }
+        }
+        urlsToEvict = collectNormalizedInputsToEvictLocked()
+        normalizedInputLock.unlock()
+        for url in urlsToEvict {
+            try? fileManager.removeItem(at: url)
+        }
+    }
+
+    func recordNormalizedInput(at url: URL, itemID: UUID) {
+        let byteCount = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+            .map(Int64.init) ?? 0
+        guard byteCount > 0 else { return }
+        let path = url.standardizedFileURL.path
+        let urlsToEvict: [URL]
+        normalizedInputLock.lock()
+        normalizedInputAccessClock &+= 1
+        normalizedInputsByPath[path] = TrackedNormalizedInput(
+            url: url.standardizedFileURL,
+            itemID: itemID,
+            byteCount: byteCount,
+            lastAccess: normalizedInputAccessClock
+        )
+        urlsToEvict = collectNormalizedInputsToEvictLocked(excludingPath: path)
+        normalizedInputLock.unlock()
+        for evictURL in urlsToEvict {
+            try? fileManager.removeItem(at: evictURL)
+        }
+    }
+
+    private func collectNormalizedInputsToEvictLocked(excludingPath: String? = nil) -> [URL] {
+        var totalBytes = normalizedInputsByPath.values.reduce(Int64(0)) { $0 + $1.byteCount }
+        guard totalBytes > normalizedInputBudgetBytes else { return [] }
+        let candidates = normalizedInputsByPath
+            .filter {
+                $0.key != excludingPath && (normalizedInputPinCounts[$0.value.itemID] ?? 0) == 0
+            }
+            .sorted { $0.value.lastAccess < $1.value.lastAccess }
+        var evicted: [URL] = []
+        for (path, entry) in candidates {
+            guard totalBytes > normalizedInputBudgetBytes else { break }
+            normalizedInputsByPath.removeValue(forKey: path)
+            totalBytes -= entry.byteCount
+            evicted.append(entry.url)
+        }
+        return evicted
     }
 
     func itemDirectory(for id: UUID) throws -> URL {
@@ -349,11 +467,10 @@ final class SessionFileStore: @unchecked Sendable {
         currentFingerprint: PublishedFingerprint?,
         fixedDestinationDirectory: URL?
     ) throws -> (URL, PublishedFingerprint, preservedOldOutput: Bool) {
-        var oldIsUntouched = false
-        if let currentPublishedURL, let currentFingerprint,
-           fileManager.fileExists(atPath: currentPublishedURL.path) {
-            oldIsUntouched = (try? fingerprint(of: currentPublishedURL)) == currentFingerprint
-        }
+        let oldIsUntouched = matchesPublishedFile(
+            url: currentPublishedURL,
+            fingerprint: currentFingerprint
+        )
 
         let destinationDirectory = fixedDestinationDirectory ?? sourceURL.deletingLastPathComponent()
         if let currentPublishedURL,
@@ -365,20 +482,6 @@ final class SessionFileStore: @unchecked Sendable {
             let backupURL = currentPublishedURL.deletingLastPathComponent()
                 .appendingPathComponent(backupName)
             try fileManager.copyItem(at: candidateURL, to: temporary)
-            guard (try? fingerprint(of: currentPublishedURL)) == currentFingerprint else {
-                let preservedURL = OutputNaming.compressedURL(
-                    sourceURL: sourceURL,
-                    format: format,
-                    destinationDirectory: destinationDirectory
-                )
-                do {
-                    try fileManager.moveItem(at: temporary, to: preservedURL)
-                    return (preservedURL, try fingerprint(of: preservedURL), true)
-                } catch {
-                    try? fileManager.removeItem(at: temporary)
-                    throw error
-                }
-            }
             do {
                 _ = try fileManager.replaceItemAt(
                     currentPublishedURL,
@@ -397,7 +500,10 @@ final class SessionFileStore: @unchecked Sendable {
             guard fileManager.fileExists(atPath: backupURL.path) else {
                 throw FileLifecycleError.destinationChanged(currentPublishedURL)
             }
-            let backupMatches = (try? fingerprint(of: backupURL)) == currentFingerprint
+            let backupMatches = matchesPublishedFile(
+                url: backupURL,
+                fingerprint: currentFingerprint
+            )
             if backupMatches {
                 try? fileManager.removeItem(at: backupURL)
             } else {
@@ -440,8 +546,7 @@ final class SessionFileStore: @unchecked Sendable {
               let modified = attributes[.modificationDate] as? Date else {
             throw FileLifecycleError.invalidFile(url)
         }
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let digest = try sha256Hex(of: url)
         return PublishedFingerprint(
             byteCount: size.int64Value,
             modificationTime: modified.timeIntervalSince1970,
@@ -449,17 +554,51 @@ final class SessionFileStore: @unchecked Sendable {
         )
     }
 
+    func sha256Hex(of url: URL) throws -> String {
+        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
     func matchesPublishedFile(url: URL?, fingerprint expected: PublishedFingerprint?) -> Bool {
-        guard let url, let expected, fileManager.fileExists(atPath: url.path) else { return false }
-        return (try? fingerprint(of: url)) == expected
+        guard let url,
+              let expected,
+              let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber,
+              let modified = attributes[.modificationDate] as? Date else {
+            return false
+        }
+        guard size.int64Value == expected.byteCount,
+              modified.timeIntervalSince1970 == expected.modificationTime else {
+            return false
+        }
+        return (try? sha256Hex(of: url)) == expected.sha256
     }
 
     func contentsMatch(_ firstURL: URL, _ secondURL: URL) -> Bool {
-        guard fileManager.fileExists(atPath: firstURL.path),
-              fileManager.fileExists(atPath: secondURL.path),
-              let first = try? fingerprint(of: firstURL),
-              let second = try? fingerprint(of: secondURL) else { return false }
-        return first.byteCount == second.byteCount && first.sha256 == second.sha256
+        guard let firstAttributes = try? fileManager.attributesOfItem(atPath: firstURL.path),
+              let secondAttributes = try? fileManager.attributesOfItem(atPath: secondURL.path),
+              let firstSize = firstAttributes[.size] as? NSNumber,
+              let secondSize = secondAttributes[.size] as? NSNumber,
+              firstSize.int64Value == secondSize.int64Value,
+              let firstHash = try? sha256Hex(of: firstURL),
+              let secondHash = try? sha256Hex(of: secondURL) else {
+            return false
+        }
+        return firstHash == secondHash
+    }
+
+    func contentsMatch(
+        _ url: URL,
+        expectedByteCount: Int64,
+        expectedSHA256: String
+    ) -> Bool {
+        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber,
+              size.int64Value == expectedByteCount,
+              let actualHash = try? sha256Hex(of: url) else {
+            return false
+        }
+        return actualHash == expectedSHA256
     }
 
     func makeStagingDirectory() throws -> URL {
@@ -497,7 +636,7 @@ final class SessionFileStore: @unchecked Sendable {
         } catch {
             return fileManager.fileExists(atPath: url.path) ? .failed : .alreadyMissing
         }
-        if (try? fingerprint(of: quarantined)) == expectedFingerprint {
+        if matchesPublishedFile(url: quarantined, fingerprint: expectedFingerprint) {
             do {
                 try fileManager.removeItem(at: quarantined)
                 return .removed
@@ -560,7 +699,7 @@ final class SessionFileStore: @unchecked Sendable {
         } catch {
             return true
         }
-        if (try? fingerprint(of: quarantined)) == expectedFingerprint {
+        if matchesPublishedFile(url: quarantined, fingerprint: expectedFingerprint) {
             do {
                 try fileManager.removeItem(at: quarantined)
                 return false

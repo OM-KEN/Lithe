@@ -130,6 +130,15 @@ struct CoreTests {
         try tiffLosslessCompressionAndUnsafeFormatGuards()
         try bmpNeedsFormatConversionAndManualOrAutoConversion()
         try headlessMultiFormatAndHDRAndBMPStatus()
+        try displayP3PNGQuantizationPreservesWideGamutWithoutShiftAndProtectsSnapshot()
+        try storeOnlyPNGEncoderPreservesPixelsAlphaICCAndDPI()
+        oxiPNGAndConcurrencyPoliciesMatchSpecification()
+        try zipServiceStoresCompressedImagesAndDeflatesUncompressedBMP()
+        try sessionCleanupExcludesActiveLockedSessionAndEvictsNormalizedInputBudget()
+        try finderExtensionStateSerializesLaunchReconcileWithAwaitStatus()
+        try inspectorParameterSummaryCacheLimitAndItemSwitchBehavior()
+        try headlessPNGColorsSingleBudgetAndPerItemCleanupAndBatchInspect()
+        try structuralSimilarityReferenceReuseAndFastTransparencyScanMatchScalar()
         print("CoreTests: PASS")
     }
 
@@ -2047,7 +2056,14 @@ struct CoreTests {
         let budgets = try String(contentsOf: budgetLog, encoding: .utf8)
             .split(separator: "\n")
             .map(String.init)
-        expect(budgets == ["192", "128", "64"], "dynamic probes run serially in the fixed missing-budget order")
+        expect(
+            budgets.count == 3 && Set(budgets) == Set(["192", "128", "64"]),
+            "dynamic probes execute every missing color budget"
+        )
+        expect(
+            partial.compactMap(\.pngPaletteMaximumColors) == [192, 128],
+            "concurrent dynamic probes preserve deterministic candidate ordering"
+        )
 
         try writeExecutableScript("#!/bin/sh\nexit 1\n", to: pngquantURL)
         expectThrows("all failed palette probes report preparation failure") {
@@ -7050,6 +7066,579 @@ struct CoreTests {
         )
         expect(tiffReport.results.first?.status == "compressed", "headless TIFF compresses losslessly")
         expect(tiffReport.results.first?.outputFormat == "tiff", "headless TIFF stays TIFF")
+    }
+
+    private static func displayP3PNGQuantizationPreservesWideGamutWithoutShiftAndProtectsSnapshot() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheP3PNG-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let p3Space = CGColorSpace(name: CGColorSpace.displayP3)!
+        let width = 128
+        let height = 128
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: p3Space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            expect(false, "failed to create Display P3 bitmap context")
+            return
+        }
+        let palette: [(CGFloat, CGFloat, CGFloat)] = [
+            (220.0 / 255.0, 60.0 / 255.0, 40.0 / 255.0),
+            (40.0 / 255.0, 210.0 / 255.0, 60.0 / 255.0),
+            (40.0 / 255.0, 80.0 / 255.0, 220.0 / 255.0),
+            (180.0 / 255.0, 120.0 / 255.0, 60.0 / 255.0),
+        ]
+        for qy in 0 ..< 2 {
+            for qx in 0 ..< 2 {
+                let c = palette[qy * 2 + qx]
+                ctx.setFillColor(red: c.0, green: c.1, blue: c.2, alpha: 1)
+                ctx.fill(CGRect(x: qx * 64, y: qy * 64, width: 64, height: 64))
+            }
+        }
+        let cgImage = ctx.makeImage()!
+        let p3URL = base.appendingPathComponent("p3-blocks.png")
+        try writeCGImage(
+            cgImage,
+            typeIdentifier: UTType.png.identifier,
+            to: p3URL,
+            properties: [kCGImagePropertyDPIWidth: 144, kCGImagePropertyDPIHeight: 144]
+        )
+        let originalSnapshotData = try Data(contentsOf: p3URL)
+
+        let store = try SessionFileStore(baseDirectory: base.appendingPathComponent("sessions", isDirectory: true))
+        defer { store.cleanup() }
+        let toolsDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/bin", isDirectory: true)
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: toolsDir))
+        let itemID = UUID()
+        let snapshot = try store.createSnapshot(sourceURL: p3URL, itemID: itemID)
+        let candidate = try engine.recompress(
+            snapshotURL: snapshot,
+            itemID: itemID,
+            generation: 1,
+            format: .png,
+            quality: .preset(.balanced),
+            fileStore: store
+        )
+
+        let snapshotDataAfter = try Data(contentsOf: snapshot)
+        expect(
+            snapshotDataAfter == originalSnapshotData,
+            "Display P3 PNG quantization never mutates the immutable snapshot"
+        )
+        expect(
+            candidate.ssim >= 0.999,
+            "Display P3 PNG quantization avoids double-gamut color shift (ssim=\(candidate.ssim))"
+        )
+        let decodedCandidate = try ImageDecoder.decode(candidate.url)
+        expect(
+            !decodedCandidate.isStandardSRGB && decodedCandidate.hasEmbeddedICCProfile,
+            "Display P3 indexed PNG keeps wide-gamut color space and effective baseColorSpace detection"
+        )
+        expect(
+            EmbeddedICCProfileDetector.containsProfile(at: candidate.url, format: .png),
+            "quantized Display P3 PNG preserves iCCP/cICP chunk"
+        )
+        expect(
+            PNGRenderingMetadataRestorer.containsPhysicalDimensionsChunk(at: candidate.url),
+            "quantized Display P3 PNG preserves pHYs chunk"
+        )
+    }
+
+    private static func storeOnlyPNGEncoderPreservesPixelsAlphaICCAndDPI() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheStorePNG-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let p3Space = CGColorSpace(name: CGColorSpace.displayP3)!
+        // Odd width (131) exercises trailing pixel paths and multi-block IDAT streaming
+        let width = 131
+        let height = 197
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: p3Space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            expect(false, "failed to create Display P3 RGBA context")
+            return
+        }
+        for y in 0 ..< height {
+            let t = CGFloat(y) / CGFloat(height)
+            ctx.setFillColor(red: 0.9 * t, green: 0.35 + 0.4 * (1 - t), blue: 0.8, alpha: y < 40 ? 0.5 : 1.0)
+            ctx.fill(CGRect(x: 0, y: y, width: width, height: 1))
+        }
+        let alphaURL = base.appendingPathComponent("p3-alpha.png")
+        try writeCGImage(
+            ctx.makeImage()!,
+            typeIdentifier: UTType.png.identifier,
+            to: alphaURL,
+            properties: [kCGImagePropertyDPIWidth: 144, kCGImagePropertyDPIHeight: 144]
+        )
+
+        let decodedAlpha = try ImageDecoder.decode(alphaURL)
+        let storeAlphaURL = base.appendingPathComponent("store-alpha.png")
+        try ImageEncoder.encodeStoreOnlyPNG(decodedAlpha, to: storeAlphaURL)
+        let roundTrippedAlpha = try ImageDecoder.decode(storeAlphaURL)
+        expect(roundTrippedAlpha.format == .png, "store-only PNG decodes as PNG")
+        expect(roundTrippedAlpha.image.width == width && roundTrippedAlpha.image.height == height, "store-only PNG preserves odd dimensions")
+        expect(roundTrippedAlpha.hasTransparency, "store-only PNG preserves alpha transparency")
+        expect(!roundTrippedAlpha.isStandardSRGB && roundTrippedAlpha.hasEmbeddedICCProfile, "store-only PNG preserves Display P3 ICC")
+        expect(
+            abs((roundTrippedAlpha.dpiWidth ?? 0) - 144) < 1.5 && abs((roundTrippedAlpha.dpiHeight ?? 0) - 144) < 1.5,
+            "store-only PNG preserves pHYs DPI"
+        )
+        let alphaSSIM = StructuralSimilarity.score(reference: decodedAlpha.image, candidate: roundTrippedAlpha.image)
+        expect(alphaSSIM >= 0.9999, "store-only transparent P3 PNG round-trip is visually exact (ssim=\(alphaSSIM))")
+
+        // Opaque Display P3 variant (RGB 24-bit color type 2)
+        guard let opaqueCtx = CGContext(
+            data: nil,
+            width: 149,
+            height: 113,
+            bitsPerComponent: 8,
+            bytesPerRow: 149 * 4,
+            space: p3Space,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return }
+        opaqueCtx.setFillColor(red: 0.95, green: 0.25, blue: 0.15, alpha: 1)
+        opaqueCtx.fill(CGRect(x: 0, y: 0, width: 149, height: 113))
+        let opaqueURL = base.appendingPathComponent("p3-opaque.jpg")
+        try writeCGImage(opaqueCtx.makeImage()!, typeIdentifier: UTType.jpeg.identifier, to: opaqueURL)
+        let decodedOpaque = try ImageDecoder.decode(opaqueURL)
+        let storeOpaqueURL = base.appendingPathComponent("store-opaque.png")
+        try ImageEncoder.encodeStoreOnlyPNG(decodedOpaque, to: storeOpaqueURL)
+        let roundTrippedOpaque = try ImageDecoder.decode(storeOpaqueURL)
+        expect(!roundTrippedOpaque.hasTransparency, "opaque store-only PNG stays opaque")
+        expect(!roundTrippedOpaque.isStandardSRGB, "opaque store-only PNG keeps Display P3 ICC")
+        let opaqueSSIM = StructuralSimilarity.score(reference: decodedOpaque.image, candidate: roundTrippedOpaque.image)
+        expect(opaqueSSIM >= 0.9999, "store-only opaque P3 PNG round-trip is exact")
+    }
+
+    private static func oxiPNGAndConcurrencyPoliciesMatchSpecification() {
+        expect(OxiPNGPolicy.postQuantizationLevel() == 2, "post-pngquant oxipng uses -o 2")
+        expect(
+            OxiPNGPolicy.losslessFallbackLevel(pixelCount: 16_000_000) == 3,
+            "lossless fallback <= 16MP uses -o 3"
+        )
+        expect(
+            OxiPNGPolicy.losslessFallbackLevel(pixelCount: 16_000_001) == 2,
+            "lossless fallback > 16MP adapts down to -o 2"
+        )
+        expect(
+            OxiPNGPolicy.threadCount(cpuCount: 10, outerConcurrency: 1, innerParallelism: 1) == nil,
+            "single uncontended oxipng keeps default full-machine threading"
+        )
+        expect(
+            OxiPNGPolicy.threadCount(cpuCount: 10, outerConcurrency: 4, innerParallelism: 1) == 2,
+            "4-way batch on 10-core machine bounds oxipng to 2 threads"
+        )
+        expect(
+            OxiPNGPolicy.threadCount(cpuCount: 4, outerConcurrency: 4, innerParallelism: 2) == 1,
+            "oversubscribed batch clamps oxipng to 1 thread"
+        )
+        expect(CompressionConcurrencyPolicy.defaultLimit(activeProcessorCount: 2) == 2, "default concurrency floor is 2")
+        expect(CompressionConcurrencyPolicy.defaultLimit(activeProcessorCount: 6) == 3, "6-core machine defaults to 3")
+        expect(CompressionConcurrencyPolicy.defaultLimit(activeProcessorCount: 10) == 4, "10-core machine defaults to 4")
+        expect(CompressionConcurrencyPolicy.defaultLimit(activeProcessorCount: 24) == 4, "default concurrency caps at 4")
+        expect(
+            HeadlessCompression.defaultJobCount(activeProcessorCount: 10) == 4,
+            "headless CLI/MCP default jobs aligns with shared concurrency policy"
+        )
+    }
+
+    private static func zipServiceStoresCompressedImagesAndDeflatesUncompressedBMP() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheZipStore-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let store = try SessionFileStore(baseDirectory: base.appendingPathComponent("sessions", isDirectory: true))
+        defer { store.cleanup() }
+        let jpgURL = base.appendingPathComponent("photo.jpg")
+        try makeTestJPEG(at: jpgURL, dpi: 72)
+        let bmpURL = base.appendingPathComponent("flat.bmp")
+        try writeCGImage(
+            try ImageDecoder.decode(jpgURL).image,
+            typeIdentifier: UTType.bmp.identifier,
+            to: bmpURL
+        )
+
+        let archiveURL = base.appendingPathComponent("bundle.zip")
+        try ZipService.createZip(
+            entries: [
+                (sourceURL: jpgURL, archiveName: "photo.jpg"),
+                (sourceURL: bmpURL, archiveName: "flat.bmp"),
+            ],
+            sessionURL: archiveURL,
+            fileStore: store,
+            toolRunner: ToolRunner()
+        )
+        let info = try ToolRunner().run(
+            executableURL: URL(fileURLWithPath: "/usr/bin/zipinfo"),
+            arguments: ["-v", archiveURL.path]
+        )
+        let text = String(data: info.standardOutput, encoding: .utf8) ?? ""
+        expect(text.contains("compression method:") && text.contains("none (stored)"), "compressed JPEG is stored without redundant DEFLATE")
+        expect(text.contains("deflated"), "uncompressed BMP is still deflated in ZIP")
+    }
+
+    private static func sessionCleanupExcludesActiveLockedSessionAndEvictsNormalizedInputBudget() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheSessionSafety-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let activeStore = try SessionFileStore(
+            baseDirectory: base,
+            useSessionLock: true,
+            normalizedInputBudgetBytes: 100_000
+        )
+        defer { activeStore.cleanup() }
+
+        // Simulate a brand-new legacy lockless directory (must NOT be deleted before grace age)
+        let recentLegacy = base.appendingPathComponent("session-recent-legacy", isDirectory: true)
+        try FileManager.default.createDirectory(at: recentLegacy, withIntermediateDirectories: true)
+        try Data("Lithe session v1".utf8).write(to: recentLegacy.appendingPathComponent(".lithe-session"))
+
+        // Simulate an old legacy lockless directory (past 600s grace age, MUST be cleaned)
+        let staleLegacy = base.appendingPathComponent("session-stale-legacy", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleLegacy, withIntermediateDirectories: true)
+        try Data("Lithe session v1".utf8).write(to: staleLegacy.appendingPathComponent(".lithe-session"))
+        let pastDate = Date().addingTimeInterval(-1200)
+        try FileManager.default.setAttributes([.modificationDate: pastDate], ofItemAtPath: staleLegacy.path)
+
+        SessionFileStore.cleanAbandonedSessions(
+            baseDirectory: base,
+            excludingSessionURL: activeStore.rootURL,
+            requireSessionLock: true,
+            minimumAge: 0,
+            legacyLocklessMinimumAge: 600
+        )
+
+        expect(FileManager.default.fileExists(atPath: activeStore.rootURL.path), "cleanup preserves active locked session")
+        expect(FileManager.default.fileExists(atPath: recentLegacy.path), "cleanup respects legacy grace age")
+        expect(!FileManager.default.fileExists(atPath: staleLegacy.path), "cleanup removes stale legacy lockless sessions")
+
+        // Verify normalized input LRU budget eviction respects pinned items
+        let firstID = UUID()
+        let secondID = UUID()
+        let firstNorm = try activeStore.normalizedInputURL(itemID: firstID)
+        let secondNorm = try activeStore.normalizedInputURL(itemID: secondID)
+        activeStore.pinNormalizedInput(itemID: firstID)
+        try Data(repeating: 0xAA, count: 70_000).write(to: firstNorm)
+        activeStore.recordNormalizedInput(at: firstNorm, itemID: firstID)
+        activeStore.pinNormalizedInput(itemID: secondID)
+        try Data(repeating: 0xBB, count: 70_000).write(to: secondNorm)
+        activeStore.recordNormalizedInput(at: secondNorm, itemID: secondID)
+        expect(
+            FileManager.default.fileExists(atPath: firstNorm.path)
+                && FileManager.default.fileExists(atPath: secondNorm.path),
+            "pinned normalized inputs are protected from budget eviction while active"
+        )
+        activeStore.unpinNormalizedInput(itemID: firstID)
+        expect(
+            !FileManager.default.fileExists(atPath: firstNorm.path)
+                && FileManager.default.fileExists(atPath: secondNorm.path),
+            "unpinning evicts oldest normalized input once total exceeds budget"
+        )
+        activeStore.unpinNormalizedInput(itemID: secondID)
+        activeStore.removeItemDirectory(for: secondID)
+        expect(!FileManager.default.fileExists(atPath: secondNorm.deletingLastPathComponent().path), "removeItemDirectory cleans per-item temp directory")
+    }
+
+    @MainActor
+    private static func finderExtensionStateSerializesLaunchReconcileWithAwaitStatus() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheFinderRace-\(UUID().uuidString)", isDirectory: true)
+        let appBundle = base.appendingPathComponent("Lithe.app", isDirectory: true)
+        let appex = appBundle.appendingPathComponent(FinderExtensionManager.relativeBundlePath, isDirectory: true)
+        let macOSDir = appex.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        try Data("bin".utf8).write(to: macOSDir.appendingPathComponent("LitheFinderSync"))
+        try Data("plist".utf8).write(to: appex.appendingPathComponent("Contents/Info.plist"))
+
+        let suiteName = "com.lithe.tests.finderRace.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        final class PluginkitMockState: @unchecked Sendable {
+            private let lock = NSLock()
+            var isTemporarilyIgnored = false
+            var concurrentCalls = 0
+            var maxConcurrentCalls = 0
+
+            func enter() {
+                lock.lock()
+                concurrentCalls += 1
+                maxConcurrentCalls = max(maxConcurrentCalls, concurrentCalls)
+                lock.unlock()
+            }
+
+            func leave() {
+                lock.lock()
+                concurrentCalls -= 1
+                lock.unlock()
+            }
+
+            func setIgnored(_ value: Bool) {
+                lock.lock()
+                isTemporarilyIgnored = value
+                lock.unlock()
+            }
+
+            func currentIgnored() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return isTemporarilyIgnored
+            }
+
+            func peakConcurrency() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return maxConcurrentCalls
+            }
+        }
+
+        let mockState = PluginkitMockState()
+        let expectedPath = appex.standardizedFileURL.path
+
+        let manager = FinderExtensionManager(
+            appBundleURL: appBundle,
+            defaults: defaults,
+            reloadDelay: 0.08,
+            pluginkitRunner: { args in
+                mockState.enter()
+                defer { mockState.leave() }
+                if args.contains("-e") && args.contains("ignore") {
+                    mockState.setIgnored(true)
+                    return ""
+                }
+                if args.contains("-e") && args.contains("use") {
+                    mockState.setIgnored(false)
+                    return ""
+                }
+                if args.contains("-m") {
+                    let prefix = mockState.currentIgnored() ? "-" : "+"
+                    return "\(prefix)    com.lithe.app.FinderSync(1.6.0)\t11111111-1111-1111-1111-111111111111\t2026-12-28\t\(expectedPath)\n"
+                }
+                return ""
+            }
+        )
+
+        let state = FinderExtensionState(manager: manager)
+        var awaitedStatus: FinderExtensionStatus?
+        let done = DispatchSemaphore(value: 0)
+        state.reconcileOnLaunch(forceReload: true) {
+            done.signal()
+        }
+        // Immediately trigger concurrent settings appear + prompt check during reload window
+        state.refreshIfNeeded()
+        state.awaitStatus { status in
+            awaitedStatus = status
+        }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while awaitedStatus == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        _ = done.wait(timeout: .now() + 3.0)
+
+        let maxConcurrentCalls = mockState.peakConcurrency()
+        expect(maxConcurrentCalls == 1, "pluginkit calls are strictly serialized (maxConcurrent=\(maxConcurrentCalls))")
+        expect(awaitedStatus == .enabled && state.status == .enabled, "awaitStatus receives settled .enabled instead of transient .disabled during reload")
+    }
+
+    @MainActor
+    private static func inspectorParameterSummaryCacheLimitAndItemSwitchBehavior() throws {
+        for level in QualityLevel.allCases {
+            let webpSummary = InspectorParameterSummary.text(level: level, format: .webp)
+            let heicSummary = InspectorParameterSummary.text(level: level, format: .heic)
+            let avifSummary = InspectorParameterSummary.text(level: level, format: .avif)
+            expect(webpSummary.contains("Q\(level.webpQualityPercent)"), "inspector WebP summary uses webpQualityPercent (\(webpSummary))")
+            expect(heicSummary.contains("Q\(level.heicQualityPercent)"), "inspector HEIC summary uses heicQualityPercent (\(heicSummary))")
+            expect(avifSummary.contains("Q\(level.avifQualityPercent)"), "inspector AVIF summary uses avifQualityPercent (\(avifSummary))")
+        }
+
+        expect(
+            InspectorImageCache.recommendedCacheCostLimit(physicalMemory: 8 * 1_073_741_824) == 512 * 1_024 * 1_024,
+            "8GB Mac scales inspector cache limit to 512MB"
+        )
+        expect(
+            InspectorImageCache.recommendedCacheCostLimit(physicalMemory: 32 * 1_073_741_824) == 1_024 * 1_024 * 1_024,
+            "32GB Mac caps inspector cache limit at 1GB"
+        )
+        expect(
+            InspectorImageCache.recommendedCacheCostLimit(physicalMemory: 2 * 1_073_741_824) == 256 * 1_024 * 1_024,
+            "low-RAM Mac keeps 256MB floor"
+        )
+        expect(
+            InspectorImageCache.isImmutableSessionURL(URL(fileURLWithPath: "/tmp/com.lithe.app/session-123/item/candidate-1-lossy.jpg")),
+            "session candidate URL is recognized as immutable cache key"
+        )
+        expect(
+            !InspectorImageCache.isImmutableSessionURL(URL(fileURLWithPath: "/Users/om/Downloads/photo.jpg")),
+            "external user URL still validates file metadata for cache key"
+        )
+
+        // Switching to a different item clears stale image while recompressing same item keeps previous bitmap
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheInspectorSwitch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let firstURL = base.appendingPathComponent("first.png")
+        let secondURL = base.appendingPathComponent("second.png")
+        try makeTestPNG(at: firstURL, transparent: false, frameCount: 1)
+        try makeTestPNG(at: secondURL, transparent: true, frameCount: 1)
+
+        InspectorImageCache.shared.removeAll()
+        let canvas = InspectorCanvasView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        let itemA = UUID()
+        let itemB = UUID()
+        canvas.update(itemID: itemA, url: firstURL, displaySize: NSSize(width: 64, height: 64), background: .transparent, isSelected: false, onSelect: {})
+        let docView = (canvas.subviews.first as? InspectorZoomScrollView)?.documentView as? InspectorImageDocumentView
+        let deadline = Date().addingTimeInterval(2.0)
+        while docView?.cgImage == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        expect(docView?.cgImage != nil, "first item decodes into inspector document view")
+
+        // Same item switching to uncached URL retains previous cgImage until decode finishes
+        let firstRecompressedURL = base.appendingPathComponent("first-recompressed.png")
+        try FileManager.default.copyItem(at: secondURL, to: firstRecompressedURL)
+        canvas.update(itemID: itemA, url: firstRecompressedURL, displaySize: NSSize(width: 64, height: 64), background: .transparent, isSelected: false, onSelect: {})
+        expect(docView?.cgImage != nil, "same-item recompression retains prior cgImage to avoid blank flash")
+
+        // Different item switching to uncached URL clears stale cgImage immediately
+        let thirdURL = base.appendingPathComponent("third.png")
+        try FileManager.default.copyItem(at: secondURL, to: thirdURL)
+        canvas.update(itemID: itemB, url: thirdURL, displaySize: NSSize(width: 64, height: 64), background: .transparent, isSelected: false, onSelect: {})
+        expect(docView?.cgImage == nil, "switching to a different uncached item clears previous item's image")
+    }
+
+    private static func headlessPNGColorsSingleBudgetAndPerItemCleanupAndBatchInspect() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheHeadlessPerf-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let toolsDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/bin", isDirectory: true)
+        let fakeTools = base.appendingPathComponent("tools", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeTools, withIntermediateDirectories: true)
+        let budgetLog = base.appendingPathComponent("pngquant-budgets.log")
+        let pngquantWrapper = fakeTools.appendingPathComponent("pngquant")
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            for arg in "$@"; do
+                case "$arg" in
+                    64|128|192|256) printf '%s\\n' "$arg" >> '\(budgetLog.path)' ;;
+                esac
+            done
+            exec '\(toolsDir.appendingPathComponent("pngquant").path)' "$@"
+            """,
+            to: pngquantWrapper
+        )
+        for tool in ["oxipng", "cjpegli", "jpegtran", "cwebp"] {
+            try FileManager.default.createSymbolicLink(
+                at: fakeTools.appendingPathComponent(tool),
+                withDestinationURL: toolsDir.appendingPathComponent(tool)
+            )
+        }
+
+        let pngURL = base.appendingPathComponent("palette.png")
+        try makeTestPNG(at: pngURL, transparent: true, frameCount: 1)
+        let sessions = base.appendingPathComponent("sessions", isDirectory: true)
+        let report = try HeadlessCompression.compress(
+            options: HeadlessCompressOptions(
+                paths: [pngURL.path],
+                format: .png,
+                pngColors: 64,
+                outputDir: base.appendingPathComponent("out", isDirectory: true).path
+            ),
+            toolsDirectory: fakeTools,
+            sessionBaseDirectory: sessions
+        )
+        expect(report.results.first?.status == "compressed", "headless --png-colors 64 succeeds")
+        let invokedBudgets = try String(contentsOf: budgetLog, encoding: .utf8)
+            .split(separator: "\n")
+            .map(String.init)
+        expect(invokedBudgets == ["64"], "headless --png-colors 64 encodes only the requested color budget (got \(invokedBudgets))")
+
+        // Verify batch inspect handles multiple formats concurrently including BMP fast path
+        let jpgURL = base.appendingPathComponent("sample.jpg")
+        try makeTestJPEG(at: jpgURL, dpi: 72)
+        let bmpURL = base.appendingPathComponent("sample.bmp")
+        try writeCGImage(
+            try ImageDecoder.decode(jpgURL).image,
+            typeIdentifier: UTType.bmp.identifier,
+            to: bmpURL
+        )
+        let inspectReport = try HeadlessCompression.inspect(paths: [pngURL.path, jpgURL.path, bmpURL.path])
+        expect(inspectReport.items.count == 3, "batch inspect returns all 3 items in input order")
+        expect(inspectReport.items[0].format == "png" && inspectReport.items[0].hasTransparency == true, "batch inspect PNG item matches")
+        expect(inspectReport.items[1].format == "jpeg" && inspectReport.items[1].hasTransparency == false, "batch inspect JPEG item matches")
+        expect(inspectReport.items[2].format == "bmp" && inspectReport.items[2].hasTransparency == false && inspectReport.items[2].error == nil, "batch inspect BMP fast path succeeds")
+    }
+
+    private static func structuralSimilarityReferenceReuseAndFastTransparencyScanMatchScalar() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheSSIMFastAlpha-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let opaqueURL = base.appendingPathComponent("opaque.png")
+        let transparentURL = base.appendingPathComponent("transparent.png")
+        try makeTestPNG(at: opaqueURL, transparent: false, frameCount: 1)
+        try makeTestPNG(at: transparentURL, transparent: true, frameCount: 1)
+        let opaque = try ImageDecoder.decode(opaqueURL)
+        let transparent = try ImageDecoder.decode(transparentURL)
+
+        expect(!opaque.hasTransparency, "fast 32bpp scan reports opaque PNG as non-transparent")
+        expect(transparent.hasTransparency, "fast 32bpp scan detects transparent pixels")
+
+        // Odd-width single trailing transparent pixel test
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let oddCtx = CGContext(
+            data: nil,
+            width: 33,
+            height: 17,
+            bitsPerComponent: 8,
+            bytesPerRow: 33 * 4,
+            space: srgb,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return }
+        oddCtx.setFillColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1)
+        oddCtx.fill(CGRect(x: 0, y: 0, width: 33, height: 17))
+        let oddOpaqueURL = base.appendingPathComponent("odd-opaque.png")
+        try writeCGImage(oddCtx.makeImage()!, typeIdentifier: UTType.png.identifier, to: oddOpaqueURL)
+        let oddOpaqueDecoded = try ImageDecoder.decode(oddOpaqueURL)
+        expect(!oddOpaqueDecoded.hasTransparency, "odd-width opaque image passes trailing pixel scan")
+
+        oddCtx.clear(CGRect(x: 32, y: 16, width: 1, height: 1))
+        let oddTrailingAlphaURL = base.appendingPathComponent("odd-trailing-alpha.png")
+        try writeCGImage(oddCtx.makeImage()!, typeIdentifier: UTType.png.identifier, to: oddTrailingAlphaURL)
+        let oddTrailingDecoded = try ImageDecoder.decode(oddTrailingAlphaURL)
+        expect(oddTrailingDecoded.hasTransparency, "odd-width trailing pixel transparency is detected")
+
+        let ref = StructuralSimilarity.makeReference(for: opaque.image)
+        expect(ref != nil, "StructuralSimilarity.makeReference builds reusable reference")
+        let directScore = StructuralSimilarity.score(reference: opaque.image, candidate: transparent.image)
+        let reusedScore = StructuralSimilarity.score(reference: ref!, candidate: transparent.image)
+        expect(abs(directScore - reusedScore) < 1e-12, "precomputed SSIM reference matches direct score identically")
     }
 }
 

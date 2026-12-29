@@ -73,6 +73,7 @@ swiftc -parse-as-library \
     SettingsView.swift \
     Tests/CoreTests.swift \
     -F Vendor/Sparkle \
+    -framework Accelerate \
     -framework AppKit \
     -framework SwiftUI \
     -framework FinderSync \
@@ -81,6 +82,7 @@ swiftc -parse-as-library \
     -framework CoreImage \
     -framework ImageIO \
     -framework UniformTypeIdentifiers \
+    -lz \
     -Xlinker -rpath -Xlinker "$(pwd -P)/Vendor/Sparkle" \
     -o .build/tests/CoreTests
 
@@ -96,12 +98,14 @@ swiftc \
     HeadlessCompression.swift \
     LitheMCPServer.swift \
     LitheCLI.swift \
+    -framework Accelerate \
     -framework Foundation \
     -framework CoreGraphics \
     -framework CoreImage \
     -framework ImageIO \
     -framework UniformTypeIdentifiers \
     -framework CryptoKit \
+    -lz \
     -o .build/tests/lithe
 
 ui_deps=$(otool -L .build/tests/lithe | grep -E '/(AppKit|SwiftUI|MetalKit|FinderSync|Sparkle)\.framework/' || true)

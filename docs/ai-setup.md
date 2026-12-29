@@ -139,7 +139,7 @@ Lithe 提供独立无头可执行文件（CLI + MCP `stdio`）：
 | `--overwrite` | 允许覆盖已存在的目标文件 | 关闭 |
 | `--dry-run` | 仅评估并输出结果，不写入磁盘 | 关闭 |
 | `--recursive` | 传入目录时递归扫描受支持的静态图片 | 关闭 |
-| `--jobs <n>` | 批量并发数（每任务独立引擎实例） | `min(2, max(1, CPU核数 / 2))` |
+| `--jobs <n>` | 批量并发数（每任务独立引擎实例） | `min(4, max(2, CPU核数 / 2))` |
 | `--json` | 向 `stdout` 输出单份 `schemaVersion: 1` 结构化 JSON | 关闭 |
 
 常用示例：

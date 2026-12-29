@@ -83,6 +83,8 @@ private final class ResultDropContainerView: NSView {
     var onDropTargetedChanged: ((Bool, CGPoint?) -> Void)?
     var onDropFiles: (([URL], CGPoint?) -> Void)?
     private var isDropTargeted = false
+    private var cachedDraggingSequenceNumber: Int?
+    private var cachedHasExternalFiles = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -95,8 +97,10 @@ private final class ResultDropContainerView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard canAcceptExternalDrop(),
-              !externalFileURLs(from: sender).isEmpty else {
+        let hasFiles = !externalFileURLs(from: sender).isEmpty
+        cachedDraggingSequenceNumber = sender.draggingSequenceNumber
+        cachedHasExternalFiles = hasFiles
+        guard canAcceptExternalDrop(), hasFiles else {
             updateDropTargeted(false, location: nil)
             return []
         }
@@ -105,8 +109,15 @@ private final class ResultDropContainerView: NSView {
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard canAcceptExternalDrop(),
-              !externalFileURLs(from: sender).isEmpty else {
+        let hasFiles: Bool
+        if cachedDraggingSequenceNumber == sender.draggingSequenceNumber {
+            hasFiles = cachedHasExternalFiles
+        } else {
+            hasFiles = !externalFileURLs(from: sender).isEmpty
+            cachedDraggingSequenceNumber = sender.draggingSequenceNumber
+            cachedHasExternalFiles = hasFiles
+        }
+        guard canAcceptExternalDrop(), hasFiles else {
             updateDropTargeted(false, location: nil)
             return []
         }
@@ -115,20 +126,26 @@ private final class ResultDropContainerView: NSView {
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
+        resetDragCache()
         updateDropTargeted(false, location: nil)
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
+        resetDragCache()
         updateDropTargeted(false, location: nil)
     }
 
     override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        canAcceptExternalDrop() && !externalFileURLs(from: sender).isEmpty
+        let hasFiles = cachedDraggingSequenceNumber == sender.draggingSequenceNumber
+            ? cachedHasExternalFiles
+            : !externalFileURLs(from: sender).isEmpty
+        return canAcceptExternalDrop() && hasFiles
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let urls = externalFileURLs(from: sender)
         let dropPoint = swiftUILocation(for: sender)
+        resetDragCache()
         updateDropTargeted(false, location: nil)
         guard canAcceptExternalDrop(), !urls.isEmpty else { return false }
         onDropFiles?(urls, dropPoint)
@@ -136,7 +153,13 @@ private final class ResultDropContainerView: NSView {
     }
 
     override func concludeDragOperation(_ sender: NSDraggingInfo?) {
+        resetDragCache()
         updateDropTargeted(false, location: nil)
+    }
+
+    private func resetDragCache() {
+        cachedDraggingSequenceNumber = nil
+        cachedHasExternalFiles = false
     }
 
     private func swiftUILocation(for sender: NSDraggingInfo) -> CGPoint {
@@ -586,6 +609,11 @@ final class ResultPanelController: NSObject, NSWindowDelegate {
     }
 }
 
+@MainActor
+private final class ResultCardFrameStore {
+    var frames: [UUID: CGRect] = [:]
+}
+
 struct ResultView: View {
     let model: SessionModel
     let actions: ResultActions
@@ -596,9 +624,10 @@ struct ResultView: View {
     var onPointerHoverChanged: (Bool) -> Void = { _ in }
     var onLayoutMetricsChanged: () -> Void = {}
     var onAnimationCoveringChanged: (Bool) -> Void = { _ in }
-    @State private var cardFrames: [UUID: CGRect] = [:]
+    @State private var cardFrameStore = ResultCardFrameStore()
     @State private var panelSize = ResultPanelController.contentSize
     @State private var pointerTracker = SwissPointerTracker()
+    @State private var isContinuousHovered = false
     @State private var activeCardResizePopoverIDs: Set<UUID> = []
     @State private var isBatchResizePopoverPresented = false
     @State private var isBatchCustomResizePopoverPresented = false
@@ -743,12 +772,12 @@ struct ResultView: View {
                     .coordinateSpace(name: ResultGridCoordinateSpace.name)
                     .background {
                         ResultMarqueeSelectionSurface(
-                            cardFrames: cardFrames,
+                            cardFrameStore: cardFrameStore,
                             currentSelection: model.selectedItemIDs,
                             onSelectionChanged: actions.applyMarqueeSelection
                         )
                     }
-                    .onPreferenceChange(ResultCardFramePreferenceKey.self) { cardFrames = $0 }
+                    .onPreferenceChange(ResultCardFramePreferenceKey.self) { cardFrameStore.frames = $0 }
                 }
                 .scrollIndicators(.automatic)
                 .resultScrollBehavior(scrollController: scrollController)
@@ -849,13 +878,23 @@ struct ResultView: View {
             switch phase {
             case .active(let point):
                 pointerTracker.location = point
-                compressionAnimation.pointerMoved(to: point, in: panelSize)
-                onAnimationCoveringChanged(isAnimationCoveringContent)
-                onPointerHoverChanged(true)
+                if compressionAnimation.isVisible {
+                    compressionAnimation.pointerMoved(to: point, in: panelSize)
+                    onAnimationCoveringChanged(isAnimationCoveringContent)
+                }
+                if !isContinuousHovered {
+                    isContinuousHovered = true
+                    onPointerHoverChanged(true)
+                }
             case .ended:
                 pointerTracker.location = nil
-                compressionAnimation.pointerExited()
-                onPointerHoverChanged(false)
+                if compressionAnimation.isVisible {
+                    compressionAnimation.pointerExited()
+                }
+                if isContinuousHovered {
+                    isContinuousHovered = false
+                    onPointerHoverChanged(false)
+                }
             }
         }
         .onChange(of: model.compressionProgress, initial: true) { _, progress in
@@ -898,6 +937,7 @@ struct ResultView: View {
         }
         .onDisappear {
             compressionAnimation.stop()
+            isContinuousHovered = false
             activeCardResizePopoverIDs.removeAll()
             isBatchResizePopoverPresented = false
             isBatchCustomResizePopoverPresented = false
@@ -1420,13 +1460,13 @@ private struct ResultImageCard: View {
         VStack(spacing: 6) {
             ZStack {
                 thumbnail
-                if showsTopOverlay {
-                    cardEdgeBackdrop(edge: .top, height: 38)
-                        .allowsHitTesting(false)
-                }
-                if showsBottomOverlay {
-                    cardEdgeBackdrop(edge: .bottom, height: 38)
-                        .allowsHitTesting(false)
+                if showsTopOverlay || showsBottomOverlay {
+                    cardEdgeBackdrops(
+                        showTop: showsTopOverlay,
+                        showBottom: showsBottomOverlay,
+                        height: 38
+                    )
+                    .allowsHitTesting(false)
                 }
                 specialStatus
                     .allowsHitTesting(false)
@@ -1554,14 +1594,53 @@ private struct ResultImageCard: View {
         }
     }
 
-    private func cardEdgeBackdrop(edge: VerticalEdge, height: CGFloat) -> some View {
-        let startPoint: UnitPoint = edge == .top ? .top : .bottom
-        let endPoint: UnitPoint = edge == .top ? .bottom : .top
-        let alignment: Alignment = edge == .top ? .top : .bottom
-        return ZStack(alignment: alignment) {
+    private func cardEdgeBackdrops(showTop: Bool, showBottom: Bool, height: CGFloat) -> some View {
+        let cardHeight: CGFloat = 96
+        let edgeFraction = Double(height / cardHeight)
+        let midFraction = edgeFraction * 0.48
+        let maskStops: [Gradient.Stop] = {
+            var stops: [Gradient.Stop] = []
+            if showTop {
+                stops.append(.init(color: .black, location: 0.0))
+                stops.append(.init(color: .black.opacity(0.92), location: midFraction))
+                stops.append(.init(color: .clear, location: edgeFraction))
+            } else {
+                stops.append(.init(color: .clear, location: 0.0))
+            }
+            if showBottom {
+                stops.append(.init(color: .clear, location: 1.0 - edgeFraction))
+                stops.append(.init(color: .black.opacity(0.92), location: 1.0 - midFraction))
+                stops.append(.init(color: .black, location: 1.0))
+            } else {
+                stops.append(.init(color: .clear, location: 1.0))
+            }
+            return stops
+        }()
+        let scrimStops: [Gradient.Stop] = {
+            var stops: [Gradient.Stop] = []
+            if showTop {
+                stops.append(.init(color: .black.opacity(0.42), location: 0.0))
+                stops.append(.init(color: .black.opacity(0.22), location: edgeFraction * 0.48))
+                stops.append(.init(color: .black.opacity(0.06), location: edgeFraction * 0.78))
+                stops.append(.init(color: .clear, location: edgeFraction))
+            } else {
+                stops.append(.init(color: .clear, location: 0.0))
+            }
+            if showBottom {
+                stops.append(.init(color: .clear, location: 1.0 - edgeFraction))
+                stops.append(.init(color: .black.opacity(0.06), location: 1.0 - edgeFraction * 0.78))
+                stops.append(.init(color: .black.opacity(0.22), location: 1.0 - edgeFraction * 0.48))
+                stops.append(.init(color: .black.opacity(0.42), location: 1.0))
+            } else {
+                stops.append(.init(color: .clear, location: 1.0))
+            }
+            return stops
+        }()
+
+        return ZStack {
             if let image = item.thumbnail {
                 Color.clear
-                    .frame(width: 96, height: 96)
+                    .frame(width: 96, height: cardHeight)
                     .overlay {
                         Image(nsImage: image)
                             .resizable()
@@ -1570,33 +1649,22 @@ private struct ResultImageCard: View {
                     .clipped()
                     .blur(radius: 7, opaque: true)
                     .drawingGroup()
-                    .mask(alignment: alignment) {
+                    .mask {
                         LinearGradient(
-                            stops: [
-                                .init(color: .black, location: 0.0),
-                                .init(color: .black.opacity(0.92), location: 0.48),
-                                .init(color: .clear, location: 1.0),
-                            ],
-                            startPoint: startPoint,
-                            endPoint: endPoint
+                            stops: maskStops,
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
-                        .frame(height: height)
                     }
             }
 
             LinearGradient(
-                stops: [
-                    .init(color: .black.opacity(0.42), location: 0.0),
-                    .init(color: .black.opacity(0.22), location: 0.48),
-                    .init(color: .black.opacity(0.06), location: 0.78),
-                    .init(color: .clear, location: 1.0),
-                ],
-                startPoint: startPoint,
-                endPoint: endPoint
+                stops: scrimStops,
+                startPoint: .top,
+                endPoint: .bottom
             )
-            .frame(height: height)
         }
-        .frame(width: 96, height: 96)
+        .frame(width: 96, height: cardHeight)
     }
 
     @ViewBuilder
@@ -1935,7 +2003,7 @@ private extension View {
 }
 
 private struct ResultMarqueeSelectionSurface: NSViewRepresentable {
-    let cardFrames: [UUID: CGRect]
+    let cardFrameStore: ResultCardFrameStore
     let currentSelection: Set<UUID>
     let onSelectionChanged: (Set<UUID>) -> Void
 
@@ -1944,14 +2012,14 @@ private struct ResultMarqueeSelectionSurface: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ResultMarqueeSelectionView, context: Context) {
-        view.cardFrames = cardFrames
+        view.cardFrameStore = cardFrameStore
         view.currentSelection = currentSelection
         view.onSelectionChanged = onSelectionChanged
     }
 }
 
 private final class ResultMarqueeSelectionView: NSView {
-    var cardFrames: [UUID: CGRect] = [:]
+    var cardFrameStore: ResultCardFrameStore?
     var currentSelection: Set<UUID> = []
     var onSelectionChanged: ((Set<UUID>) -> Void)?
     private var startPoint: NSPoint?
@@ -1984,7 +2052,7 @@ private final class ResultMarqueeSelectionView: NSView {
         )
         selectionRect = rectangle
         onSelectionChanged?(MarqueeSelectionPolicy.selection(
-            cardFrames: cardFrames,
+            cardFrames: cardFrameStore?.frames ?? [:],
             selectionRect: rectangle,
             baseSelection: baseSelection,
             command: commandAtStart
@@ -2395,14 +2463,8 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
     }
 
     private func beginDrag(entries: [ImageDragItem], event: NSEvent) {
-        let preparedEntries = entries.map { entry in
-            let persistentURL = entry.persistentURL.flatMap { url in
-                FileManager.default.fileExists(atPath: url.path) ? url : nil
-            }
-            return (entry: entry, persistentURL: persistentURL)
-        }
-        let promisedCount = preparedEntries.reduce(into: 0) { count, prepared in
-            if prepared.persistentURL == nil { count += 1 }
+        let promisedCount = entries.reduce(into: 0) { count, entry in
+            if entry.persistentURL == nil { count += 1 }
         }
         let operation = ImageFileDragOperation(
             promisedCount: promisedCount,
@@ -2411,11 +2473,13 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
         activeOperation = operation
         operation.begin()
 
+        let maxRenderedPilePreviews = 5
+        var lastPreviewFrame: NSRect?
         var draggingItems: [NSDraggingItem] = []
-        for (index, prepared) in preparedEntries.enumerated() {
-            let entry = prepared.entry
+        draggingItems.reserveCapacity(entries.count)
+        for (index, entry) in entries.enumerated() {
             let writer: NSPasteboardWriting
-            if let persistentURL = prepared.persistentURL {
+            if let persistentURL = entry.persistentURL {
                 writer = persistentURL as NSURL
             } else {
                 let delegate = ImageFilePromiseDelegate(
@@ -2432,11 +2496,11 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
                 writer = NSFilePromiseProvider(fileType: type.identifier, delegate: delegate)
             }
             let draggingItem = NSDraggingItem(pasteboardWriter: writer)
-            let sourceImage = entry.thumbnail
-                ?? previewImage
-                ?? NSImage(systemSymbolName: "photo", accessibilityDescription: nil)
-            let offset = CGFloat(min(index, 4)) * 3
-            if let sourceImage {
+            let offset = CGFloat(min(index, maxRenderedPilePreviews - 1)) * 3
+            if index < maxRenderedPilePreviews,
+               let sourceImage = entry.thumbnail
+                   ?? previewImage
+                   ?? NSImage(systemSymbolName: "photo", accessibilityDescription: nil) {
                 let preview = ImageDragPreview.makePreview(for: sourceImage)
                 let frame = NSRect(
                     x: bounds.midX - preview.canvasSize.width / 2 + offset,
@@ -2444,12 +2508,11 @@ final class ImageCardDragSourceView: NSView, NSDraggingSource {
                     width: preview.canvasSize.width,
                     height: preview.canvasSize.height
                 )
+                lastPreviewFrame = frame
                 draggingItem.setDraggingFrame(frame, contents: preview.image)
             } else {
-                draggingItem.setDraggingFrame(
-                    bounds.offsetBy(dx: offset, dy: -offset),
-                    contents: nil
-                )
+                let fallbackFrame = lastPreviewFrame ?? bounds.offsetBy(dx: offset, dy: -offset)
+                draggingItem.setDraggingFrame(fallbackFrame, contents: nil)
             }
             draggingItems.append(draggingItem)
         }

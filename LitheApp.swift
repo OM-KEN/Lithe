@@ -31,11 +31,9 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         LitheDefaults.register()
         CompressionMetalResources.warmUpInBackground()
+        LitheLogoMarkLoader.warmUpInBackground()
         shouldOpenAboutAfterSparkleRelaunch = AppUpdateService.shared.consumePendingSparkleRelaunch()
         FinderExtensionState.shared.reconcileOnLaunch(forceReload: shouldOpenAboutAfterSparkleRelaunch)
-        DispatchQueue.global(qos: .utility).async {
-            SessionFileStore.cleanAbandonedSessions()
-        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -50,6 +48,15 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
                 }
             )
             self.coordinator = coordinator
+            let activeSessionRoot = coordinator.fileStore.rootURL
+            DispatchQueue.global(qos: .utility).async {
+                SessionFileStore.cleanAbandonedSessions(
+                    excludingSessionURL: activeSessionRoot,
+                    requireSessionLock: true,
+                    minimumAge: 0,
+                    legacyLocklessMinimumAge: 600
+                )
+            }
             let importantUpdateController = ImportantUpdateWindowController(onClose: { [weak self] in
                 guard let self else { return }
                 self.coordinator?.setImportantUpdateWindowOpen(false)
@@ -212,28 +219,23 @@ final class LitheAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         isCheckingFinderExtensionPrompt = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let status = FinderExtensionManager.shared.currentStatus()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.isCheckingFinderExtensionPrompt = false
-                    guard !UserDefaults.standard.bool(forKey: LitheDefaults.finderExtensionPromptSeen),
-                          !self.isPresentingFinderExtensionPrompt else {
-                        return
-                    }
-                    if status == .enabled {
-                        UserDefaults.standard.set(true, forKey: LitheDefaults.finderExtensionPromptSeen)
-                        return
-                    }
-                    guard status == .disabled || status == .notRegistered,
-                          let window = self.settingsController?.window,
-                          window.isVisible else {
-                        return
-                    }
-                    self.presentFinderExtensionPrompt(on: window)
-                }
+        FinderExtensionState.shared.awaitStatus { [weak self] status in
+            guard let self else { return }
+            self.isCheckingFinderExtensionPrompt = false
+            guard !UserDefaults.standard.bool(forKey: LitheDefaults.finderExtensionPromptSeen),
+                  !self.isPresentingFinderExtensionPrompt else {
+                return
             }
+            if status == .enabled {
+                UserDefaults.standard.set(true, forKey: LitheDefaults.finderExtensionPromptSeen)
+                return
+            }
+            guard status == .disabled || status == .notRegistered,
+                  let window = self.settingsController?.window,
+                  window.isVisible else {
+                return
+            }
+            self.presentFinderExtensionPrompt(on: window)
         }
     }
 

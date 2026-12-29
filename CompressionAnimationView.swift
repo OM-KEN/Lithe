@@ -125,8 +125,7 @@ final class CompressionAnimationPresentation {
     func update(_ progress: CompressionProgress, onActivity: @escaping (Bool) -> Void) {
         self.onActivity = onActivity
         guard let cycleID = progress.cycleID, progress.total > 0 else { return }
-        // Finish the one-time shader setup before starting the visible opening clock.
-        _ = CompressionMetalResources.shared
+        CompressionMetalResources.warmUpInBackground()
         let now = CACurrentMediaTime()
         if cycleID != snapshot.cycleID {
             timeline = CompressionAnimationTimeline(startTime: now)
@@ -370,6 +369,7 @@ struct CompressionAnimationOverlay: View {
     let presentation: CompressionAnimationPresentation
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
+    private let metalReadiness = CompressionMetalReadiness.shared
 
     private var inkColor: Color {
         presentation.brightBackground || colorScheme == .light
@@ -395,13 +395,30 @@ struct CompressionAnimationOverlay: View {
                         endPoint: .bottom
                     )
                 }
-                if CompressionMetalResources.shared != nil {
+                if let resources = metalReadiness.resources {
                     CompressionMetalSurface(
                         presentation: presentation,
+                        resources: resources,
                         dark: colorScheme == .dark,
                         reducedMotion: reducedMotion,
                         isRevealing: presentation.isRevealing
                     )
+                } else if !metalReadiness.isSettled {
+                    // Metal shader pipeline is compiling asynchronously; keep the matching
+                    // gradient backdrop visible and advance progress/reveal smoothly.
+                    Color.clear
+                        .task {
+                            CompressionMetalResources.warmUpInBackground()
+                            while !Task.isCancelled && presentation.isVisible && !metalReadiness.isSettled {
+                                _ = presentation.frame(
+                                    size: geometry.size,
+                                    drawableSize: geometry.size,
+                                    dark: colorScheme == .dark,
+                                    reducedMotion: reducedMotion
+                                )
+                                try? await Task.sleep(for: .milliseconds(16))
+                            }
+                        }
                 } else {
                     // Metal can be unavailable in remote sessions. Progress and access remain usable.
                     (presentation.brightBackground || colorScheme == .light
@@ -484,24 +501,99 @@ private struct CompressionProgressNumber: View {
     }
 }
 
-final class CompressionMetalResources: @unchecked Sendable {
-    private static let lock = NSLock()
-    private static var initialized = false
-    private static var cached: CompressionMetalResources?
+@Observable
+@MainActor
+final class CompressionMetalReadiness {
+    static let shared = CompressionMetalReadiness()
 
-    static var shared: CompressionMetalResources? {
+    private(set) var resources: CompressionMetalResources?
+    private(set) var isSettled = false
+
+    func apply(_ resolved: CompressionMetalResources?) {
+        resources = resolved
+        isSettled = true
+    }
+}
+
+final class CompressionMetalResources: @unchecked Sendable {
+    private enum LoadState {
+        case idle
+        case loading
+        case ready(CompressionMetalResources)
+        case failed
+    }
+
+    private static let lock = NSLock()
+    private static var state: LoadState = .idle
+    private static var waiters: [@MainActor (CompressionMetalResources?) -> Void] = []
+
+    static var readyInstance: CompressionMetalResources? {
         lock.lock()
         defer { lock.unlock() }
-        if !initialized {
-            cached = try? CompressionMetalResources()
-            initialized = true
+        if case let .ready(resources) = state {
+            return resources
         }
-        return cached
+        return nil
     }
 
     static func warmUpInBackground() {
+        loadAsync(completion: nil)
+    }
+
+    static func loadAsync(completion: (@MainActor (CompressionMetalResources?) -> Void)? = nil) {
+        lock.lock()
+        switch state {
+        case let .ready(resources):
+            lock.unlock()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if !CompressionMetalReadiness.shared.isSettled {
+                        CompressionMetalReadiness.shared.apply(resources)
+                    }
+                    completion?(resources)
+                }
+            }
+            return
+        case .failed:
+            lock.unlock()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if !CompressionMetalReadiness.shared.isSettled {
+                        CompressionMetalReadiness.shared.apply(nil)
+                    }
+                    completion?(nil)
+                }
+            }
+            return
+        case .loading:
+            if let completion {
+                waiters.append(completion)
+            }
+            lock.unlock()
+            return
+        case .idle:
+            state = .loading
+            if let completion {
+                waiters.append(completion)
+            }
+            lock.unlock()
+        }
+
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = Self.shared
+            let built = try? CompressionMetalResources()
+            lock.lock()
+            state = built.map { .ready($0) } ?? .failed
+            let pending = waiters
+            waiters.removeAll()
+            lock.unlock()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    CompressionMetalReadiness.shared.apply(built)
+                    for callback in pending {
+                        callback(built)
+                    }
+                }
+            }
         }
     }
 
@@ -533,12 +625,13 @@ final class CompressionMetalResources: @unchecked Sendable {
 
 private struct CompressionMetalSurface: NSViewRepresentable {
     let presentation: CompressionAnimationPresentation
+    let resources: CompressionMetalResources
     let dark: Bool
     let reducedMotion: Bool
     let isRevealing: Bool
 
     func makeNSView(context: Context) -> CompressionMetalView {
-        CompressionMetalView(presentation: presentation)
+        CompressionMetalView(presentation: presentation, resources: resources)
     }
 
     func updateNSView(_ view: CompressionMetalView, context: Context) {
@@ -567,9 +660,9 @@ private final class CompressionMetalView: MTKView, MTKViewDelegate {
     private var occlusionObserver: NSObjectProtocol?
     private weak var observedWindow: NSWindow?
 
-    init(presentation: CompressionAnimationPresentation) {
+    init(presentation: CompressionAnimationPresentation, resources: CompressionMetalResources) {
         self.presentation = presentation
-        resources = CompressionMetalResources.shared!
+        self.resources = resources
         super.init(frame: .zero, device: resources.device)
         colorPixelFormat = .bgra8Unorm
         clearColor = MTLClearColorMake(0, 0, 0, 0)

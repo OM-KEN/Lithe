@@ -306,13 +306,13 @@ struct LitheGeneralSettingsTab: View {
             onLayoutChange()
         }
         .onAppear {
-            finderExtensionState.refresh()
+            finderExtensionState.refreshIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             finderExtensionState.refresh()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .litheFinderExtensionStatusDidChange)) { _ in
-            finderExtensionState.refresh()
+        .onReceive(NotificationCenter.default.publisher(for: .litheFinderExtensionStatusDidChange)) { notification in
+            finderExtensionState.handleStatusDidChangeNotification(notification)
         }
         .onDisappear {
             resetCopyFeedback()
