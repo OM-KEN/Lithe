@@ -382,7 +382,7 @@ final class HeadlessCancellationToken: @unchecked Sendable {
 
 enum HeadlessCompression {
     static let schemaVersion = 1
-    static let fallbackVersion = "1.6.0"
+    static let fallbackVersion = "1.6.1"
     static let requiredToolNames = ["cjpegli", "cwebp", "jpegtran", "oxipng", "pngquant"]
     static let abandonedSessionGracePeriod: TimeInterval = 600
     private static let supportedExtensions: Set<String> = LitheImageFormat.supportedFileExtensions

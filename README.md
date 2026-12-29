@@ -4,7 +4,7 @@
 
 Lithe is a lightweight image compressor for macOS. It automatically compresses static JPG, PNG, WebP, HEIC, AVIF, TIFF, and BMP files, while keeping detailed comparison tools available when you need them.
 
-[Download Lithe 1.6.0](https://github.com/OM-KEN/Lithe/releases/download/v1.6.0/Lithe-1.6.0.dmg) · Requires macOS 14 or later
+[Download Lithe 1.6.1](https://github.com/OM-KEN/Lithe/releases/download/v1.6.1/Lithe-1.6.1.dmg) · Requires macOS 14 or later
 
 ## Features
 

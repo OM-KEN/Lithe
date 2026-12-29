@@ -5,6 +5,61 @@
         <link>https://github.com/OM-KEN/Lithe/releases</link>
         <language>zh-Hans</language>
         <item>
+            <title>1.6.1</title>
+            <pubDate>Tue, 29 Dec 2026 15:55:40 +0800</pubDate>
+            <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.6.1</link>
+            <sparkle:version>1.6.1</sparkle:version>
+            <sparkle:shortVersionString>1.6.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[## 更新内容
+
+- **整体压缩与批处理全面提速**：优化多图默认并发调度、大尺寸广色域/透明图处理、HDR 照片保留/缩放、批量调整尺寸以及批量 ZIP 打包，日常批量压缩提速约 2×，大尺寸广色域转换提速 2.3–3.5×，ZIP 打包提速约 4.7×。
+- **修复 Display P3 广色域 PNG 偏色问题**：压缩 macOS 截屏与广色域 PNG 时完整保留原始色彩表现，避免颜色偏移或被迫回退无损，进一步减小输出体积。
+- **启动与批处理更稳定**：
+  - 压缩动画改为异步初始化，首次打开更流畅不卡顿。
+  - 开启「自动移到废纸篓」时改为整批完成后一次性移入，不再每张重复触发。
+  - 修复多图并发中途点「停止并关闭」时后台任务未立即终止、启动清理竞态以及访达右键扩展启动状态同步竞态问题。
+  - 优化大批量处理时的临时空间清理与磁盘校验开销。
+- **检查窗口与结果面板体验打磨**：
+  - 扩容 HDR 看图缓存并支持后台预加载相邻图片，重压同图不闪白、切图更顺滑。
+  - 修复检查窗口中 WebP、HEIC、AVIF 高级滑块质量数值显示不准确的问题。
+  - 优化多图列表滚动、外部拖入检测与多选拖拽预览流畅度。
+- **命令行与 AI 工具提速**：提升批量 `inspect` 速度，指定 PNG 色数时直接按目标色数处理（提速 3.6–4.1×），并优化单图临时目录即时回收。
+
+### 安装提示
+
+打开下载的 DMG，将 Lithe 拖入「应用程序」文件夹替换旧版本即可；首次打开若系统弹出提示，请右键 Lithe 选择「打开」。
+
+---
+
+## What's New
+
+- **Faster compression across everyday workflows**: Improved multi-image concurrency, wide-gamut and transparent image processing, HDR photo compression and resizing, batch resizing, and ZIP archiving—delivering around 2× faster batch compression, 2.3–3.5× faster wide-gamut conversions, and ~4.7× faster ZIP bundling.
+- **Fixed Display P3 PNG color shift**: Wide-gamut PNGs (including macOS screenshots) now keep accurate colors without color shifts or unnecessary lossless fallbacks, producing smaller files.
+- **More reliable launch and batch handling**:
+  - Compression animation initializes asynchronously for smoother first open.
+  - Automatic move-to-Trash now runs once at the end of a batch instead of triggering per image.
+  - Fixed cancelling background workers when stopping mid-batch, launch cleanup races, and Finder extension startup status races.
+  - Improved temporary disk cleanup and reduced redundant file hashing during large batches.
+- **Smoother Inspector & Result Panel**:
+  - Expanded HDR preview caching with background neighbor prefetching for smoother switching without blank flashes.
+  - Fixed the quality readout in the Inspector for WebP, HEIC, and AVIF sliders.
+  - Reduced scrolling, drop-hover, and multi-select drag overhead in the result panel.
+- **Faster CLI & MCP workflows**: Concurrent batch `inspect`, direct single-budget `--png-colors` processing (3.6–4.1× faster), and immediate per-image temporary cleanup.
+
+### Installation
+
+Open the downloaded DMG and drag Lithe into **Applications** to replace the previous version. If macOS shows a warning on first launch, right-click Lithe and choose **Open**.
+]]></description>
+            <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.1/Lithe-1.6.1.dmg" length="14565735" type="application/octet-stream" sparkle:edSignature="A1vgwzZl6Zw5+kJNm5G0edpnZ5O5FQ/hmx4jOvFu6EW8s0TZt05Nc4kmWtNJHD1F1I/Fb0CZOhlSYXO6nvJ5Bw=="/>
+            <sparkle:deltas>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.1/Lithe1.6.1-1.6.0.delta" sparkle:deltaFrom="1.6.0" length="1307986" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="TdNNAHVfhM94OgY+ytChDBU5kkfu+k06BJ5nDUHyY7ihos9lcorNqMNZMEs6tGDLDsEv19ehgEidWZj8ArYqCQ=="/>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.1/Lithe1.6.1-1.5.3.delta" sparkle:deltaFrom="1.5.3" length="2561430" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="TbrUR3sPAOnDQ33TkCAD2vIe9ktQh28S3JLDO8OjEH2bOMOFlZW6V5czScDFzYgH52rDqrMluQnqS0IoqntGBw=="/>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.1/Lithe1.6.1-1.5.2.delta" sparkle:deltaFrom="1.5.2" length="2580522" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="To2dEJ+9DPhTunY9cQ/2vwtAEKHJRKwnn/aPrMa1TCMyIArcb7yOB1tlqbRYXEIDbx6JYpL4CF88oSmLVxusBQ=="/>
+                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.6.1/Lithe1.6.1-1.5.1.delta" sparkle:deltaFrom="1.5.1" length="2581594" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="2a6ugNXwAFvBP/nJK4yiOCkaOBGcnkyK/oUfHMBnkr7F3s97g6pXARlx/732WN8quRQVpGIsPcRAdmfYGwpGBw=="/>
+            </sparkle:deltas>
+        </item>
+        <item>
             <title>1.6.0</title>
             <pubDate>Mon, 28 Dec 2026 18:27:14 +0800</pubDate>
             <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.6.0</link>
@@ -71,32 +126,6 @@ Open the DMG, drag Lithe into Applications, and replace the previous version. If
             <sparkle:deltas>
                 <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.3/Lithe1.5.3-1.5.2.delta" sparkle:deltaFrom="1.5.2" length="418950" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="dzCueRBljMA+B37AuI9qxMXryzEFcOwN0NdaOAW5ZQNO0+8PBscAoNm6h0ij1jJlNVL6ZG+vxMVrX/oUCfWGAA=="/>
                 <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.3/Lithe1.5.3-1.5.1.delta" sparkle:deltaFrom="1.5.1" length="418862" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="0rXy9hocOhZiq/SVtD3xeTLjukwOzd3xVwC8fsxZohmmEqAFi2svpDkRzjGhbUZ+nVDi1gyYfFdwyKbf2RAoBQ=="/>
-            </sparkle:deltas>
-        </item>
-        <item>
-            <title>1.5.2</title>
-            <pubDate>Sun, 27 Dec 2026 21:26:44 +0800</pubDate>
-            <link>https://github.com/OM-KEN/Lithe/releases/tag/v1.5.2</link>
-            <sparkle:version>1.5.2</sparkle:version>
-            <sparkle:shortVersionString>1.5.2</sparkle:shortVersionString>
-            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-            <description sparkle:format="markdown"><![CDATA[# Lithe 1.5.2
-
-## 改进
-
-- **全新 DMG 安装窗口**：打开安装包时展示简洁的自定义 Retina 背景、拖放指引箭头以及居中的 `Lithe.app` 与 `Applications` 快捷入口，首次安装更直观清晰。
-
-安装时请打开 DMG，将 Lithe 拖入“应用程序”并替换旧版本。如果 macOS 首次打开时显示提示，请右键 Lithe 并选择“打开”。
-
-## Improvements
-
-- **Redesigned DMG installer window**: Opening the disk image now presents a clean Retina background with a subtle drag-and-drop arrow and centered `Lithe.app` and `Applications` icons for a clearer installation experience.
-
-Open the DMG, drag Lithe into Applications, and replace the previous version. If macOS shows a warning on first launch, right-click Lithe and choose **Open**.
-]]></description>
-            <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.2/Lithe-1.5.2.dmg" length="12872510" type="application/octet-stream" sparkle:edSignature="tg3OwT9fClVTM4QxXz91ceK2tFfXBg9renpEL9dAM4e2cl3MxYfxPJOj1HcL9s//3QY6bXIRj51rBgOoUxjPDw=="/>
-            <sparkle:deltas>
-                <enclosure url="https://github.com/OM-KEN/Lithe/releases/download/v1.5.2/Lithe1.5.2-1.5.1.delta" sparkle:deltaFrom="1.5.1" length="13430" type="application/octet-stream" sparkle:deltaFromSparkleExecutableSize="976496" sparkle:deltaFromSparkleLocales="de,he,ar,el,ja,fa,uk" sparkle:edSignature="luSD3sVY+vsT+Ffs5TvW8idQic6jt61b1rwKiekJMZKN2v1Vna4HHS50xe64osXzmeP75xp+vT/TtFP+dQoFDw=="/>
             </sparkle:deltas>
         </item>
     </channel>
