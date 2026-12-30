@@ -139,6 +139,7 @@ struct CoreTests {
         try inspectorParameterSummaryCacheLimitAndItemSwitchBehavior()
         try headlessPNGColorsSingleBudgetAndPerItemCleanupAndBatchInspect()
         try structuralSimilarityReferenceReuseAndFastTransparencyScanMatchScalar()
+        try largeBaselineJPEGSSIMMatchesProgressiveAndCompressesWithCjpegli()
         print("CoreTests: PASS")
     }
 
@@ -7639,6 +7640,104 @@ struct CoreTests {
         let directScore = StructuralSimilarity.score(reference: opaque.image, candidate: transparent.image)
         let reusedScore = StructuralSimilarity.score(reference: ref!, candidate: transparent.image)
         expect(abs(directScore - reusedScore) < 1e-12, "precomputed SSIM reference matches direct score identically")
+    }
+
+    private static func largeBaselineJPEGSSIMMatchesProgressiveAndCompressesWithCjpegli() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LitheLargeBaselineJPEG-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        // Width > 2048px triggers macOS ImageIO's >2x JPEG DCT subsampled decode shortcut
+        // when CGContext.draw downscales raw ImageIO-backed JPEGs to 1024px.
+        let width = 2_600
+        let height = 1_462
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: srgb,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.union(
+                CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+            ).rawValue
+        ) else {
+            expect(false, "allocate large test canvas")
+            return
+        }
+        ctx.setFillColor(red: 0.14, green: 0.05, blue: 0.18, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        for i in stride(from: 0, to: width, by: 24) {
+            let phase = Double((i * 37) % 255) / 255.0
+            ctx.setFillColor(red: 0.85, green: 0.15 + 0.7 * phase, blue: 0.12, alpha: 1)
+            ctx.fill(CGRect(x: i, y: (i * 19) % (height - 120), width: 11, height: 120))
+        }
+        for y in stride(from: 0, to: height, by: 18) {
+            ctx.setFillColor(red: 0.98, green: 0.84, blue: 0.25, alpha: 1)
+            ctx.fill(CGRect(x: (y * 13) % (width - 220), y: y, width: 220, height: 5))
+        }
+        guard let canvasImage = ctx.makeImage() else {
+            expect(false, "render large test image")
+            return
+        }
+
+        func writeJPEG(progressive: Bool, to url: URL) throws {
+            guard let dest = CGImageDestinationCreateWithURL(
+                url as CFURL,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ) else {
+                expect(false, "create JPEG destination")
+                return
+            }
+            let props: [CFString: Any] = [
+                kCGImagePropertyOrientation: 1,
+                kCGImageDestinationLossyCompressionQuality: 0.98,
+                kCGImagePropertyJFIFDictionary: [
+                    kCGImagePropertyJFIFIsProgressive: progressive,
+                ] as CFDictionary,
+            ]
+            CGImageDestinationAddImage(dest, canvasImage, props as CFDictionary)
+            expect(CGImageDestinationFinalize(dest), "finalize \(progressive ? "progressive" : "baseline") JPEG")
+        }
+
+        let baselineURL = base.appendingPathComponent("large-baseline.jpg")
+        let progressiveURL = base.appendingPathComponent("large-progressive.jpg")
+        try writeJPEG(progressive: false, to: baselineURL)
+        try writeJPEG(progressive: true, to: progressiveURL)
+
+        let baselineDecoded = try ImageDecoder.decode(baselineURL)
+        let progressiveDecoded = try ImageDecoder.decode(progressiveURL)
+        let pairSSIM = StructuralSimilarity.score(
+            reference: baselineDecoded.image,
+            candidate: progressiveDecoded.image
+        )
+        expect(
+            pairSSIM >= 0.98,
+            "large (>2048px) baseline vs progressive JPEG SSIM stays accurate without ImageIO subsampling skew (got \(pairSSIM))"
+        )
+
+        let store = try SessionFileStore(baseDirectory: base.appendingPathComponent("session", isDirectory: true))
+        defer { store.cleanup() }
+        let itemID = UUID()
+        let snapshot = try store.createSnapshot(sourceURL: baselineURL, itemID: itemID)
+        let vendoredTools = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/bin", isDirectory: true)
+        let engine = CompressionEngine(toolRunner: ToolRunner(toolsDirectory: vendoredTools))
+        let result = try engine.compress(
+            snapshotURL: snapshot,
+            itemID: itemID,
+            generation: 1,
+            preset: .balanced,
+            fileStore: store
+        )
+        expect(result.selectedFormat == .jpeg, "large baseline JPEG compresses cleanly instead of noBenefit")
+        expect(result.selectedCandidate?.backend == .cjpegli, "large baseline JPEG selects cjpegli rather than falling back to jpegtran")
+        expect((result.selectedCandidate?.ssim ?? 0) >= 0.95, "large baseline JPEG balanced SSIM stays high (got \(result.selectedCandidate?.ssim ?? -1))")
+        expect(!result.reviewRecommended, "large baseline JPEG balanced result does not falsely trigger reviewRecommended")
     }
 }
 

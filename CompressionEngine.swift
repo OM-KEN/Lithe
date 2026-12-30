@@ -2066,7 +2066,10 @@ enum StructuralSimilarity {
         ) else { return nil }
         context.interpolationQuality = .high
         context.clear(CGRect(x: 0, y: 0, width: width, height: height))
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let drawable = (image.width != width || image.height != height)
+            ? decodedJPEGImageForExactDownscale(image) ?? image
+            : image
+        context.draw(drawable, in: CGRect(x: 0, y: 0, width: width, height: height))
         let mayHaveTransparency: Bool = switch image.alphaInfo {
         case .none, .noneSkipFirst, .noneSkipLast: false
         default: true
@@ -2087,6 +2090,34 @@ enum StructuralSimilarity {
             }
         }
         return (bytes, hasTransparency)
+    }
+
+    /// ImageIO-backed JPEG `CGImage`s take a subsampled DCT decode shortcut when
+    /// `CGContext.draw` scales them down past 2x (e.g. > 2048px -> 1024px),
+    /// yielding inconsistent sampling between Baseline and Progressive JPEGs
+    /// (and against non-JPEG formats). Re-wrapping the decoded pixel buffer in a
+    /// plain `CGDataProvider` bypasses that shortcut while preserving color space
+    /// and alpha semantics identically.
+    private static func decodedJPEGImageForExactDownscale(_ image: CGImage) -> CGImage? {
+        guard (image.utType as String?) == UTType.jpeg.identifier,
+              let colorSpace = image.colorSpace,
+              let data = image.dataProvider?.data,
+              let provider = CGDataProvider(data: data) else {
+            return nil
+        }
+        return CGImage(
+            width: image.width,
+            height: image.height,
+            bitsPerComponent: image.bitsPerComponent,
+            bitsPerPixel: image.bitsPerPixel,
+            bytesPerRow: image.bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: image.bitmapInfo,
+            provider: provider,
+            decode: image.decode,
+            shouldInterpolate: image.shouldInterpolate,
+            intent: image.renderingIntent
+        )
     }
 }
 
